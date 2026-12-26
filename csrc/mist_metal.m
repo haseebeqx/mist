@@ -19,6 +19,23 @@
 // Shader source generated into the build directory by `build.rs`.
 #include "mist_shaders.inc"
 
+// Compile-time SDK feature guards so `mist` builds cleanly across macOS 14 / 15 / 26+ SDKs.
+#ifndef MIST_HAS_RESIDENCY_SET_SDK
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+#define MIST_HAS_RESIDENCY_SET_SDK 1
+#else
+#define MIST_HAS_RESIDENCY_SET_SDK 0
+#endif
+#endif
+
+#ifndef MIST_HAS_METAL4_SDK
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#define MIST_HAS_METAL4_SDK 1
+#else
+#define MIST_HAS_METAL4_SDK 0
+#endif
+#endif
+
 // ============================================================================
 // Direct Metal 3 GPU Backend (Zero-Copy UMA StorageModeShared, Batched CBs)
 // Strict IEEE-754 lossless math (`fastMathEnabled = NO`).
@@ -109,7 +126,10 @@
     BOOL in_concurrent4;
     BOOL has_dispatched4;
     BOOL residency_dirty;
+#if MIST_HAS_RESIDENCY_SET_SDK
     id<MTLResidencySet> residency_set API_AVAILABLE(macos(15.0));
+#endif
+#if MIST_HAS_METAL4_SDK
     id<MTL4CommandQueue> queue4 API_AVAILABLE(macos(26.0));
     id<MTL4CommandAllocator> alloc4 API_AVAILABLE(macos(26.0));
     id<MTL4CommandBuffer> cb4 API_AVAILABLE(macos(26.0));
@@ -122,6 +142,7 @@
     id<MTLBuffer> const_ring4;
     size_t const_off4;
     size_t const_cap4;
+#endif
 }
 @end
 
@@ -185,6 +206,7 @@ static id<MTLComputePipelineState> make_pso_dsa(id<MTLDevice> dev, id<MTLLibrary
 
 static inline void mist_residency_add(id<MTLBuffer> buf) {
     if (!g_eng || !buf) return;
+#if MIST_HAS_RESIDENCY_SET_SDK
     if (@available(macOS 15.0, *)) {
         if (g_eng->residency_set) {
             @synchronized(g_eng->residency_set) {
@@ -193,10 +215,12 @@ static inline void mist_residency_add(id<MTLBuffer> buf) {
             }
         }
     }
+#endif
 }
 
 static inline void mist_residency_remove(id<MTLBuffer> buf) {
     if (!g_eng || !buf) return;
+#if MIST_HAS_RESIDENCY_SET_SDK
     if (@available(macOS 15.0, *)) {
         if (g_eng->residency_set) {
             @synchronized(g_eng->residency_set) {
@@ -205,10 +229,12 @@ static inline void mist_residency_remove(id<MTLBuffer> buf) {
             }
         }
     }
+#endif
 }
 
 static inline void mist_residency_commit_if_dirty(void) {
     if (!g_eng || !g_eng->residency_dirty) return;
+#if MIST_HAS_RESIDENCY_SET_SDK
     if (@available(macOS 15.0, *)) {
         if (g_eng->residency_set) {
             @synchronized(g_eng->residency_set) {
@@ -219,6 +245,7 @@ static inline void mist_residency_commit_if_dirty(void) {
             }
         }
     }
+#endif
 }
 
 void mist_mtl_flush_residency(void) {
@@ -233,6 +260,7 @@ static inline void mist_enc_begin(id<MTLComputePipelineState> pso) {
         [g_eng->cur_enc setComputePipelineState:pso];
         return;
     }
+#if MIST_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
         if (!g_eng->in_concurrent4 && g_eng->has_dispatched4) {
             [g_eng->enc4 barrierAfterEncoderStages:MTLStageDispatch
@@ -242,6 +270,7 @@ static inline void mist_enc_begin(id<MTLComputePipelineState> pso) {
         [g_eng->enc4 setComputePipelineState:pso];
         [g_eng->enc4 setArgumentTable:g_eng->arg_table4];
     }
+#endif
 }
 
 static inline void mist_enc_buf(void *buf_handle, size_t offset, NSUInteger index) {
@@ -250,9 +279,11 @@ static inline void mist_enc_buf(void *buf_handle, size_t offset, NSUInteger inde
         [g_eng->cur_enc setBuffer:b offset:offset atIndex:index];
         return;
     }
+#if MIST_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
         [g_eng->arg_table4 setAddress:([b gpuAddress] + (uint64_t)offset) atIndex:index];
     }
+#endif
 }
 
 static inline void mist_enc_bytes(const void *ptr, size_t len, NSUInteger index) {
@@ -260,6 +291,7 @@ static inline void mist_enc_bytes(const void *ptr, size_t len, NSUInteger index)
         [g_eng->cur_enc setBytes:ptr length:len atIndex:index];
         return;
     }
+#if MIST_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
         size_t aligned = (len + 15u) & ~15u;
         if (g_eng->const_off4 + aligned > g_eng->const_cap4) {
@@ -272,6 +304,7 @@ static inline void mist_enc_bytes(const void *ptr, size_t len, NSUInteger index)
         memcpy(dst, ptr, len);
         [g_eng->arg_table4 setAddress:([g_eng->const_ring4 gpuAddress] + (uint64_t)off) atIndex:index];
     }
+#endif
 }
 
 static inline void mist_enc_dispatch(MTLSize grid, MTLSize tg) {
@@ -279,13 +312,16 @@ static inline void mist_enc_dispatch(MTLSize grid, MTLSize tg) {
         [g_eng->cur_enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         return;
     }
+#if MIST_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
         [g_eng->enc4 dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         g_eng->has_dispatched4 = YES;
     }
+#endif
 }
 
 int mist_metal_supports_metal4(void) {
+#if MIST_HAS_METAL4_SDK
     @autoreleasepool {
         id<MTLDevice> dev = g_eng ? g_eng->device : MTLCreateSystemDefaultDevice();
         if (!dev) return 0;
@@ -294,6 +330,9 @@ int mist_metal_supports_metal4(void) {
         }
         return 0;
     }
+#else
+    return 0;
+#endif
 }
 
 int mist_metal_is_metal4(void) {
@@ -313,6 +352,7 @@ int mist_metal_init_ex(int prefer_metal4) {
         BOOL active_m4 = NO;
         BOOL has_apple10 = NO;
 
+#if MIST_HAS_METAL4_SDK
         if (@available(macOS 26.0, *)) {
             has_apple10 = [dev supportsFamily:MTLGPUFamilyApple10];
             if (want_m4) {
@@ -328,15 +368,23 @@ int mist_metal_init_ex(int prefer_metal4) {
             fprintf(stderr, "[mist-metal4] EXPERIMENTAL: macOS 26.0+ is required for Metal 4 (MTL4)\n");
             return -3;
         }
+#else
+        if (want_m4) {
+            fprintf(stderr, "[mist-metal4] EXPERIMENTAL: this binary was built without macOS 26+ Metal 4 SDK\n");
+            return -3;
+        }
+#endif
 
         NSError *err = nil;
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
         opts.fastMathEnabled = NO; // Strictly lossless IEEE-754!
+#if MIST_HAS_METAL4_SDK
         if (@available(macOS 26.0, *)) {
             if (active_m4) {
                 opts.languageVersion = MTLLanguageVersion4_0;
             }
         }
+#endif
         id<MTLLibrary> lib = [dev newLibraryWithSource:kMistShaders options:opts error:&err];
         if (!lib) {
             fprintf(stderr, "[mist-metal] compile error: %s\n", [[err localizedDescription] UTF8String]);
@@ -350,6 +398,7 @@ int mist_metal_init_ex(int prefer_metal4) {
         e->has_apple10_nax = has_apple10;
 
         if (active_m4) {
+#if MIST_HAS_METAL4_SDK
             if (@available(macOS 26.0, *)) {
                 e->queue4 = [dev newMTL4CommandQueue];
                 e->alloc4 = [dev newCommandAllocator];
@@ -381,8 +430,10 @@ int mist_metal_init_ex(int prefer_metal4) {
                 [e->queue4 addResidencySet:e->residency_set];
                 e->residency_dirty = NO;
             }
+#endif
         } else {
             e->queue = [dev newCommandQueue];
+#if MIST_HAS_RESIDENCY_SET_SDK
             // Experiment 6: Attach MTLResidencySet to Metal 3 CommandQueue (macOS 15+)
             if (@available(macOS 15.0, *)) {
                 if (!getenv("MIST_NO_RESIDENCY")) {
@@ -398,6 +449,7 @@ int mist_metal_init_ex(int prefer_metal4) {
                     }
                 }
             }
+#endif
         }
 
         e->pso_wide_read           = make_pso(dev, lib, @"wide_read_rmsnorm");
@@ -575,6 +627,7 @@ void mist_mtl_buf_free(void *handle) {
 void mist_mtl_begin_batch(void) {
     if (!g_eng) return;
     @autoreleasepool {
+#if MIST_HAS_METAL4_SDK
         if (g_eng->use_metal4) {
             if (@available(macOS 26.0, *)) {
                 [g_eng->alloc4 reset];
@@ -587,6 +640,7 @@ void mist_mtl_begin_batch(void) {
             }
             return;
         }
+#endif
         g_eng->cur_cb = [g_eng->queue commandBuffer];
         g_eng->cur_enc = [g_eng->cur_cb computeCommandEncoder];
     }
@@ -595,6 +649,7 @@ void mist_mtl_begin_batch(void) {
 void mist_mtl_flush_async(void) {
     if (!g_eng) return;
     @autoreleasepool {
+#if MIST_HAS_METAL4_SDK
         if (g_eng->use_metal4) {
             if (@available(macOS 26.0, *)) {
                 if (!g_eng->cb4) return;
@@ -618,6 +673,7 @@ void mist_mtl_flush_async(void) {
             }
             return;
         }
+#endif
         if (!g_eng->cur_cb) return;
         if (g_eng->cur_enc) {
             [g_eng->cur_enc endEncoding];
@@ -637,6 +693,7 @@ void mist_mtl_flush_async(void) {
 void mist_mtl_begin_concurrent(void) {
     if (!g_eng) return;
     @autoreleasepool {
+#if MIST_HAS_METAL4_SDK
         if (g_eng->use_metal4) {
             if (@available(macOS 26.0, *)) {
                 if (!g_eng->enc4) return;
@@ -650,6 +707,7 @@ void mist_mtl_begin_concurrent(void) {
             }
             return;
         }
+#endif
         if (!g_eng->cur_cb) return;
         if (g_eng->cur_enc) {
             [g_eng->cur_enc endEncoding];
@@ -661,6 +719,7 @@ void mist_mtl_begin_concurrent(void) {
 
 void mist_mtl_concurrent_barrier(void) {
     if (!g_eng) return;
+#if MIST_HAS_METAL4_SDK
     if (g_eng->use_metal4) {
         if (@available(macOS 26.0, *)) {
             if (g_eng->enc4) {
@@ -671,6 +730,7 @@ void mist_mtl_concurrent_barrier(void) {
         }
         return;
     }
+#endif
     if (!g_eng->cur_enc) return;
     [g_eng->cur_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
@@ -678,6 +738,7 @@ void mist_mtl_concurrent_barrier(void) {
 void mist_mtl_end_concurrent(void) {
     if (!g_eng) return;
     @autoreleasepool {
+#if MIST_HAS_METAL4_SDK
         if (g_eng->use_metal4) {
             if (@available(macOS 26.0, *)) {
                 if (g_eng->enc4) {
@@ -690,6 +751,7 @@ void mist_mtl_end_concurrent(void) {
             }
             return;
         }
+#endif
         if (!g_eng->cur_cb) return;
         if (g_eng->cur_enc) {
             [g_eng->cur_enc endEncoding];
@@ -702,6 +764,7 @@ void mist_mtl_end_concurrent(void) {
 void mist_mtl_commit_and_wait(void) {
     if (!g_eng) return;
     @autoreleasepool {
+#if MIST_HAS_METAL4_SDK
         if (g_eng->use_metal4) {
             if (@available(macOS 26.0, *)) {
                 if (!g_eng->cb4) return;
@@ -723,6 +786,7 @@ void mist_mtl_commit_and_wait(void) {
             }
             return;
         }
+#endif
         if (!g_eng->cur_cb) return;
         if (g_eng->cur_enc) {
             [g_eng->cur_enc endEncoding];
@@ -1153,7 +1217,11 @@ void mist_mtl_enc_mxfp4_gather_gemv(
     if (n_active == 0) return;
     MistExpertGatherEntryHost entries[64];
     uint32_t n = n_active <= 64u ? n_active : 64u;
+#if MIST_HAS_RESIDENCY_SET_SDK
     BOOL need_use = (!g_eng->use_metal4 && !g_eng->residency_set);
+#else
+    BOOL need_use = !g_eng->use_metal4;
+#endif
     for (uint32_t i = 0; i < n; i++) {
         id<MTLBuffer> wb = (__bridge id<MTLBuffer>)w_bufs[i];
         id<MTLBuffer> sb = (__bridge id<MTLBuffer>)s_bufs[i];
@@ -1195,7 +1263,11 @@ void mist_mtl_enc_mxfp4_gather_gemm_batch(
     if (n_active == 0) return;
     MistExpertBatchEntryHost entries[64];
     uint32_t n = n_active <= 64u ? n_active : 64u;
+#if MIST_HAS_RESIDENCY_SET_SDK
     BOOL need_use = (!g_eng->use_metal4 && !g_eng->residency_set);
+#else
+    BOOL need_use = !g_eng->use_metal4;
+#endif
     for (uint32_t i = 0; i < n; i++) {
         id<MTLBuffer> wb = (__bridge id<MTLBuffer>)w_bufs[i];
         id<MTLBuffer> sb = (__bridge id<MTLBuffer>)s_bufs[i];
