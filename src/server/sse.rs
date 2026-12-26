@@ -6,17 +6,35 @@ use std::time::Duration;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio::sync::{mpsc, watch};
 
 use crate::engine::GenerateEvent;
 use crate::output::OutputDelta;
 
 use super::format::RequestLogger;
 use super::types::{is_memory_error_message, UsagePayload};
+use super::wait_for_shutdown;
+
+fn cancellable_event_stream(
+    rx: mpsc::UnboundedReceiver<GenerateEvent>,
+    shutdown: watch::Receiver<bool>,
+) -> impl futures_util::Stream<Item = GenerateEvent> {
+    futures_util::stream::unfold(Some((rx, shutdown)), |state| async move {
+        let (mut rx, mut shutdown) = state?;
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => {
+                drop(rx);
+                None
+            }
+            ev = rx.recv() => ev.map(|ev| (ev, Some((rx, shutdown)))),
+        }
+    })
+}
 
 pub(super) fn chat_sse_response(
     rx: mpsc::UnboundedReceiver<GenerateEvent>,
+    shutdown: watch::Receiver<bool>,
     id: String,
     created: u64,
     model: String,
@@ -39,7 +57,7 @@ pub(super) fn chat_sse_response(
         Ok::<Event, Infallible>(Event::default().data(init_chunk.to_string()))
     });
 
-    let body_stream = UnboundedReceiverStream::new(rx).flat_map(move |ev| {
+    let body_stream = cancellable_event_stream(rx, shutdown).flat_map(move |ev| {
         let mut events: Vec<Result<Event, Infallible>> = Vec::new();
         match ev {
             GenerateEvent::Started(info) => {
@@ -127,13 +145,14 @@ pub(super) fn chat_sse_response(
 
 pub(super) fn completion_sse_response(
     rx: mpsc::UnboundedReceiver<GenerateEvent>,
+    shutdown: watch::Receiver<bool>,
     id: String,
     created: u64,
     model: String,
     include_usage: bool,
     mut logger: RequestLogger,
 ) -> Response {
-    let stream = UnboundedReceiverStream::new(rx).flat_map(move |ev| {
+    let stream = cancellable_event_stream(rx, shutdown).flat_map(move |ev| {
         let mut events: Vec<Result<Event, Infallible>> = Vec::new();
         match ev {
             GenerateEvent::Started(info) => {

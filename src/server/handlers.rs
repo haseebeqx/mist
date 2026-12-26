@@ -16,7 +16,7 @@ use super::types::{
     ApiError, ChatCompletionRequest, CompletionRequest, OpenAiToolCall, ResponseFormat, StopParam,
     UsagePayload,
 };
-use super::AppState;
+use super::{is_shutting_down, wait_for_shutdown, AppState};
 
 pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let info = state.backend.model_info();
@@ -133,6 +133,11 @@ pub(super) async fn chat_completions_handler(
         log_vision: false,
     };
 
+    let mut shutdown = state.shutdown.clone();
+    if is_shutting_down(&shutdown) {
+        return Err(ApiError::service_unavailable("server is shutting down"));
+    }
+
     let model_name = body
         .model
         .unwrap_or_else(|| state.backend.model_info().id.clone());
@@ -160,6 +165,7 @@ pub(super) async fn chat_completions_handler(
             .unwrap_or(false);
         return Ok(chat_sse_response(
             rx,
+            shutdown,
             completion_id,
             created,
             model_name,
@@ -171,7 +177,18 @@ pub(super) async fn chat_completions_handler(
     let mut comp = ParsedCompletion::default();
     let mut final_stats: Option<GenerateStats> = None;
 
-    while let Some(ev) = rx.recv().await {
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => {
+                drop(rx);
+                return Err(ApiError::service_unavailable("server is shutting down"));
+            }
+            maybe_ev = rx.recv() => match maybe_ev {
+                Some(ev) => ev,
+                None => break,
+            }
+        };
         match ev {
             GenerateEvent::Started(info) => logger.on_started(&info),
             GenerateEvent::Delta(d) => {
@@ -259,6 +276,11 @@ pub(super) async fn completions_handler(
         log_vision: false,
     };
 
+    let mut shutdown = state.shutdown.clone();
+    if is_shutting_down(&shutdown) {
+        return Err(ApiError::service_unavailable("server is shutting down"));
+    }
+
     let model_name = body
         .model
         .unwrap_or_else(|| state.backend.model_info().id.clone());
@@ -286,6 +308,7 @@ pub(super) async fn completions_handler(
             .unwrap_or(false);
         return Ok(completion_sse_response(
             rx,
+            shutdown,
             completion_id,
             created,
             model_name,
@@ -297,7 +320,18 @@ pub(super) async fn completions_handler(
     let mut text = String::new();
     let mut final_stats: Option<GenerateStats> = None;
 
-    while let Some(ev) = rx.recv().await {
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => {
+                drop(rx);
+                return Err(ApiError::service_unavailable("server is shutting down"));
+            }
+            maybe_ev = rx.recv() => match maybe_ev {
+                Some(ev) => ev,
+                None => break,
+            }
+        };
         match ev {
             GenerateEvent::Started(info) => logger.on_started(&info),
             GenerateEvent::Delta(d) => {

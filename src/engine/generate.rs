@@ -1,5 +1,6 @@
 //! Request execution: prompt formatting, prefix-cache prefill and decoding (standard / MTP-3).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,14 @@ enum PrefillOutcome {
     Ready(PrefillReady),
 }
 
+#[inline]
+pub(super) fn is_cancelled(
+    tx: &mpsc::UnboundedSender<GenerateEvent>,
+    shutdown: &AtomicBool,
+) -> bool {
+    tx.is_closed() || shutdown.load(Ordering::Acquire)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_generate<E: ExpertStore>(
     model: &NemoChonkModel<'_, E>,
@@ -46,7 +55,11 @@ pub(super) fn execute_generate<E: ExpertStore>(
     mem_mgr: &Arc<MemoryManager>,
     request_id: u64,
     tx: &mpsc::UnboundedSender<GenerateEvent>,
+    shutdown: &AtomicBool,
 ) -> Result<GenerateStats> {
+    if is_cancelled(tx, shutdown) {
+        return Ok(make_cancelled_stats(0, 0, 0, 0.0, 0.0, 0.0, model, state));
+    }
     let (formatted, img_table) = match &req.input {
         PromptInput::Chat {
             messages,
@@ -138,6 +151,7 @@ pub(super) fn execute_generate<E: ExpertStore>(
         mem_mgr,
         request_id,
         tx,
+        shutdown,
     )
 }
 
@@ -154,10 +168,23 @@ fn run_prefill<'a, E: ExpertStore>(
     request_id: u64,
     sampler: &mut Sampler,
     tx: &mpsc::UnboundedSender<GenerateEvent>,
+    shutdown: &AtomicBool,
 ) -> Result<PrefillOutcome> {
     let prompt_ids = &prompt.token_ids;
     if prompt_ids.is_empty() {
         bail!("prompt produced zero tokens");
+    }
+    if is_cancelled(tx, shutdown) {
+        return Ok(PrefillOutcome::Cancelled(make_cancelled_stats(
+            prompt_ids.len(),
+            0,
+            0,
+            0.0,
+            0.0,
+            0.0,
+            model,
+            state,
+        )));
     }
 
     let emb_overrides = if prompt.has_images() {
@@ -276,7 +303,7 @@ fn run_prefill<'a, E: ExpertStore>(
             }
             let mut chunk_offset = 0usize;
             while chunk_offset < rem_prefix.len() {
-                if tx.is_closed() {
+                if is_cancelled(tx, shutdown) {
                     return Ok(PrefillOutcome::Cancelled(make_cancelled_stats(
                         prompt_ids.len(),
                         skipped,
@@ -323,6 +350,19 @@ fn run_prefill<'a, E: ExpertStore>(
                     Err(e) => return Err(e),
                 }
                 chunk_offset += take;
+
+                if is_cancelled(tx, shutdown) {
+                    return Ok(PrefillOutcome::Cancelled(make_cancelled_stats(
+                        prompt_ids.len(),
+                        skipped,
+                        0,
+                        t_prefill.elapsed().as_secs_f64(),
+                        t_prefill_eval.elapsed().as_secs_f64(),
+                        0.0,
+                        model,
+                        state,
+                    )));
+                }
 
                 if let Some(ref mtp) = model.mtp {
                     let h_new = &prefill_hidden[mtp_synced..];
@@ -374,6 +414,18 @@ fn run_prefill<'a, E: ExpertStore>(
             }
         } else {
             for (offset, &tok) in rem_prefix.iter().enumerate() {
+                if is_cancelled(tx, shutdown) {
+                    return Ok(PrefillOutcome::Cancelled(make_cancelled_stats(
+                        prompt_ids.len(),
+                        skipped,
+                        0,
+                        t_prefill.elapsed().as_secs_f64(),
+                        t_prefill_eval.elapsed().as_secs_f64(),
+                        0.0,
+                        model,
+                        state,
+                    )));
+                }
                 let abs_pos = skipped + offset;
                 let ov = emb_overrides.and_then(|o| o.get(abs_pos));
                 model.forward_token_with_emb(tok, ov, state, false, None)?;
@@ -386,6 +438,19 @@ fn run_prefill<'a, E: ExpertStore>(
                 }
             }
         }
+    }
+
+    if is_cancelled(tx, shutdown) {
+        return Ok(PrefillOutcome::Cancelled(make_cancelled_stats(
+            prompt_ids.len(),
+            skipped,
+            0,
+            t_prefill.elapsed().as_secs_f64(),
+            t_prefill_eval.elapsed().as_secs_f64(),
+            0.0,
+            model,
+            state,
+        )));
     }
 
     if let Some(ref mtp) = model.mtp {
@@ -503,6 +568,7 @@ fn run_decode<'a, E: ExpertStore>(
     sampling: &SamplingParams,
     keep_session_eos: bool,
     tx: &mpsc::UnboundedSender<GenerateEvent>,
+    shutdown: &AtomicBool,
 ) -> Result<GenerateStats> {
     // --- Decode: Native MTP-3 + FR-Spec-32K + Bayes-SVIP (Metal) or Standard (CPU) ---
     let t_decode = Instant::now();
@@ -534,7 +600,7 @@ fn run_decode<'a, E: ExpertStore>(
     };
 
     while generated < sampling.max_tokens {
-        if tx.is_closed() {
+        if is_cancelled(tx, shutdown) {
             cancelled = true;
             break;
         }
@@ -601,6 +667,10 @@ fn run_decode<'a, E: ExpertStore>(
                 if drafts_run > 0 {
                     let ms_per_d = t_dr.elapsed().as_secs_f32() * 1000.0 / drafts_run as f32;
                     ema_draft_ms = 0.85 * ema_draft_ms + 0.15 * ms_per_d;
+                }
+                if is_cancelled(tx, shutdown) {
+                    cancelled = true;
+                    break;
                 }
 
                 let draft_k = proposals.len();
@@ -927,6 +997,7 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
     mem_mgr: &Arc<MemoryManager>,
     request_id: u64,
     tx: &mpsc::UnboundedSender<GenerateEvent>,
+    shutdown: &AtomicBool,
 ) -> Result<GenerateStats> {
     match run_prefill(
         model,
@@ -939,6 +1010,7 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
         request_id,
         sampler,
         tx,
+        shutdown,
     )? {
         PrefillOutcome::Cancelled(stats) => Ok(stats),
         PrefillOutcome::Ready(p) => run_decode(
@@ -954,6 +1026,7 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
             sampling,
             keep_session_eos,
             tx,
+            shutdown,
         ),
     }
 }

@@ -381,3 +381,294 @@ fn splash_style_speed_log_formatting() {
         "12:17:07 Error · engine unavailable"
     );
 }
+
+struct HangingBackend {
+    info: ModelInfo,
+    started_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    shutdown_called: std::sync::atomic::AtomicBool,
+    active_tx: std::sync::Mutex<Option<mpsc::UnboundedSender<GenerateEvent>>>,
+}
+
+impl HangingBackend {
+    fn new() -> (Self, oneshot::Receiver<()>) {
+        let (started_tx, started_rx) = oneshot::channel();
+        (
+            Self {
+                info: MockBackend::new().info,
+                started_tx: std::sync::Mutex::new(Some(started_tx)),
+                shutdown_called: std::sync::atomic::AtomicBool::new(false),
+                active_tx: std::sync::Mutex::new(None),
+            },
+            started_rx,
+        )
+    }
+
+    fn is_shutdown_called(&self) -> bool {
+        self.shutdown_called
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn is_receiver_closed(&self) -> bool {
+        self.active_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|tx| tx.is_closed())
+            .unwrap_or(false)
+    }
+}
+
+impl InferenceBackend for HangingBackend {
+    fn model_info(&self) -> &ModelInfo {
+        &self.info
+    }
+
+    fn generate(&self, _req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(GenerateEvent::Started(GenerateStartInfo {
+            prompt_tokens: 16,
+            cached_prompt_tokens: 0,
+        }));
+        let _ = tx.send(GenerateEvent::Delta(OutputDelta::Content("partial".into())));
+        // Intentionally keep `tx` open without sending `Done` to simulate in-flight generation.
+        *self.active_tx.lock().unwrap() = Some(tx);
+        if let Some(notify) = self.started_tx.lock().unwrap().take() {
+            let _ = notify.send(());
+        }
+        Ok(rx)
+    }
+
+    fn shutdown(&self) {
+        self.shutdown_called
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[tokio::test]
+async fn shutdown_cancels_active_streaming_chat_response() {
+    let (backend, started_rx) = HangingBackend::new();
+    let backend = Arc::new(backend);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let app = build_router_with_shutdown(backend.clone(), shutdown_rx);
+
+    let req_json = serde_json::json!({
+        "messages": [{"role": "user", "content": "Write a very long story"}],
+        "stream": true
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(req_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    started_rx.await.unwrap();
+
+    let mut body = res.into_body();
+    // Read initial chunks while generation is still active.
+    let first = tokio::time::timeout(Duration::from_secs(1), body.frame())
+        .await
+        .expect("timed out waiting for first SSE frame")
+        .expect("stream ended prematurely")
+        .unwrap();
+    let first_bytes = first.into_data().unwrap();
+    assert!(std::str::from_utf8(&first_bytes)
+        .unwrap()
+        .contains(r#""role":"assistant""#));
+
+    // Trigger server shutdown while generation is still open.
+    shutdown_tx.send(true).unwrap();
+
+    // Stream must terminate promptly without waiting for `GenerateEvent::Done`.
+    let drain = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(frame) = body.frame().await {
+            let _ = frame.unwrap();
+        }
+    })
+    .await;
+    assert!(drain.is_ok(), "SSE stream hung after shutdown signal");
+    assert!(
+        backend.is_receiver_closed(),
+        "engine receiver was not dropped on shutdown"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_cancels_active_streaming_completion_response() {
+    let (backend, started_rx) = HangingBackend::new();
+    let backend = Arc::new(backend);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let app = build_router_with_shutdown(backend.clone(), shutdown_rx);
+
+    let req_json = serde_json::json!({
+        "prompt": "Once upon a time",
+        "stream": true
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(req_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    started_rx.await.unwrap();
+
+    let mut body = res.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(1), body.frame())
+        .await
+        .expect("timed out waiting for first completion SSE frame")
+        .expect("stream ended prematurely")
+        .unwrap();
+    let first_bytes = first.into_data().unwrap();
+    assert!(std::str::from_utf8(&first_bytes)
+        .unwrap()
+        .contains(r#""text":"partial""#));
+
+    shutdown_tx.send(true).unwrap();
+
+    let drain = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(frame) = body.frame().await {
+            let _ = frame.unwrap();
+        }
+    })
+    .await;
+    assert!(
+        drain.is_ok(),
+        "completion SSE stream hung after shutdown signal"
+    );
+    assert!(backend.is_receiver_closed());
+}
+
+#[tokio::test]
+async fn shutdown_cancels_active_non_streaming_chat_request() {
+    let (backend, started_rx) = HangingBackend::new();
+    let backend = Arc::new(backend);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let app = build_router_with_shutdown(backend.clone(), shutdown_rx);
+
+    let req_json = serde_json::json!({
+        "messages": [{"role": "user", "content": "Hello"}],
+        "stream": false
+    });
+    let req_task = tokio::spawn(async move {
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(req_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+
+    started_rx.await.unwrap();
+    shutdown_tx.send(true).unwrap();
+
+    let res = tokio::time::timeout(Duration::from_secs(1), req_task)
+        .await
+        .expect("non-streaming handler hung after shutdown signal")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(backend.is_receiver_closed());
+}
+
+#[tokio::test]
+async fn serve_exits_promptly_on_shutdown_during_active_sse_generation() {
+    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(e) => panic!("failed to bind test listener: {e}"),
+    };
+    let addr = listener.local_addr().unwrap();
+
+    let (backend, started_rx) = HangingBackend::new();
+    let backend = Arc::new(backend);
+    let (sig_tx, sig_rx) = oneshot::channel::<()>();
+
+    let server_backend = backend.clone();
+    let server_task = tokio::spawn(async move {
+        serve_on_listener(
+            listener,
+            server_backend,
+            async move {
+                let _ = sig_rx.await;
+            },
+            std::future::pending(),
+            Duration::from_secs(3),
+        )
+        .await
+    });
+
+    // Connect a real TCP HTTP client and start a streaming request.
+    let stream = match tokio::net::TcpStream::connect(addr).await {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _ = sig_tx.send(());
+            let _ = server_task.await;
+            return;
+        }
+        Err(e) => panic!("failed to connect test client: {e}"),
+    };
+    let body = r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"#;
+    let http_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut written = 0;
+    let req_bytes = http_req.as_bytes();
+    while written < req_bytes.len() {
+        stream.writable().await.unwrap();
+        match stream.try_write(&req_bytes[written..]) {
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("write failed: {e}"),
+        }
+    }
+
+    started_rx.await.unwrap();
+
+    // Drain client socket in background while triggering server shutdown.
+    let client_task = tokio::spawn(async move {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            stream.readable().await.unwrap();
+            match stream.try_read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&received).into_owned()
+    });
+
+    // Simulate pressing Ctrl+C while generation is actively in-flight.
+    sig_tx.send(()).unwrap();
+
+    let server_res = tokio::time::timeout(Duration::from_secs(1), server_task)
+        .await
+        .expect("server hung on shutdown while generating")
+        .unwrap();
+    assert!(server_res.is_ok(), "server returned error: {server_res:?}");
+    assert!(backend.is_shutdown_called());
+    assert!(backend.is_receiver_closed());
+
+    let response_text = tokio::time::timeout(Duration::from_secs(1), client_task)
+        .await
+        .expect("client stream did not close after server shutdown")
+        .unwrap();
+    assert!(response_text.contains("200 OK"));
+}

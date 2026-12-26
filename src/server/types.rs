@@ -42,6 +42,14 @@ impl ApiError {
         }
     }
 
+    pub(super) fn service_unavailable(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: msg.into(),
+            err_type: "server_error",
+        }
+    }
+
     pub(super) fn generation(msg: impl Into<String>) -> Self {
         let msg = msg.into();
         if is_memory_error_message(&msg) {

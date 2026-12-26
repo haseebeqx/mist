@@ -1,5 +1,6 @@
 //! Dedicated high-QoS engine worker thread: model loading, memory budget lifecycle and command loop.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ pub(super) fn run_engine_worker(
     cfg: EngineConfig,
     ready_tx: std_mpsc::SyncSender<Result<ModelInfo>>,
     cmd_rx: std_mpsc::Receiver<WorkerCommand>,
+    shutdown: Arc<AtomicBool>,
 ) {
     let init_res = (|| -> Result<_> {
         let n_threads = pool::default_perf_threads();
@@ -285,9 +287,15 @@ pub(super) fn run_engine_worker(
     let mut last_activity = Instant::now();
     let mut idle_released = false;
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         let cmd = match cmd_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(cmd) => cmd,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 // Background pressure guard even while idle, plus soft idle release of caches.
                 mem_mgr.enforce_pressure();
                 if idle_release_secs > 0
@@ -305,6 +313,9 @@ pub(super) fn run_engine_worker(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         last_activity = Instant::now();
         idle_released = false;
         match cmd {
@@ -347,7 +358,12 @@ pub(super) fn run_engine_worker(
                     &mem_mgr,
                     request_id,
                     &tx,
+                    &shutdown,
                 );
+                if shutdown.load(Ordering::Acquire) {
+                    drop(claim);
+                    break;
+                }
                 match res {
                     Ok(stats) => {
                         let _ = tx.send(GenerateEvent::Done(stats));

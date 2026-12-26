@@ -11,6 +11,7 @@
 //! - On-demand Pixtral Vision Tower (freed immediately after encoding)
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 
 use anyhow::{Context, Result};
@@ -208,6 +209,7 @@ enum WorkerCommand {
 pub struct EngineHandle {
     info: Arc<ModelInfo>,
     tx: std_mpsc::Sender<WorkerCommand>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl EngineHandle {
@@ -215,11 +217,13 @@ impl EngineHandle {
     pub fn spawn(cfg: EngineConfig) -> Result<Self> {
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<ModelInfo>>(1);
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
 
         std::thread::Builder::new()
             .name("mist-engine".into())
             .spawn(move || {
-                worker::run_engine_worker(cfg, ready_tx, cmd_rx);
+                worker::run_engine_worker(cfg, ready_tx, cmd_rx, worker_shutdown);
             })
             .context("failed to spawn mist engine worker thread")?;
 
@@ -230,6 +234,7 @@ impl EngineHandle {
         Ok(Self {
             info: Arc::new(info),
             tx: cmd_tx,
+            shutdown,
         })
     }
 
@@ -240,6 +245,9 @@ impl EngineHandle {
     /// Enqueue a generation request and receive a live stream of structured events.
     /// Dropping the returned receiver immediately cancels in-flight generation.
     pub fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
+        if self.shutdown.load(Ordering::Acquire) {
+            anyhow::bail!("mist engine is shutting down");
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         self.tx
             .send(WorkerCommand::Generate { req, tx })
@@ -259,8 +267,9 @@ impl EngineHandle {
         Ok(())
     }
 
-    /// Gracefully stop the background engine worker thread.
+    /// Gracefully stop the background engine worker thread and cancel any in-flight generation.
     pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
         let _ = self.tx.send(WorkerCommand::Shutdown);
     }
 }

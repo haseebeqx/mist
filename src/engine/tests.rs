@@ -14,3 +14,18 @@ fn batch_scratch_errors_are_retryable_only_for_scratch_reservations() {
         "MTL KV page alloc failed (655360 bytes at page 12)"
     )));
 }
+
+#[test]
+fn generation_cancellation_triggers_on_shutdown_or_closed_receiver() {
+    let shutdown = AtomicBool::new(false);
+    let (tx, rx) = mpsc::unbounded_channel::<GenerateEvent>();
+    assert!(!generate::is_cancelled(&tx, &shutdown));
+
+    shutdown.store(true, Ordering::Release);
+    assert!(generate::is_cancelled(&tx, &shutdown));
+
+    shutdown.store(false, Ordering::Release);
+    assert!(!generate::is_cancelled(&tx, &shutdown));
+    drop(rx);
+    assert!(generate::is_cancelled(&tx, &shutdown));
+}

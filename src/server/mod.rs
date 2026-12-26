@@ -10,24 +10,28 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::Router;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tower_http::cors::CorsLayer;
 
 use crate::engine::{EngineHandle, GenerateEvent, GenerateRequest, ModelInfo};
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB for base64 multimodal images
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Abstraction over the inference backend (implemented by `EngineHandle` and mockable in tests).
 pub trait InferenceBackend: Send + Sync + 'static {
     fn model_info(&self) -> &ModelInfo;
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>>;
+    fn shutdown(&self) {}
 }
 
 impl InferenceBackend for EngineHandle {
@@ -37,6 +41,10 @@ impl InferenceBackend for EngineHandle {
 
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
         EngineHandle::generate(self, req)
+    }
+
+    fn shutdown(&self) {
+        EngineHandle::shutdown(self);
     }
 }
 
@@ -58,11 +66,33 @@ impl Default for ServerConfig {
 #[derive(Clone)]
 pub(super) struct AppState {
     pub(super) backend: Arc<dyn InferenceBackend>,
+    pub(super) shutdown: watch::Receiver<bool>,
+}
+
+pub(super) fn is_shutting_down(rx: &watch::Receiver<bool>) -> bool {
+    *rx.borrow()
+}
+
+pub(super) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    if rx.wait_for(|&shutting_down| shutting_down).await.is_err() && !*rx.borrow() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Build the Axum router with all OpenAI-compatible + health endpoints.
 pub fn build_router(backend: Arc<dyn InferenceBackend>) -> Router {
-    let state = AppState { backend };
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    build_router_with_shutdown(backend, shutdown_rx)
+}
+
+fn build_router_with_shutdown(
+    backend: Arc<dyn InferenceBackend>,
+    shutdown: watch::Receiver<bool>,
+) -> Router {
+    let state = AppState { backend, shutdown };
     Router::new()
         .route("/health", get(handlers::health_handler))
         .route("/v1/models", get(handlers::models_handler))
@@ -82,7 +112,6 @@ pub async fn serve(engine: EngineHandle, cfg: ServerConfig) -> Result<()> {
         .parse()
         .with_context(|| format!("invalid listen address '{}:{}'", cfg.host, cfg.port))?;
     let info = engine.model_info().clone();
-    let app = build_router(Arc::new(engine));
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -96,32 +125,155 @@ pub async fn serve(engine: EngineHandle, cfg: ServerConfig) -> Result<()> {
         "[mist] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server exited with error")?;
-
-    eprintln!("[mist] HTTP server shut down cleanly");
-    Ok(())
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+    let (_signal_guard, first_rx, second_rx) = install_shutdown_signals();
+    let first = async move {
+        let _ = first_rx.await;
     };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
+    let second = async move {
+        if second_rx.await.is_err() {
+            std::future::pending::<()>().await;
         }
     };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+
+    serve_on_listener(
+        listener,
+        Arc::new(engine),
+        first,
+        second,
+        GRACEFUL_SHUTDOWN_TIMEOUT,
+    )
+    .await
+}
+
+async fn serve_on_listener(
+    listener: tokio::net::TcpListener,
+    backend: Arc<dyn InferenceBackend>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    force_shutdown: impl Future<Output = ()> + Send + 'static,
+    grace_timeout: Duration,
+) -> Result<()> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown_tx = Arc::new(shutdown_tx);
+    let app = build_router_with_shutdown(Arc::clone(&backend), shutdown_rx);
+    let (triggered_tx, triggered_rx) = oneshot::channel::<()>();
+
+    let shutdown_tx_signal = Arc::clone(&shutdown_tx);
+    let backend_signal = Arc::clone(&backend);
+    let graceful_signal = async move {
+        shutdown.await;
+        eprintln!("\n[mist] shutdown signal received, cancelling active generation...");
+        let _ = shutdown_tx_signal.send(true);
+        backend_signal.shutdown();
+        let _ = triggered_tx.send(());
+    };
+
+    let mut server = Box::pin(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(graceful_signal)
+            .into_future(),
+    );
 
     tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        res = &mut server => {
+            let _ = shutdown_tx.send(true);
+            backend.shutdown();
+            res.context("HTTP server exited with error")?;
+            eprintln!("[mist] HTTP server shut down cleanly");
+            Ok(())
+        }
+        _ = triggered_rx => {
+            tokio::select! {
+                res = &mut server => {
+                    res.context("HTTP server exited with error")?;
+                    eprintln!("[mist] HTTP server shut down cleanly");
+                    Ok(())
+                }
+                _ = force_shutdown => {
+                    eprintln!("\n[mist] second shutdown signal received, forcing exit");
+                    Ok(())
+                }
+                _ = tokio::time::sleep(grace_timeout) => {
+                    eprintln!("[mist] graceful shutdown timed out; forcing exit");
+                    Ok(())
+                }
+            }
+        }
     }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct ShutdownSignals {
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            let sigint =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+            let sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            Self { sigint, sigterm }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            let int_fut = async {
+                match self.sigint.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+            };
+            let term_fut = async {
+                match self.sigterm.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = int_fut => {},
+                _ = term_fut => {},
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+fn install_shutdown_signals() -> (AbortOnDrop, oneshot::Receiver<()>, oneshot::Receiver<()>) {
+    let mut signals = ShutdownSignals::new();
+    let (first_tx, first_rx) = oneshot::channel();
+    let (second_tx, second_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        signals.recv().await;
+        let _ = first_tx.send(());
+        signals.recv().await;
+        let _ = second_tx.send(());
+    });
+    (AbortOnDrop(handle), first_rx, second_rx)
 }
