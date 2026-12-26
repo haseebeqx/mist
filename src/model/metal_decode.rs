@@ -343,9 +343,10 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         m.ensure_dsa_scores(n_alloc * 4)?;
                     }
                     let dst = &mut m.dsa[*dsa_idx];
-                    dst.ensure_cap(dst.len + 1)?;
+                    dst.ensure_cap_for_write(dst.len + 1, dst.len)?;
                     let pos_idx = dst.len;
-                    let (pg_raw, k_off, v_off, ik_off) = dst.page_write_target(pos_idx);
+                    let is_bf16 = dst.kv_bf16;
+                    let (kv_raw, k_off, v_off, ik_raw, ik_off) = dst.write_targets(pos_idx);
 
                     unsafe {
                         mist_mtl_enc_bf16_gemv(
@@ -358,26 +359,63 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             w.wq.rows as u32,
                             dim,
                         );
-                        mist_mtl_enc_bf16_gemv(
-                            w.wk.mtl().unwrap().raw(),
-                            0,
-                            cur,
-                            0,
-                            pg_raw,
-                            k_off,
-                            hd as u32,
-                            dim,
-                        );
-                        mist_mtl_enc_bf16_gemv(
-                            w.wv.mtl().unwrap().raw(),
-                            0,
-                            cur,
-                            0,
-                            pg_raw,
-                            v_off,
-                            hd as u32,
-                            dim,
-                        );
+                        if is_bf16 {
+                            mist_mtl_enc_bf16_gemv(
+                                w.wk.mtl().unwrap().raw(),
+                                0,
+                                cur,
+                                0,
+                                m.sc.dsa_k.raw(),
+                                0,
+                                hd as u32,
+                                dim,
+                            );
+                            mist_mtl_enc_cast_f32_to_bf16(
+                                m.sc.dsa_k.raw(),
+                                0,
+                                kv_raw,
+                                k_off,
+                                hd as u32,
+                            );
+                            mist_mtl_enc_bf16_gemv(
+                                w.wv.mtl().unwrap().raw(),
+                                0,
+                                cur,
+                                0,
+                                m.sc.dsa_v.raw(),
+                                0,
+                                hd as u32,
+                                dim,
+                            );
+                            mist_mtl_enc_cast_f32_to_bf16(
+                                m.sc.dsa_v.raw(),
+                                0,
+                                kv_raw,
+                                v_off,
+                                hd as u32,
+                            );
+                        } else {
+                            mist_mtl_enc_bf16_gemv(
+                                w.wk.mtl().unwrap().raw(),
+                                0,
+                                cur,
+                                0,
+                                kv_raw,
+                                k_off,
+                                hd as u32,
+                                dim,
+                            );
+                            mist_mtl_enc_bf16_gemv(
+                                w.wv.mtl().unwrap().raw(),
+                                0,
+                                cur,
+                                0,
+                                kv_raw,
+                                v_off,
+                                hd as u32,
+                                dim,
+                            );
+                        }
                         mist_mtl_enc_bf16_gemv(
                             w.idx_wk.mtl().unwrap().raw(),
                             0,
@@ -388,12 +426,11 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             id as u32,
                             dim,
                         );
-                        // Write normalized idx_k DIRECTLY into paged KV buffer on GPU -> ZERO sync!
                         mist_mtl_enc_layer_norm(
                             m.sc.dsa_idx_k_raw.raw(),
                             w.m_idx_k_norm_w.as_ref().unwrap().raw(),
                             w.m_idx_k_norm_b.as_ref().unwrap().raw(),
-                            pg_raw,
+                            ik_raw,
                             ik_off,
                             ieps,
                             id as u32,
@@ -405,22 +442,50 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     if n_kv <= topk {
                         unsafe {
                             if n_kv >= 256 {
-                                mist_mtl_enc_dsa_mqa_split(
+                                if is_bf16 {
+                                    mist_mtl_enc_dsa_mqa_split_bf16(
+                                        m.sc.dsa_q.raw(),
+                                        dst.kv_page_table_raw(),
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                        m.sc.dsa_part_o.raw(),
+                                        m.sc.dsa_part_m.raw(),
+                                        m.sc.dsa_part_l.raw(),
+                                        m.sc.dsa_attn_out.raw(),
+                                        n_kv as u32,
+                                        0,
+                                        8,
+                                    );
+                                } else {
+                                    mist_mtl_enc_dsa_mqa_split(
+                                        m.sc.dsa_q.raw(),
+                                        dst.kv_page_table_raw(),
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                        m.sc.dsa_part_o.raw(),
+                                        m.sc.dsa_part_m.raw(),
+                                        m.sc.dsa_part_l.raw(),
+                                        m.sc.dsa_attn_out.raw(),
+                                        n_kv as u32,
+                                        0,
+                                        8,
+                                    );
+                                }
+                            } else if is_bf16 {
+                                mist_mtl_enc_dsa_mqa_bf16(
                                     m.sc.dsa_q.raw(),
-                                    dst.page_table_raw(),
+                                    dst.kv_page_table_raw(),
                                     std::ptr::null_mut(),
-                                    m.sc.dsa_part_o.raw(),
-                                    m.sc.dsa_part_m.raw(),
-                                    m.sc.dsa_part_l.raw(),
+                                    std::ptr::null_mut(),
                                     m.sc.dsa_attn_out.raw(),
                                     n_kv as u32,
                                     0,
-                                    8,
                                 );
                             } else {
                                 mist_mtl_enc_dsa_mqa(
                                     m.sc.dsa_q.raw(),
-                                    dst.page_table_raw(),
+                                    dst.kv_page_table_raw(),
+                                    std::ptr::null_mut(),
                                     std::ptr::null_mut(),
                                     m.sc.dsa_attn_out.raw(),
                                     n_kv as u32,
@@ -439,8 +504,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             );
                         }
                     } else {
-                        // Experiment 3 + 9: 100% On-GPU Paged Sparse DSA Lightning Indexer + Exact Radix Top-K
-                        // + 8-Split Paged FlashDecoding MQA -> ZERO GPU->CPU sync even at 512K-1M context!!
+                        // Experiment 3 + 9 + 26 + 32 + 35: Split-Tiered On-GPU Sparse DSA!
                         unsafe {
                             mist_mtl_enc_layer_norm(
                                 cur,
@@ -474,7 +538,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             mist_mtl_enc_dsa_indexer(
                                 m.sc.dsa_idx_q.raw(),
                                 m.sc.dsa_idx_w.raw(),
-                                dst.page_table_raw(),
+                                dst.ik_page_table_raw(),
                                 m.sc.dsa_scores.raw(),
                                 n_kv as u32,
                             );
@@ -487,18 +551,48 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 n_kv as u32,
                                 topk as u32,
                             );
-                            mist_mtl_enc_dsa_mqa_split(
-                                m.sc.dsa_q.raw(),
-                                dst.page_table_raw(),
-                                m.sc.dsa_sel_idx.raw(),
-                                m.sc.dsa_part_o.raw(),
-                                m.sc.dsa_part_m.raw(),
-                                m.sc.dsa_part_l.raw(),
-                                m.sc.dsa_attn_out.raw(),
-                                topk as u32,
-                                1,
-                                8,
-                            );
+                            let cold_kv = if dst.has_spilled() {
+                                mist_mtl_commit_and_wait();
+                                let ptr = dst
+                                    .prepare_cold_kv_gather(
+                                        &mut m.sc.dsa_sel_idx.as_u32_mut()[..topk],
+                                        None,
+                                    )?
+                                    .unwrap_or(std::ptr::null_mut());
+                                mist_mtl_begin_batch();
+                                ptr
+                            } else {
+                                std::ptr::null_mut()
+                            };
+                            if is_bf16 {
+                                mist_mtl_enc_dsa_mqa_split_bf16(
+                                    m.sc.dsa_q.raw(),
+                                    dst.kv_page_table_raw(),
+                                    m.sc.dsa_sel_idx.raw(),
+                                    cold_kv,
+                                    m.sc.dsa_part_o.raw(),
+                                    m.sc.dsa_part_m.raw(),
+                                    m.sc.dsa_part_l.raw(),
+                                    m.sc.dsa_attn_out.raw(),
+                                    topk as u32,
+                                    1,
+                                    8,
+                                );
+                            } else {
+                                mist_mtl_enc_dsa_mqa_split(
+                                    m.sc.dsa_q.raw(),
+                                    dst.kv_page_table_raw(),
+                                    m.sc.dsa_sel_idx.raw(),
+                                    cold_kv,
+                                    m.sc.dsa_part_o.raw(),
+                                    m.sc.dsa_part_m.raw(),
+                                    m.sc.dsa_part_l.raw(),
+                                    m.sc.dsa_attn_out.raw(),
+                                    topk as u32,
+                                    1,
+                                    8,
+                                );
+                            }
                             mist_mtl_enc_bf16_gemv(
                                 w.wo.mtl().unwrap().raw(),
                                 0,

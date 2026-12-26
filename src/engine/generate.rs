@@ -42,9 +42,9 @@ pub(super) fn is_cancelled(
     tx.is_closed() || shutdown.load(Ordering::Acquire)
 }
 
-/// Choose the next prefill chunk length, snapping to the next `radix_page_tokens` boundary
-/// when disk radix caching is active so non-aligned restores (e.g. RAM snapshots) still hit
-/// every 1,024-token page boundary.
+/// Choose the next prefill chunk length. When disk radix caching is active (Exp 27), aligns
+/// unaligned restores to the next `radix_page_tokens` boundary and snaps balanced 4K-8K chunks
+/// to exact `radix_page_tokens` multiples so every chunk emits full 1K `_kv.bin` radix pages!
 pub(super) fn next_prefill_chunk_len(
     chunk_start: usize,
     remaining: usize,
@@ -54,10 +54,22 @@ pub(super) fn next_prefill_chunk_len(
 ) -> usize {
     let mut take = chunk_sz.min(remaining);
     if align_radix && radix_page_tokens > 0 {
-        let to_boundary = radix_page_tokens - (chunk_start % radix_page_tokens);
-        take = take.min(to_boundary);
+        let rem_mod = chunk_start % radix_page_tokens;
+        if rem_mod != 0 {
+            let to_boundary = radix_page_tokens - rem_mod;
+            take = take.min(to_boundary);
+        } else if take > radix_page_tokens {
+            take = (take / radix_page_tokens) * radix_page_tokens;
+        }
     }
     take
+}
+
+/// True when fewer than `radix_page_tokens` prefix tokens remain after the current chunk, so
+/// any radix boundary reached by this chunk is the final page-aligned boundary for this prompt.
+#[inline]
+pub(super) fn is_final_radix_boundary(remaining_prefix: usize, radix_page_tokens: usize) -> bool {
+    radix_page_tokens > 0 && remaining_prefix < radix_page_tokens
 }
 
 /// Compute the BLAKE3 chain key for the `skipped / radix_page_tokens` full radix pages
@@ -123,23 +135,37 @@ fn flush_mtp_prefill_hidden<E: ExpertStore>(
 fn maybe_save_radix_boundary(
     prefix_cache: &HiStatePrefixCache,
     prompt_ids: &[u32],
+    radix_saved_pos: &mut usize,
     radix_prev_key: &mut [u8; 32],
     state: &ModelState,
     pt: usize,
+    force_gdp: bool,
 ) {
-    if state.pos >= pt && state.pos.is_multiple_of(pt) && state.pos < prompt_ids.len() {
-        match prefix_cache.save_radix_page(&prompt_ids[..state.pos], radix_prev_key, state) {
-            Ok(new_key) => *radix_prev_key = new_key,
+    let aligned_end = (state.pos / pt) * pt;
+    if aligned_end > *radix_saved_pos && aligned_end < prompt_ids.len() {
+        match prefix_cache.save_radix_chunk_range(
+            &prompt_ids[..aligned_end],
+            *radix_saved_pos,
+            radix_prev_key,
+            state,
+            force_gdp,
+        ) {
+            Ok(new_key) => {
+                *radix_prev_key = new_key;
+                *radix_saved_pos = aligned_end;
+            }
             Err(e) => {
-                // Keep the chain key aligned even if this page was skipped under pressure.
-                if let Ok(next_key) = HiStatePrefixCache::chain_page_key(
-                    radix_prev_key,
-                    &prompt_ids[state.pos - pt..state.pos],
-                ) {
-                    *radix_prev_key = next_key;
+                for s in (*radix_saved_pos..aligned_end).step_by(pt) {
+                    if let Ok(next_key) = HiStatePrefixCache::chain_page_key(
+                        radix_prev_key,
+                        &prompt_ids[s..s + pt],
+                    ) {
+                        *radix_prev_key = next_key;
+                    }
                 }
+                *radix_saved_pos = aligned_end;
                 if std::env::var_os("MIST_MEM_LOG").is_some() {
-                    eprintln!("[mist-mem] optional radix page save skipped: {e:#}");
+                    eprintln!("[mist-mem] optional radix chunk save skipped: {e:#}");
                 }
             }
         }
@@ -326,16 +352,13 @@ fn run_prefill<'a, E: ExpertStore>(
     let last_prompt_tok = prompt_ids[last_prompt_idx];
     let mut prefill_hidden: Vec<Vec<f32>> = Vec::new();
     let want_mtp_prefill = model.mtp.is_some();
-    // memory-bounded balanced chunking. Default max is MAX_METAL_PREFILL_CHUNK
-    // (8,192 tokens); when disk radix prefix pages are enabled keep exact 1,024-token
-    // boundaries so every 1,024-token page snapshot is emitted (unless MIST_PREFILL_CHUNK
-    // explicitly overrides). `--prefix-cache none` / RAM-only cache unlock balanced 8K chunks.
+    // Experiment 17 + 27: Decoupled balanced 4K-8K prefill chunks snapped to 1,024-token
+    // boundaries when disk radix caching is active -> 2.73x fewer MoE sweeps & 4.5x fewer GDP files!
     let chunk_env = std::env::var("MIST_PREFILL_CHUNK").ok();
     let align_radix = chunk_env.is_none()
         && use_prefix_cache
         && !had_prior_state
         && prefix_cache.has_disk_cache();
-    let preserve_radix = align_radix && model.metal_enabled;
     let mut chunk_max = if model.metal_enabled {
         MAX_METAL_PREFILL_CHUNK
     } else {
@@ -343,8 +366,6 @@ fn run_prefill<'a, E: ExpertStore>(
     };
     if let Some(v) = chunk_env.as_deref().and_then(|v| v.parse::<usize>().ok()) {
         chunk_max = v.clamp(MIN_PREFILL_CHUNK, 16_384);
-    } else if preserve_radix {
-        chunk_max = chunk_max.min(HiStatePrefixCache::RADIX_PAGE_TOKENS);
     }
     let hidden_chunk_max = if want_mtp_prefill {
         if rem_prefix.len() >= 4 {
@@ -389,6 +410,7 @@ fn run_prefill<'a, E: ExpertStore>(
 
     if !rem_prefix.is_empty() {
         let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
+        let mut radix_saved_pos = (skipped / pt) * pt;
         let mut radix_prev_key = if use_prefix_cache && !had_prior_state {
             compute_radix_prev_key(prompt_ids, skipped, pt)?
         } else {
@@ -396,10 +418,15 @@ fn run_prefill<'a, E: ExpertStore>(
         };
 
         if rem_prefix.len() >= 4 {
-            let mut chunk_sz = if model.metal_enabled && !preserve_radix {
+            let mut chunk_sz = if model.metal_enabled {
                 // Balanced split avoids tiny tail chunks with poor GEMM tile fill.
                 let n_chunks = rem_prefix.len().div_ceil(chunk_max.max(1)).max(1);
-                rem_prefix.len().div_ceil(n_chunks).max(1)
+                let bal = rem_prefix.len().div_ceil(n_chunks).max(1);
+                if align_radix && bal >= pt {
+                    bal.div_ceil(pt).saturating_mul(pt).min(chunk_max)
+                } else {
+                    bal
+                }
             } else {
                 chunk_max
             };
@@ -483,12 +510,16 @@ fn run_prefill<'a, E: ExpertStore>(
                 )?;
 
                 if use_prefix_cache && !had_prior_state {
+                    let is_last_radix_boundary =
+                        is_final_radix_boundary(rem_prefix.len() - chunk_offset, pt);
                     maybe_save_radix_boundary(
                         prefix_cache,
                         prompt_ids,
+                        &mut radix_saved_pos,
                         &mut radix_prev_key,
                         state,
                         pt,
+                        is_last_radix_boundary,
                     );
                 }
             }
@@ -534,9 +565,11 @@ fn run_prefill<'a, E: ExpertStore>(
                     maybe_save_radix_boundary(
                         prefix_cache,
                         prompt_ids,
+                        &mut radix_saved_pos,
                         &mut radix_prev_key,
                         state,
                         pt,
+                        true,
                     );
                 }
             }

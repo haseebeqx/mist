@@ -20,6 +20,7 @@ constant bool FC_EVEN_M   [[function_constant(0)]];
 constant uint FC_BATCH_B  [[function_constant(1)]];
 constant bool FC_HAS_RELU [[function_constant(2)]];
 constant bool FC_USE_SEL  [[function_constant(3)]];
+constant bool FC_HAS_COLD [[function_constant(4)]];
 
 inline float sigmoid_f(float x) {
     return 1.0f / (1.0f + exp(-x));
@@ -405,6 +406,7 @@ kernel void dsa_mqa_attn_k(
     device float               *out      [[buffer(3)]], // [16, 256]
     constant uint              &n_act    [[buffer(4)]],
     constant uint              &use_sel  [[buffer(5)]],
+    device const float         *cold_kv  [[buffer(6)]], // optional [M, 512] interleaved [K(256)|V(256)]
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id   [[simdgroup_index_in_threadgroup]] // 0..15 = Q head
 ) {
@@ -422,13 +424,17 @@ kernel void dsa_mqa_attn_k(
     threadgroup float sh_v[256];
 
     for (uint i = 0; i < n_act; i++) {
-        uint t = FC_USE_SEL ? sel_idx[i] : i;
-        device const float *pbase = kv_pages[t >> 8].base;
-        uint tok = t & 255u;
-        if (tid < 256) {
-            sh_k[tid] = pbase[tok * 256u + tid];
+        uint raw_t = FC_USE_SEL ? sel_idx[i] : i;
+        if (FC_HAS_COLD && (raw_t & 0x80000000u)) {
+            uint slot = raw_t & 0x7FFFFFFFu;
+            device const float *cbase = cold_kv + (ulong)slot * 512u;
+            if (tid < 256) sh_k[tid] = cbase[tid];
+            else           sh_v[tid - 256] = cbase[256u + (tid - 256)];
         } else {
-            sh_v[tid - 256] = pbase[65536u + tok * 256u + (tid - 256)];
+            device const float *pbase = kv_pages[raw_t >> 8].base;
+            uint tok = raw_t & 255u;
+            if (tid < 256) sh_k[tid] = pbase[tok * 256u + tid];
+            else           sh_v[tid - 256] = pbase[65536u + tok * 256u + (tid - 256)];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -455,7 +461,7 @@ kernel void dsa_mqa_attn_k(
     *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
 }
 
-// 10b. Split-KV FlashDecoding Paged MQA Attention (8 parallel threadgroups -> 8 GPU cores!)
+// 10b. Split-KV FlashDecoding Paged MQA Attention (8 parallel threadgroups, Exp 34 4-key vectorized!)
 kernel void dsa_mqa_split_k(
     device const float         *Q        [[buffer(0)]], // [16, 256]
     device const MistKvPagePtr *kv_pages [[buffer(1)]], // [n_pages]
@@ -466,6 +472,7 @@ kernel void dsa_mqa_split_k(
     constant uint              &n_act    [[buffer(6)]],
     constant uint              &use_sel  [[buffer(7)]],
     constant uint              &n_splits [[buffer(8)]],
+    device const float         *cold_kv  [[buffer(9)]],
     uint sp        [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id   [[simdgroup_index_in_threadgroup]]
@@ -483,34 +490,50 @@ kernel void dsa_mqa_split_k(
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
     float m = -INFINITY, l = 0.0f;
 
-    threadgroup float sh_k[256];
-    threadgroup float sh_v[256];
+    threadgroup float4 sh_k[4][64];
+    threadgroup float4 sh_v[4][64];
+    uint lk = tid >> 7;
+    uint is_v = (tid >> 6) & 1u;
+    uint v4 = tid & 63u;
 
-    for (uint i = is; i < ie; i++) {
-        uint t = FC_USE_SEL ? sel_idx[i] : i;
-        device const float *pbase = kv_pages[t >> 8].base;
-        uint tok = t & 255u;
-        if (tid < 256) {
-            sh_k[tid] = pbase[tok * 256u + tid];
-        } else {
-            sh_v[tid - 256] = pbase[65536u + tok * 256u + (tid - 256)];
+    for (uint i0 = is; i0 < ie; i0 += 4u) {
+        uint cnt = min(4u, ie - i0);
+        if (lk < cnt) {
+            uint raw_t = FC_USE_SEL ? sel_idx[i0 + lk] : (i0 + lk);
+            device const float *src;
+            if (FC_HAS_COLD && (raw_t & 0x80000000u)) {
+                uint slot = raw_t & 0x7FFFFFFFu;
+                src = cold_kv + (ulong)slot * 512u + (is_v ? 256u : 0u);
+            } else {
+                device const float *pbase = kv_pages[raw_t >> 8].base;
+                uint tok = raw_t & 255u;
+                src = pbase + (is_v ? 65536u : 0u) + tok * 256u;
+            }
+            float4 val = *(device const float4 *)(src + v4 * 4u);
+            if (is_v == 0u) sh_k[lk][v4] = val; else sh_v[lk][v4] = val;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float4 k0 = *(threadgroup float4 *)(sh_k + simd_lane * 8);
-        float4 k1 = *(threadgroup float4 *)(sh_k + simd_lane * 8 + 4);
-        float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+        for (uint j = 0; j < cnt; j++) {
+            float4 k0 = sh_k[j][simd_lane * 2u];
+            float4 k1 = sh_k[j][simd_lane * 2u + 1u];
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
 
-        float m_new = max(m, s);
-        float e_old = (l == 0.0f) ? 0.0f : exp(m - m_new);
-        float e_new = exp(s - m_new);
-        l = l * e_old + e_new;
-        m = m_new;
-
-        float4 v0 = *(threadgroup float4 *)(sh_v + simd_lane * 8);
-        float4 v1 = *(threadgroup float4 *)(sh_v + simd_lane * 8 + 4);
-        o0 = o0 * e_old + v0 * e_new;
-        o1 = o1 * e_old + v1 * e_new;
+            float4 v0 = sh_v[j][simd_lane * 2u];
+            float4 v1 = sh_v[j][simd_lane * 2u + 1u];
+            if (s > m) {
+                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
+                l = l * e_old + 1.0f;
+                m = s;
+                o0 = o0 * e_old + v0;
+                o1 = o1 * e_old + v1;
+            } else {
+                float e_new = exp(s - m);
+                l += e_new;
+                o0 = o0 + v0 * e_new;
+                o1 = o1 + v1 * e_new;
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -556,7 +579,7 @@ kernel void dsa_mqa_merge_k(
     *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
 }
 
-// 10d. Batched Causal Paged DSA MQA Attention for Metal Prefill (1 threadgroup per query token!)
+// 10d. Batched Causal Paged DSA MQA Attention for Metal Prefill (Exp 34 4-key vectorized, 6-buf fast path)
 kernel void dsa_mqa_batch_k(
     device const float         *Q        [[buffer(0)]], // [T, 16, 256]
     device const MistKvPagePtr *kv_pages [[buffer(1)]], // [n_pages]
@@ -582,38 +605,42 @@ kernel void dsa_mqa_batch_k(
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
     float m = -INFINITY, l = 0.0f;
 
-    threadgroup float sh_k[256];
-    threadgroup float sh_v[256];
+    threadgroup float4 sh_k[4][64];
+    threadgroup float4 sh_v[4][64];
+    uint lk = tid >> 7;
+    uint is_v = (tid >> 6) & 1u;
+    uint v4 = tid & 63u;
 
-    for (uint i = 0; i < n_act; i++) {
-        uint t = use_sel ? my_sel[i] : i;
-        device const float *pbase = kv_pages[t >> 8].base;
-        uint tok = t & 255u;
-        if (tid < 256) {
-            sh_k[tid] = pbase[tok * 256u + tid];
-        } else {
-            sh_v[tid - 256] = pbase[65536u + tok * 256u + (tid - 256)];
+    for (uint i0 = 0; i0 < n_act; i0 += 4u) {
+        uint cnt = min(4u, n_act - i0);
+        if (lk < cnt) {
+            uint t = use_sel ? my_sel[i0 + lk] : (i0 + lk);
+            device const float *pbase = kv_pages[t >> 8].base;
+            uint tok = t & 255u;
+            if (is_v == 0u) sh_k[lk][v4] = *(device const float4 *)(pbase + tok * 256u + v4 * 4u);
+            else            sh_v[lk][v4] = *(device const float4 *)(pbase + 65536u + tok * 256u + v4 * 4u);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float4 k0 = *(threadgroup float4 *)(sh_k + simd_lane * 8);
-        float4 k1 = *(threadgroup float4 *)(sh_k + simd_lane * 8 + 4);
-        float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+        for (uint j = 0; j < cnt; j++) {
+            float4 k0 = sh_k[j][simd_lane * 2u];
+            float4 k1 = sh_k[j][simd_lane * 2u + 1u];
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
 
-        // single-exp online softmax (exploits exp(0)=1 exactly -> bit-identical!)
-        float4 v0 = *(threadgroup float4 *)(sh_v + simd_lane * 8);
-        float4 v1 = *(threadgroup float4 *)(sh_v + simd_lane * 8 + 4);
-        if (s > m) {
-            float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
-            l = l * e_old + 1.0f;
-            m = s;
-            o0 = o0 * e_old + v0;
-            o1 = o1 * e_old + v1;
-        } else {
-            float e_new = exp(s - m);
-            l += e_new;
-            o0 = o0 + v0 * e_new;
-            o1 = o1 + v1 * e_new;
+            float4 v0 = sh_v[j][simd_lane * 2u];
+            float4 v1 = sh_v[j][simd_lane * 2u + 1u];
+            if (s > m) {
+                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
+                l = l * e_old + 1.0f;
+                m = s;
+                o0 = o0 * e_old + v0;
+                o1 = o1 * e_old + v1;
+            } else {
+                float e_new = exp(s - m);
+                l += e_new;
+                o0 = o0 + v0 * e_new;
+                o1 = o1 + v1 * e_new;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -624,11 +651,408 @@ kernel void dsa_mqa_batch_k(
     *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
 }
 
-// 11. DSA Batched 4-Head Paged Lightning Indexer Scoring
+// 10e. Tier-2 Cold-KV Variant of dsa_mqa_batch_k (dispatched ONLY when cold_kv != NULL!)
+kernel void dsa_mqa_batch_cold_k(
+    device const float         *Q        [[buffer(0)]],
+    device const MistKvPagePtr *kv_pages [[buffer(1)]],
+    device const uint          *sel_idx  [[buffer(2)]],
+    device float               *out      [[buffer(3)]],
+    constant uint              &base_pos [[buffer(4)]],
+    constant uint              &topk     [[buffer(5)]],
+    device const float         *cold_kv  [[buffer(6)]],
+    uint ti        [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint h = simd_id;
+    uint tid = h * 32 + simd_lane;
+    uint n_kv = base_pos + ti + 1u;
+    bool use_sel = (n_kv > topk);
+    uint n_act = use_sel ? topk : n_kv;
+    device const uint *my_sel = sel_idx + (ulong)ti * topk;
+    float scale = rsqrt(256.0f);
+
+    device const float *qh = Q + ((ulong)ti * 16u + h) * 256u;
+    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
+    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    threadgroup float4 sh_k[4][64];
+    threadgroup float4 sh_v[4][64];
+    uint lk = tid >> 7;
+    uint is_v = (tid >> 6) & 1u;
+    uint v4 = tid & 63u;
+
+    for (uint i0 = 0; i0 < n_act; i0 += 4u) {
+        uint cnt = min(4u, n_act - i0);
+        if (lk < cnt) {
+            uint raw_t = use_sel ? my_sel[i0 + lk] : (i0 + lk);
+            if (raw_t & 0x80000000u) {
+                uint slot = raw_t & 0x7FFFFFFFu;
+                device const float *cbase = cold_kv + (ulong)slot * 512u;
+                if (is_v == 0u) sh_k[lk][v4] = *(device const float4 *)(cbase + v4 * 4u);
+                else            sh_v[lk][v4] = *(device const float4 *)(cbase + 256u + v4 * 4u);
+            } else {
+                device const float *pbase = kv_pages[raw_t >> 8].base;
+                uint tok = raw_t & 255u;
+                if (is_v == 0u) sh_k[lk][v4] = *(device const float4 *)(pbase + tok * 256u + v4 * 4u);
+                else            sh_v[lk][v4] = *(device const float4 *)(pbase + 65536u + tok * 256u + v4 * 4u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0; j < cnt; j++) {
+            float4 k0 = sh_k[j][simd_lane * 2u];
+            float4 k1 = sh_k[j][simd_lane * 2u + 1u];
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+
+            float4 v0 = sh_v[j][simd_lane * 2u];
+            float4 v1 = sh_v[j][simd_lane * 2u + 1u];
+            if (s > m) {
+                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
+                l = l * e_old + 1.0f;
+                m = s;
+                o0 = o0 * e_old + v0;
+                o1 = o1 * e_old + v1;
+            } else {
+                float e_new = exp(s - m);
+                l += e_new;
+                o0 = o0 + v0 * e_new;
+                o1 = o1 + v1 * e_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l = 1.0f / l;
+    device float *oh = out + ((ulong)ti * 16u + h) * 256u;
+    *(device float4 *)(oh + simd_lane * 8)     = o0 * inv_l;
+    *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
+}
+
+// 10f. Experiment 35: Exact IEEE Round-to-Nearest-Even F32 -> BF16 cast kernel
+kernel void cast_f32_to_bf16_k(
+    device const float *src [[buffer(0)]],
+    device ushort      *dst [[buffer(1)]],
+    constant uint      &n   [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= n) return;
+    uint u = as_type<uint>(src[gid]);
+    uint r = u + 0x7FFFu + ((u >> 16) & 1u);
+    dst[gid] = ushort(r >> 16);
+}
+
+// 10g. Experiment 35: BF16 K+V Decode Paged MQA Attention
+kernel void dsa_mqa_attn_bf16_k(
+    device const float         *Q        [[buffer(0)]],
+    device const MistKvPagePtr *kv_pages [[buffer(1)]],
+    device const uint          *sel_idx  [[buffer(2)]],
+    device float               *out      [[buffer(3)]],
+    constant uint              &n_act    [[buffer(4)]],
+    constant uint              &use_sel  [[buffer(5)]],
+    device const ushort        *cold_kv  [[buffer(6)]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint h = simd_id;
+    uint tid = h * 32 + simd_lane;
+    float scale = rsqrt(256.0f);
+
+    device const float *qh = Q + h * 256;
+    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
+    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    threadgroup ushort sh_k[256];
+    threadgroup ushort sh_v[256];
+
+    for (uint i = 0; i < n_act; i++) {
+        uint raw_t = FC_USE_SEL ? sel_idx[i] : i;
+        if (FC_HAS_COLD && (raw_t & 0x80000000u)) {
+            uint slot = raw_t & 0x7FFFFFFFu;
+            device const ushort *cbase = cold_kv + (ulong)slot * 512u;
+            if (tid < 256) sh_k[tid] = cbase[tid];
+            else           sh_v[tid - 256] = cbase[256u + (tid - 256)];
+        } else {
+            device const ushort *pbase = (device const ushort *)kv_pages[raw_t >> 8].base;
+            uint tok = raw_t & 255u;
+            if (tid < 256) sh_k[tid] = pbase[tok * 256u + tid];
+            else           sh_v[tid - 256] = pbase[65536u + tok * 256u + (tid - 256)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ushort4 uk0 = *(threadgroup ushort4 *)(sh_k + simd_lane * 8);
+        ushort4 uk1 = *(threadgroup ushort4 *)(sh_k + simd_lane * 8 + 4);
+        float4 k0 = as_type<float4>(uint4(uk0) << 16u);
+        float4 k1 = as_type<float4>(uint4(uk1) << 16u);
+        float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+
+        float m_new = max(m, s);
+        float e_old = (l == 0.0f) ? 0.0f : exp(m - m_new);
+        float e_new = exp(s - m_new);
+        l = l * e_old + e_new;
+        m = m_new;
+
+        ushort4 uv0 = *(threadgroup ushort4 *)(sh_v + simd_lane * 8);
+        ushort4 uv1 = *(threadgroup ushort4 *)(sh_v + simd_lane * 8 + 4);
+        float4 v0 = as_type<float4>(uint4(uv0) << 16u);
+        float4 v1 = as_type<float4>(uint4(uv1) << 16u);
+        o0 = o0 * e_old + v0 * e_new;
+        o1 = o1 * e_old + v1 * e_new;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l = 1.0f / l;
+    device float *oh = out + h * 256;
+    *(device float4 *)(oh + simd_lane * 8)     = o0 * inv_l;
+    *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
+}
+
+// 10h. Experiment 35: BF16 K+V Split-KV FlashDecoding Paged MQA
+kernel void dsa_mqa_split_bf16_k(
+    device const float         *Q        [[buffer(0)]],
+    device const MistKvPagePtr *kv_pages [[buffer(1)]],
+    device const uint          *sel_idx  [[buffer(2)]],
+    device float               *part_o   [[buffer(3)]],
+    device float               *part_m   [[buffer(4)]],
+    device float               *part_l   [[buffer(5)]],
+    constant uint              &n_act    [[buffer(6)]],
+    constant uint              &use_sel  [[buffer(7)]],
+    constant uint              &n_splits [[buffer(8)]],
+    device const ushort        *cold_kv  [[buffer(9)]],
+    uint sp        [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint chunk = (n_act + n_splits - 1u) / n_splits;
+    uint is = min(sp * chunk, n_act);
+    uint ie = min(is + chunk, n_act);
+    uint h = simd_id;
+    uint tid = h * 32 + simd_lane;
+    float scale = rsqrt(256.0f);
+
+    device const float *qh = Q + h * 256;
+    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
+    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    threadgroup ushort4 sh_k[4][64];
+    threadgroup ushort4 sh_v[4][64];
+    uint lk = tid >> 7;
+    uint is_v = (tid >> 6) & 1u;
+    uint v4 = tid & 63u;
+
+    for (uint i0 = is; i0 < ie; i0 += 4u) {
+        uint cnt = min(4u, ie - i0);
+        if (lk < cnt) {
+            uint raw_t = FC_USE_SEL ? sel_idx[i0 + lk] : (i0 + lk);
+            device const ushort *src;
+            if (FC_HAS_COLD && (raw_t & 0x80000000u)) {
+                uint slot = raw_t & 0x7FFFFFFFu;
+                src = cold_kv + (ulong)slot * 512u + (is_v ? 256u : 0u);
+            } else {
+                device const ushort *pbase = (device const ushort *)kv_pages[raw_t >> 8].base;
+                uint tok = raw_t & 255u;
+                src = pbase + (is_v ? 65536u : 0u) + tok * 256u;
+            }
+            ushort4 val = *(device const ushort4 *)(src + v4 * 4u);
+            if (is_v == 0u) sh_k[lk][v4] = val; else sh_v[lk][v4] = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0; j < cnt; j++) {
+            float4 k0 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u]) << 16u);
+            float4 k1 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u + 1u]) << 16u);
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+
+            float4 v0 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u]) << 16u);
+            float4 v1 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u + 1u]) << 16u);
+            if (s > m) {
+                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
+                l = l * e_old + 1.0f;
+                m = s;
+                o0 = o0 * e_old + v0;
+                o1 = o1 * e_old + v1;
+            } else {
+                float e_new = exp(s - m);
+                l += e_new;
+                o0 = o0 + v0 * e_new;
+                o1 = o1 + v1 * e_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float *oh = part_o + (sp * 16 + h) * 256;
+    *(device float4 *)(oh + simd_lane * 8)     = o0;
+    *(device float4 *)(oh + simd_lane * 8 + 4) = o1;
+    if (simd_lane == 0) {
+        part_m[sp * 16 + h] = m;
+        part_l[sp * 16 + h] = l;
+    }
+}
+
+// 10i. Experiment 35: BF16 K+V Batched Prefill Paged MQA (6-buffer fast path)
+kernel void dsa_mqa_batch_bf16_k(
+    device const float         *Q        [[buffer(0)]],
+    device const MistKvPagePtr *kv_pages [[buffer(1)]],
+    device const uint          *sel_idx  [[buffer(2)]],
+    device float               *out      [[buffer(3)]],
+    constant uint              &base_pos [[buffer(4)]],
+    constant uint              &topk     [[buffer(5)]],
+    uint ti        [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint h = simd_id;
+    uint tid = h * 32 + simd_lane;
+    uint n_kv = base_pos + ti + 1u;
+    bool use_sel = (n_kv > topk);
+    uint n_act = use_sel ? topk : n_kv;
+    device const uint *my_sel = sel_idx + (ulong)ti * topk;
+    float scale = rsqrt(256.0f);
+
+    device const float *qh = Q + ((ulong)ti * 16u + h) * 256u;
+    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
+    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    threadgroup ushort4 sh_k[4][64];
+    threadgroup ushort4 sh_v[4][64];
+    uint lk = tid >> 7;
+    uint is_v = (tid >> 6) & 1u;
+    uint v4 = tid & 63u;
+
+    for (uint i0 = 0; i0 < n_act; i0 += 4u) {
+        uint cnt = min(4u, n_act - i0);
+        if (lk < cnt) {
+            uint t = use_sel ? my_sel[i0 + lk] : (i0 + lk);
+            device const ushort *pbase = (device const ushort *)kv_pages[t >> 8].base;
+            uint tok = t & 255u;
+            if (is_v == 0u) sh_k[lk][v4] = *(device const ushort4 *)(pbase + tok * 256u + v4 * 4u);
+            else            sh_v[lk][v4] = *(device const ushort4 *)(pbase + 65536u + tok * 256u + v4 * 4u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0; j < cnt; j++) {
+            float4 k0 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u]) << 16u);
+            float4 k1 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u + 1u]) << 16u);
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+
+            float4 v0 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u]) << 16u);
+            float4 v1 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u + 1u]) << 16u);
+            if (s > m) {
+                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
+                l = l * e_old + 1.0f;
+                m = s;
+                o0 = o0 * e_old + v0;
+                o1 = o1 * e_old + v1;
+            } else {
+                float e_new = exp(s - m);
+                l += e_new;
+                o0 = o0 + v0 * e_new;
+                o1 = o1 + v1 * e_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l = 1.0f / l;
+    device float *oh = out + ((ulong)ti * 16u + h) * 256u;
+    *(device float4 *)(oh + simd_lane * 8)     = o0 * inv_l;
+    *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
+}
+
+// 10j. Experiment 35: BF16 K+V Tier-2 Cold-KV Batched Prefill MQA
+kernel void dsa_mqa_batch_cold_bf16_k(
+    device const float         *Q        [[buffer(0)]],
+    device const MistKvPagePtr *kv_pages [[buffer(1)]],
+    device const uint          *sel_idx  [[buffer(2)]],
+    device float               *out      [[buffer(3)]],
+    constant uint              &base_pos [[buffer(4)]],
+    constant uint              &topk     [[buffer(5)]],
+    device const ushort        *cold_kv  [[buffer(6)]],
+    uint ti        [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint h = simd_id;
+    uint tid = h * 32 + simd_lane;
+    uint n_kv = base_pos + ti + 1u;
+    bool use_sel = (n_kv > topk);
+    uint n_act = use_sel ? topk : n_kv;
+    device const uint *my_sel = sel_idx + (ulong)ti * topk;
+    float scale = rsqrt(256.0f);
+
+    device const float *qh = Q + ((ulong)ti * 16u + h) * 256u;
+    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
+    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    threadgroup ushort4 sh_k[4][64];
+    threadgroup ushort4 sh_v[4][64];
+    uint lk = tid >> 7;
+    uint is_v = (tid >> 6) & 1u;
+    uint v4 = tid & 63u;
+
+    for (uint i0 = 0; i0 < n_act; i0 += 4u) {
+        uint cnt = min(4u, n_act - i0);
+        if (lk < cnt) {
+            uint raw_t = use_sel ? my_sel[i0 + lk] : (i0 + lk);
+            if (raw_t & 0x80000000u) {
+                uint slot = raw_t & 0x7FFFFFFFu;
+                device const ushort *cbase = cold_kv + (ulong)slot * 512u;
+                if (is_v == 0u) sh_k[lk][v4] = *(device const ushort4 *)(cbase + v4 * 4u);
+                else            sh_v[lk][v4] = *(device const ushort4 *)(cbase + 256u + v4 * 4u);
+            } else {
+                device const ushort *pbase = (device const ushort *)kv_pages[raw_t >> 8].base;
+                uint tok = raw_t & 255u;
+                if (is_v == 0u) sh_k[lk][v4] = *(device const ushort4 *)(pbase + tok * 256u + v4 * 4u);
+                else            sh_v[lk][v4] = *(device const ushort4 *)(pbase + 65536u + tok * 256u + v4 * 4u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0; j < cnt; j++) {
+            float4 k0 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u]) << 16u);
+            float4 k1 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u + 1u]) << 16u);
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+
+            float4 v0 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u]) << 16u);
+            float4 v1 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u + 1u]) << 16u);
+            if (s > m) {
+                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
+                l = l * e_old + 1.0f;
+                m = s;
+                o0 = o0 * e_old + v0;
+                o1 = o1 * e_old + v1;
+            } else {
+                float e_new = exp(s - m);
+                l += e_new;
+                o0 = o0 + v0 * e_new;
+                o1 = o1 + v1 * e_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l = 1.0f / l;
+    device float *oh = out + ((ulong)ti * 16u + h) * 256u;
+    *(device float4 *)(oh + simd_lane * 8)     = o0 * inv_l;
+    *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
+}
+
+// 11. DSA Batched 4-Head Paged Lightning Indexer Scoring (Exp 32: contiguous split ik_pages, off=0!)
 kernel void dsa_indexer_score_k(
     device const float         *idx_q    [[buffer(0)]], // [4, 128]
     device const float         *idx_w    [[buffer(1)]], // [4]
-    device const MistKvPagePtr *kv_pages [[buffer(2)]], // [n_pages]
+    device const MistKvPagePtr *ik_pages [[buffer(2)]], // [n_pages], 256x128 f32 per page
     device float               *scores   [[buffer(3)]], // [N_kv]
     constant uint              &N_kv     [[buffer(4)]],
     uint tgid      [[threadgroup_position_in_grid]],
@@ -637,9 +1061,9 @@ kernel void dsa_indexer_score_k(
 ) {
     uint t = tgid * 4 + simd_id;
     if (t >= N_kv) return;
-    device const float *pbase = kv_pages[t >> 8].base;
+    device const float *pbase = ik_pages[t >> 8].base;
     uint tok = t & 255u;
-    float4 kv = *(device const float4 *)(pbase + 131072u + tok * 128u + simd_lane * 4u);
+    float4 kv = *(device const float4 *)(pbase + tok * 128u + simd_lane * 4u);
     float total = 0.0f;
     float ws = rsqrt(512.0f);
     for (uint ih = 0; ih < 4; ih++) {
@@ -650,11 +1074,11 @@ kernel void dsa_indexer_score_k(
     if (simd_lane == 0) scores[t] = total;
 }
 
-// 11b. Multi-Token Batched 4-Head Paged Lightning Indexer Scoring
+// 11b. Multi-Token Batched 4-Head Paged Lightning Indexer Scoring (Exp 32: contiguous split ik_pages)
 kernel void dsa_indexer_score_batch_k(
     device const float         *idx_q    [[buffer(0)]], // [T, 4, 128]
     device const float         *idx_w    [[buffer(1)]], // [T, 4]
-    device const MistKvPagePtr *kv_pages [[buffer(2)]], // [n_pages]
+    device const MistKvPagePtr *ik_pages [[buffer(2)]], // [n_pages], 256x128 f32 per page
     device float               *scores   [[buffer(3)]], // [T, max_n_kv]
     constant uint              &base_pos [[buffer(4)]],
     constant uint              &max_n_kv [[buffer(5)]],
@@ -666,9 +1090,9 @@ kernel void dsa_indexer_score_batch_k(
     uint ti = tgid.y;
     uint n_kv = base_pos + ti + 1u;
     if (p >= n_kv) return;
-    device const float *pbase = kv_pages[p >> 8].base;
+    device const float *pbase = ik_pages[p >> 8].base;
     uint tok = p & 255u;
-    float4 kv = *(device const float4 *)(pbase + 131072u + tok * 128u + simd_lane * 4u);
+    float4 kv = *(device const float4 *)(pbase + tok * 128u + simd_lane * 4u);
     device const float *qt = idx_q + (ulong)ti * (4u * 128u);
     device const float *wt = idx_w + (ulong)ti * 4u;
     float total = 0.0f;
@@ -683,13 +1107,133 @@ kernel void dsa_indexer_score_batch_k(
     }
 }
 
-// 11c. Experiment 3: 100% Bit-Exact On-GPU Metal 2-Pass 11-bit Radix Top-K (ZERO CPU sync!)
-// Scratch buffer layout (`>= 51200` bytes = 12800 u32s):
-//   [0 .. 2048)       : hist_hi[2048]
-//   [2048 .. 4096)    : hist_mid[2048]
-//   [4096 .. 4104)    : meta[8] = { b_hi, rem_hi, prefix22, rem_mid, out_cnt, tie_cnt, 0, 0 }
-//   [4104 .. 8200)    : tie_idx[4096]
-//   [8200 .. 12296)   : tie_key[4096]
+// 11b-sg. Experiment 30A: Tiled 32(Q) x 64(K) x 128(D) simdgroup_float8x8 Lightning Indexer GEMM!
+kernel void dsa_indexer_score_batch_sg_k(
+    device const float         *idx_q    [[buffer(0)]],
+    device const float         *idx_w    [[buffer(1)]],
+    device const MistKvPagePtr *kv_pages [[buffer(2)]],
+    device float               *scores   [[buffer(3)]],
+    constant uint              &T        [[buffer(4)]],
+    constant uint              &base_pos [[buffer(5)]],
+    constant uint              &max_n_kv [[buffer(6)]],
+    uint2 tgid     [[threadgroup_position_in_grid]],
+    uint tid       [[thread_index_in_threadgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint p0 = tgid.x * 64u;
+    uint t0 = tgid.y * 32u;
+    if (p0 >= max_n_kv || t0 >= T) return;
+
+    uint t_hi = min(t0 + 31u, T - 1u);
+    uint p_max_causal = base_pos + t_hi;
+    if (p0 > p_max_causal) return;
+
+    uint k_valid = min(64u, min(max_n_kv, p_max_causal + 1u) - p0);
+    device const float *k_page = kv_pages[p0 >> 8].base + (ulong)(p0 & 255u) * 128u;
+
+    uint sg_q = simd_id >> 2;
+    uint sg_p = simd_id & 3u;
+
+    threadgroup float sh_k[32][65];
+    threadgroup float sh_q[32][33];
+
+    simdgroup_float8x8 acc[4][2][2];
+    for (uint h = 0; h < 4u; h++) {
+        acc[h][0][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc[h][0][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc[h][1][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc[h][1][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint q_loc = tid >> 3;
+    uint q_d4  = (tid & 7u) << 2;
+    uint tg_q_ld = t0 + q_loc;
+
+    for (uint d0 = 0; d0 < 128u; d0 += 32u) {
+        for (uint pass = 0; pass < 2u; pass++) {
+            uint vidx  = tid + pass * 256u;
+            uint p_loc = vidx >> 3;
+            uint d4    = (vidx & 7u) << 2;
+            if (p_loc < k_valid) {
+                float4 kv = *(device const float4 *)(k_page + (ulong)p_loc * 128u + d0 + d4);
+                sh_k[d4 + 0u][p_loc] = kv.x;
+                sh_k[d4 + 1u][p_loc] = kv.y;
+                sh_k[d4 + 2u][p_loc] = kv.z;
+                sh_k[d4 + 3u][p_loc] = kv.w;
+            } else {
+                sh_k[d4 + 0u][p_loc] = 0.0f;
+                sh_k[d4 + 1u][p_loc] = 0.0f;
+                sh_k[d4 + 2u][p_loc] = 0.0f;
+                sh_k[d4 + 3u][p_loc] = 0.0f;
+            }
+        }
+        for (uint h = 0; h < 4u; h++) {
+            if (tg_q_ld < T) {
+                float4 qv = *(device const float4 *)(idx_q + (ulong)tg_q_ld * 512u + h * 128u + d0 + q_d4);
+                sh_q[q_loc][q_d4 + 0u] = qv.x;
+                sh_q[q_loc][q_d4 + 1u] = qv.y;
+                sh_q[q_loc][q_d4 + 2u] = qv.z;
+                sh_q[q_loc][q_d4 + 3u] = qv.w;
+            } else {
+                sh_q[q_loc][q_d4 + 0u] = 0.0f;
+                sh_q[q_loc][q_d4 + 1u] = 0.0f;
+                sh_q[q_loc][q_d4 + 2u] = 0.0f;
+                sh_q[q_loc][q_d4 + 3u] = 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0; kk < 32u; kk += 8u) {
+                simdgroup_float8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, &sh_q[sg_q * 16u + 0u][kk], 33u);
+                simdgroup_load(a1, &sh_q[sg_q * 16u + 8u][kk], 33u);
+                simdgroup_load(b0, &sh_k[kk][sg_p * 16u + 0u], 65u);
+                simdgroup_load(b1, &sh_k[kk][sg_p * 16u + 8u], 65u);
+                simdgroup_multiply_accumulate(acc[h][0][0], a0, b0, acc[h][0][0]);
+                simdgroup_multiply_accumulate(acc[h][0][1], a0, b1, acc[h][0][1]);
+                simdgroup_multiply_accumulate(acc[h][1][0], a1, b0, acc[h][1][0]);
+                simdgroup_multiply_accumulate(acc[h][1][1], a1, b1, acc[h][1][1]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    float ws = rsqrt(512.0f);
+    if (tid < 128u) {
+        uint r = tid >> 2;
+        uint h = tid & 3u;
+        sh_q[r][h] = (t0 + r < T) ? (idx_w[(ulong)(t0 + r) * 4u + h] * ws) : 0.0f;
+    }
+
+    uint c  = tid & 63u;
+    uint r0 = tid >> 6;
+    float tot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint h = 0; h < 4u; h++) {
+        simdgroup_store(acc[h][0][0], &sh_k[sg_q * 16u + 0u][sg_p * 16u + 0u], 65u);
+        simdgroup_store(acc[h][0][1], &sh_k[sg_q * 16u + 0u][sg_p * 16u + 8u], 65u);
+        simdgroup_store(acc[h][1][0], &sh_k[sg_q * 16u + 8u][sg_p * 16u + 0u], 65u);
+        simdgroup_store(acc[h][1][1], &sh_k[sg_q * 16u + 8u][sg_p * 16u + 8u], 65u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0; i < 8u; i++) {
+            uint r = r0 + i * 4u;
+            tot[i] += sh_q[r][h] * max(0.0f, sh_k[r][c]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint pg = p0 + c;
+    if (pg < max_n_kv) {
+        for (uint i = 0; i < 8u; i++) {
+            uint r = r0 + i * 4u;
+            uint tg_q = t0 + r;
+            if (tg_q < T && pg <= base_pos + tg_q) {
+                scores[(ulong)tg_q * max_n_kv + pg] = tot[i];
+            }
+        }
+    }
+}
+
+// 11c. Experiment 3 + 26: 100% Bit-Exact Tie-Safe 3-Pass On-GPU Metal Radix Top-K (ZERO CPU sync!)
 inline uint f32_to_ordered_u32(float f) {
     uint u = as_type<uint>(f);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
@@ -699,7 +1243,7 @@ kernel void dsa_topk_clear_k(
     device uint *scratch [[buffer(0)]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    for (uint i = tid; i < 4104u; i += 256u) {
+    for (uint i = tid; i < 5136u; i += 256u) {
         scratch[i] = 0u;
     }
 }
@@ -749,8 +1293,8 @@ kernel void dsa_topk_find_hi_k(
         }
         acc += c;
     }
-    scratch[4096] = b_hi;
-    scratch[4097] = K - acc;
+    scratch[5120] = b_hi;
+    scratch[5121] = K - acc;
 }
 
 kernel void dsa_topk_hist_mid_k(
@@ -761,7 +1305,7 @@ kernel void dsa_topk_hist_mid_k(
     uint n_tg     [[threadgroups_per_grid]],
     uint tid      [[thread_index_in_threadgroup]]
 ) {
-    uint b_hi = atomic_load_explicit(&scratch[4096], memory_order_relaxed);
+    uint b_hi = atomic_load_explicit(&scratch[5120], memory_order_relaxed);
     threadgroup atomic_uint lhist[2048];
     for (uint i = tid; i < 2048u; i += 256u) {
         atomic_store_explicit(&lhist[i], 0u, memory_order_relaxed);
@@ -790,20 +1334,81 @@ kernel void dsa_topk_find_mid_k(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     if (tid != 0u) return;
-    uint b_hi = scratch[4096];
-    uint rem_hi = scratch[4097];
+    uint b_hi = scratch[5120];
+    uint rem_hi = scratch[5121];
     uint acc = 0u;
     uint b_mid = 0u;
+    uint c_mid = 0u;
     for (int b = 2047; b >= 0; b--) {
         uint c = scratch[2048u + (uint)b];
         if (acc + c >= rem_hi) {
             b_mid = (uint)b;
+            c_mid = c;
             break;
         }
         acc += c;
     }
-    scratch[4098] = (b_hi << 11) | b_mid;
-    scratch[4099] = rem_hi - acc;
+    uint prefix22 = (b_hi << 11) | b_mid;
+    uint rem_mid = rem_hi - acc;
+    scratch[5122] = prefix22;
+    scratch[5123] = rem_mid;
+    scratch[5124] = (c_mid > rem_mid) ? 1u : 0u;
+    scratch[5125] = (prefix22 << 10);
+    scratch[5126] = 0xFFFFFFFFu;
+}
+
+kernel void dsa_topk_hist_lo_k(
+    device const float *scores  [[buffer(0)]],
+    device atomic_uint *scratch [[buffer(1)]],
+    constant uint      &N       [[buffer(2)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint n_tg     [[threadgroups_per_grid]],
+    uint tid      [[thread_index_in_threadgroup]]
+) {
+    if (atomic_load_explicit(&scratch[5124], memory_order_relaxed) == 0u) return;
+    uint prefix22 = atomic_load_explicit(&scratch[5122], memory_order_relaxed);
+    threadgroup atomic_uint lhist[1024];
+    for (uint i = tid; i < 1024u; i += 256u) {
+        atomic_store_explicit(&lhist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint stride = n_tg * 256u;
+    for (uint i = tgid * 256u + tid; i < N; i += stride) {
+        uint key = f32_to_ordered_u32(scores[i]);
+        if ((key >> 10) == prefix22) {
+            atomic_fetch_add_explicit(&lhist[key & 0x3FFu], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < 1024u; i += 256u) {
+        uint c = atomic_load_explicit(&lhist[i], memory_order_relaxed);
+        if (c != 0u) {
+            atomic_fetch_add_explicit(&scratch[4096u + i], c, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void dsa_topk_find_lo_k(
+    device uint *scratch [[buffer(0)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tid != 0u || scratch[5124] == 0u) return;
+    uint prefix22 = scratch[5122];
+    uint rem_mid = scratch[5123];
+    uint acc = 0u;
+    uint b_lo = 0u;
+    for (int b = 1023; b >= 0; b--) {
+        uint c = scratch[4096u + (uint)b];
+        if (acc + c >= rem_mid) {
+            b_lo = (uint)b;
+            break;
+        }
+        acc += c;
+    }
+    scratch[5125] = (prefix22 << 10) | b_lo;
+    scratch[5126] = rem_mid - acc;
 }
 
 kernel void dsa_topk_gather_k(
@@ -816,92 +1421,24 @@ kernel void dsa_topk_gather_k(
     uint n_tg     [[threadgroups_per_grid]],
     uint tid      [[thread_index_in_threadgroup]]
 ) {
-    uint prefix22 = atomic_load_explicit(&scratch[4098], memory_order_relaxed);
+    uint thresh_key = atomic_load_explicit(&scratch[5125], memory_order_relaxed);
+    uint rem_eq = atomic_load_explicit(&scratch[5126], memory_order_relaxed);
     uint stride = n_tg * 256u;
     for (uint i = tgid * 256u + tid; i < N; i += stride) {
         uint key = f32_to_ordered_u32(scores[i]);
-        uint p22 = key >> 10;
-        if (p22 > prefix22) {
-            uint pos = atomic_fetch_add_explicit(&scratch[4100], 1u, memory_order_relaxed);
+        if (key > thresh_key) {
+            uint pos = atomic_fetch_add_explicit(&scratch[5127], 1u, memory_order_relaxed);
             if (pos < K) {
                 sel_idx[pos] = i;
             }
-        } else if (p22 == prefix22) {
-            uint tpos = atomic_fetch_add_explicit(&scratch[4101], 1u, memory_order_relaxed);
-            if (tpos < 4096u) {
-                atomic_store_explicit(&scratch[4104u + tpos], i, memory_order_relaxed);
-                atomic_store_explicit(&scratch[8200u + tpos], key, memory_order_relaxed);
+        } else if (key == thresh_key) {
+            uint e = atomic_fetch_add_explicit(&scratch[5128], 1u, memory_order_relaxed);
+            if (e < rem_eq) {
+                uint pos = atomic_fetch_add_explicit(&scratch[5127], 1u, memory_order_relaxed);
+                if (pos < K) {
+                    sel_idx[pos] = i;
+                }
             }
-        }
-    }
-}
-
-kernel void dsa_topk_finalize_k(
-    device uint   *scratch [[buffer(0)]],
-    device uint   *sel_idx [[buffer(1)]],
-    constant uint &K       [[buffer(2)]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    uint written = scratch[4100];
-    if (written >= K) return;
-    uint need = K - written;
-    uint ntie = min(scratch[4101], 4096u);
-
-    if (ntie <= need) {
-        for (uint i = tid; i < ntie; i += 256u) {
-            sel_idx[written + i] = scratch[4104u + i];
-        }
-        return;
-    }
-
-    // Exact 10-bit low-radix histogram over tie_key & 0x3FFu (100% IEEE-754 bit-exact!)
-    threadgroup atomic_uint lhist[1024];
-    threadgroup atomic_uint w_out;
-    threadgroup uint b_lo_sh;
-    for (uint i = tid; i < 1024u; i += 256u) {
-        atomic_store_explicit(&lhist[i], 0u, memory_order_relaxed);
-    }
-    if (tid == 0u) atomic_store_explicit(&w_out, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint i = tid; i < ntie; i += 256u) {
-        uint lo = scratch[8200u + i] & 0x3FFu;
-        atomic_fetch_add_explicit(&lhist[lo], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid == 0u) {
-        uint acc = 0u;
-        uint b_lo = 0u;
-        for (int b = 1023; b >= 0; b--) {
-            uint c = atomic_load_explicit(&lhist[b], memory_order_relaxed);
-            if (acc + c >= need) {
-                b_lo = (uint)b;
-                break;
-            }
-            acc += c;
-        }
-        b_lo_sh = b_lo;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint b_lo = b_lo_sh;
-    // Pass A: strictly greater low 10 bits
-    for (uint i = tid; i < ntie; i += 256u) {
-        uint lo = scratch[8200u + i] & 0x3FFu;
-        if (lo > b_lo) {
-            uint p = atomic_fetch_add_explicit(&w_out, 1u, memory_order_relaxed);
-            if (p < need) sel_idx[written + p] = scratch[4104u + i];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Pass B: exact float tie (`lo == b_lo`) fills any remaining slots up to K
-    for (uint i = tid; i < ntie; i += 256u) {
-        uint lo = scratch[8200u + i] & 0x3FFu;
-        if (lo == b_lo) {
-            uint p = atomic_fetch_add_explicit(&w_out, 1u, memory_order_relaxed);
-            if (p < need) sel_idx[written + p] = scratch[4104u + i];
         }
     }
 }

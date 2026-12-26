@@ -26,6 +26,22 @@ fn pretokenize_ascii_matches_unicode() {
 }
 
 #[test]
+fn pretokenize_parallel_segmented_matches_unicode_exactly() {
+    let mut big = String::with_capacity(280_000);
+    for i in 0..4000 {
+        if i % 97 == 0 {
+            big.push_str("Café résumé 東京 🚀 1234567\nalphaBeta line ");
+        } else {
+            big.push_str("Hello, world!  fooBar 2026 987654 {\"k\": [1, 2, 3]}\nitem");
+        }
+        big.push_str(&i.to_string());
+        big.push('\n');
+    }
+    assert!(big.len() > 192 * 1024);
+    assert_eq!(pretokenize_tekken_v15(&big), pretokenize_unicode(&big));
+}
+
+#[test]
 fn utf8_stream_decoder_handles_split_multibyte() {
     let mut dec = TokenStreamDecoder::new(true);
     dec.buf.extend_from_slice(&[0xF0, 0x9F]);

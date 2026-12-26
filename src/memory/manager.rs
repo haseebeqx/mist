@@ -465,12 +465,18 @@ impl MemoryManager {
             }
         }
         let host = self.host_snapshot();
-        let st = self.inner.lock().unwrap();
-        let err = self
+        let mut st = self.inner.lock().unwrap();
+        st.pressure_level = host.pressure_level.unwrap_or(0);
+        let fit_res = self
             .fits_locked(&st, account, bytes)
             .and_then(|_| self.fits_total_with_host_locked(&st, &host, bytes))
-            .err()
-            .unwrap_or_else(|| anyhow::anyhow!("memory budget unavailable"));
+            .and_then(|_| self.host_can_fit(&host, bytes));
+        if fit_res.is_ok() {
+            st.accounts[account.idx()].current =
+                st.accounts[account.idx()].current.saturating_add(bytes);
+            return Ok(());
+        }
+        let err = fit_res.unwrap_err();
         let cur = st.accounts[account.idx()].current;
         let cap = st.accounts[account.idx()].cap;
         let live = Self::live_locked(&st);

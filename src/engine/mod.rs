@@ -50,6 +50,9 @@ pub struct EngineConfig {
     pub prefix_cache_dir: Option<PathBuf>,
     /// Force pure CPU backend (`SpinPool` NEON + Apple AMX) instead of Direct Metal 3 GPU.
     pub force_cpu: bool,
+    /// Store DSA `K+V` in BF16 (`2x` smaller KV, `2x` deeper in-RAM context, `-46%` NVMe spill
+    /// traffic) while keeping Lightning Indexer `idx_k` strictly F32. Default `false` (`L-Exact` F32).
+    pub kv_bf16: bool,
 }
 
 impl Default for EngineConfig {
@@ -59,6 +62,7 @@ impl Default for EngineConfig {
             headroom_bytes: None,
             prefix_cache_dir: default_prefix_cache_dir(),
             force_cpu: false,
+            kv_bf16: false,
         }
     }
 }
@@ -274,41 +278,54 @@ impl EngineHandle {
     }
 }
 
-/// Derive a conservative max context from the planned RAM budget rather than advertising
-/// the model's full 1M window even on Macs whose unified memory cannot hold it.
+/// Derive max context from the planned RAM budget, accounting for Exp 32 split-tiered Metal KV
+/// (where `idx_k` stays in RAM while `K+V` is capped at `MIST_KV_RAM_BUDGET` and spills to NVMe,
+/// unlocking the full 1,048,576-token window on 32-128 GiB Macs!).
 fn derive_max_context(
     params: &MistralParams,
     n_gdp: usize,
     n_dsa: usize,
     has_mtp: bool,
     metal_enabled: bool,
+    kv_bf16: bool,
     plan: &MemoryPlan,
 ) -> usize {
     let model_max = params.max_position_embeddings.max(1) as u64;
     let layers = n_dsa.saturating_add(usize::from(has_mtp)) as u64;
-    let per_token = layers.saturating_mul(
-        (2usize
-            .saturating_mul(params.head_dim)
-            .saturating_add(params.dsa.head_dim)) as u64
-            * 4,
-    );
+    let kv_elem = if kv_bf16 { 2u64 } else { 4u64 };
+    let ik_per_token = layers.saturating_mul(params.dsa.head_dim as u64 * 4);
+    let kv_per_token = layers.saturating_mul((2usize.saturating_mul(params.head_dim)) as u64 * kv_elem);
+    let per_token = ik_per_token.saturating_add(kv_per_token);
     if per_token == 0 {
         return model_max.min(usize::MAX as u64) as usize;
     }
     let fixed_state = ModelState::estimated_bytes(params, n_gdp, n_dsa, 2048);
-    let page_overhead = if metal_enabled {
-        layers.saturating_mul(crate::state::MetalDsaState::PAGE_BYTES as u64)
-    } else {
-        0
-    };
     let state_budget = plan
         .ram_budget_bytes
         .saturating_sub(plan.trunk_bytes)
         .saturating_sub(MemoryPlan::PROCESS_OVERHEAD_BYTES);
-    let variable = state_budget
-        .saturating_sub(fixed_state)
-        .saturating_sub(page_overhead);
-    let tokens = 2048u64.saturating_add(variable / per_token);
+    let variable = state_budget.saturating_sub(fixed_state);
+
+    let tokens = if metal_enabled {
+        let max_kv_pages =
+            crate::state::resolve_kv_ram_pages_per_layer(layers.max(1) as usize, kv_bf16);
+        if max_kv_pages == usize::MAX {
+            2048u64.saturating_add(variable / per_token)
+        } else {
+            let kv_pg_bytes = (crate::state::MetalDsaState::KV_FLOATS_PER_PAGE as u64) * kv_elem;
+            let kv_cap_bytes = layers.saturating_mul((max_kv_pages as u64).saturating_mul(kv_pg_bytes));
+            let cap_tokens = (max_kv_pages as u64).saturating_mul(crate::state::MetalDsaState::PAGE_TOKENS as u64);
+            let ram_needed_at_cap = cap_tokens.saturating_mul(ik_per_token).saturating_add(kv_cap_bytes);
+            if variable >= ram_needed_at_cap && ik_per_token > 0 {
+                let extra_after_cap = (variable - ram_needed_at_cap) / ik_per_token;
+                cap_tokens.saturating_add(extra_after_cap)
+            } else {
+                2048u64.saturating_add(variable / per_token)
+            }
+        }
+    } else {
+        2048u64.saturating_add(variable / per_token)
+    };
     let floor = 2048u64.min(model_max);
     tokens.min(model_max).max(floor).min(usize::MAX as u64) as usize
 }

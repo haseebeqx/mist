@@ -55,6 +55,10 @@ struct EngineArgs {
     /// Force pure CPU backend (NEON + AMX) instead of Direct Metal 3 GPU.
     #[arg(long)]
     cpu: bool,
+
+    /// Store DSA K+V in BF16 (2x smaller KV & 2x deeper in-RAM context; Lightning Indexer idx_k stays F32).
+    #[arg(long)]
+    kv_bf16: bool,
 }
 
 impl EngineArgs {
@@ -77,6 +81,7 @@ impl EngineArgs {
             headroom_bytes,
             prefix_cache_dir,
             force_cpu: self.cpu,
+            kv_bf16: self.kv_bf16,
         })
     }
 }

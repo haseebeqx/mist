@@ -281,6 +281,24 @@ impl MtlBuf {
             std::slice::from_raw_parts_mut(p, self.len / 4)
         }
     }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub fn as_u16(&self) -> &[u16] {
+        unsafe {
+            let p = mist_mtl_buf_contents(self.ptr) as *const u16;
+            std::slice::from_raw_parts(p, self.len / 2)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub fn as_u16_mut(&mut self) -> &mut [u16] {
+        unsafe {
+            let p = mist_mtl_buf_contents(self.ptr) as *mut u16;
+            std::slice::from_raw_parts_mut(p, self.len / 2)
+        }
+    }
 }
 
 impl Drop for MtlBuf {

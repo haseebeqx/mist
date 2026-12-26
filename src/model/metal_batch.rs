@@ -468,7 +468,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     let t_d0 = Instant::now();
                     let md = &mut state.metal.as_mut().unwrap().dsa[*dsa_idx];
                     let base_pos = md.len;
-                    md.ensure_cap(base_pos + t_len)?;
+                    let is_bf16 = md.kv_bf16;
+                    md.ensure_cap_for_write(base_pos + t_len, base_pos)?;
                     unsafe {
                         mist_mtl_enc_bf16_gemm(
                             w.wq.mtl().unwrap().raw(),
@@ -493,33 +494,70 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 crate::state::MetalDsaState::PAGE_TOKENS
                                     - (pos & crate::state::MetalDsaState::PAGE_MASK),
                             );
-                            let (pg_raw, k_off, v_off, ik_off) = md.page_write_target(pos);
-                            mist_mtl_enc_bf16_gemm_off(
-                                w.wk.mtl().unwrap().raw(),
-                                cur_m.raw(),
-                                done * dim * 4,
-                                pg_raw,
-                                k_off,
-                                hd as u32,
-                                dim_u32,
-                                sub as u32,
-                            );
-                            mist_mtl_enc_bf16_gemm_off(
-                                w.wv.mtl().unwrap().raw(),
-                                cur_m.raw(),
-                                done * dim * 4,
-                                pg_raw,
-                                v_off,
-                                hd as u32,
-                                dim_u32,
-                                sub as u32,
-                            );
+                            let (kv_raw, k_off, v_off, ik_raw, ik_off) = md.write_targets(pos);
+                            if is_bf16 {
+                                mist_mtl_enc_bf16_gemm_off(
+                                    w.wk.mtl().unwrap().raw(),
+                                    cur_m.raw(),
+                                    done * dim * 4,
+                                    dsa_attn_m.raw(),
+                                    0,
+                                    hd as u32,
+                                    dim_u32,
+                                    sub as u32,
+                                );
+                                mist_mtl_enc_cast_f32_to_bf16(
+                                    dsa_attn_m.raw(),
+                                    0,
+                                    kv_raw,
+                                    k_off,
+                                    (sub * hd) as u32,
+                                );
+                                mist_mtl_enc_bf16_gemm_off(
+                                    w.wv.mtl().unwrap().raw(),
+                                    cur_m.raw(),
+                                    done * dim * 4,
+                                    dsa_attn_m.raw(),
+                                    0,
+                                    hd as u32,
+                                    dim_u32,
+                                    sub as u32,
+                                );
+                                mist_mtl_enc_cast_f32_to_bf16(
+                                    dsa_attn_m.raw(),
+                                    0,
+                                    kv_raw,
+                                    v_off,
+                                    (sub * hd) as u32,
+                                );
+                            } else {
+                                mist_mtl_enc_bf16_gemm_off(
+                                    w.wk.mtl().unwrap().raw(),
+                                    cur_m.raw(),
+                                    done * dim * 4,
+                                    kv_raw,
+                                    k_off,
+                                    hd as u32,
+                                    dim_u32,
+                                    sub as u32,
+                                );
+                                mist_mtl_enc_bf16_gemm_off(
+                                    w.wv.mtl().unwrap().raw(),
+                                    cur_m.raw(),
+                                    done * dim * 4,
+                                    kv_raw,
+                                    v_off,
+                                    hd as u32,
+                                    dim_u32,
+                                    sub as u32,
+                                );
+                            }
                             mist_mtl_enc_layer_norm_batch(
                                 dsa_ik_raw_m.raw(),
                                 done * id * 4,
                                 w.m_idx_k_norm_w.as_ref().unwrap().raw(),
                                 w.m_idx_k_norm_b.as_ref().unwrap().raw(),
-                                pg_raw,
+                                ik_raw,
                                 ik_off,
                                 ieps,
                                 id as u32,
@@ -530,10 +568,10 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     }
                     md.len += t_len;
 
-                    // Experiment 5 + 9 + 12: Single-Launch 32-Core Batched On-GPU Exact Radix Top-K
-                    // using aliased arena buffers (0 allocations inside the 8-DSA loop!)
+                    // Experiment 5 + 9 + 12 + 30A + 31 + 32 + 35: Split-Tiered On-GPU Tiled MMA
+                    // Lightning Indexer + 32-Core Batched Exact Radix Top-K + optional Cold Gather!
                     let need_sparse = base_pos + t_len > topk_dsa;
-                    let md = &state.metal.as_ref().unwrap().dsa[*dsa_idx];
+                    let md = &mut state.metal.as_mut().unwrap().dsa[*dsa_idx];
                     let mut fallback_scores: Option<MtlBuf> = None;
                     let sel_idx_raw = if need_sparse {
                         let iq_in_m = &sh_h_m;
@@ -541,12 +579,13 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         let iw_m = &lat_in_m;
                         let sel_buf = &sh_out_m;
                         let max_n_kv = base_pos + t_len;
-                        let score_cap = hid_pack_m.byte_len().min(64 * 1024 * 1024);
+                        // Experiment 31: Raise aliased score_cap 64 -> 256 MiB so 1M still launches >= 64Q!
+                        let score_cap = hid_pack_m.byte_len().min(256 * 1024 * 1024);
                         let (max_sub, scores_raw) = if max_n_kv * 4 <= hid_pack_m.byte_len() {
                             let ms = (score_cap / (max_n_kv.max(1) * 4)).clamp(1, 256).min(t_len);
                             (ms, hid_pack_m.raw())
                         } else {
-                            let ms = ((64 * 1024 * 1024) / (max_n_kv.max(1) * 4))
+                            let ms = ((128 * 1024 * 1024) / (max_n_kv.max(1) * 4))
                                 .clamp(1, 256)
                                 .min(t_len);
                             let fb = MtlBuf::alloc(ms * max_n_kv * 4)
@@ -597,7 +636,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     t_start * ih * id * 4,
                                     iw_m.raw(),
                                     t_start * ih * 4,
-                                    md.page_table_raw(),
+                                    md.ik_page_table_raw(),
                                     scores_raw,
                                     sub as u32,
                                     sub_base as u32,
@@ -621,15 +660,79 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     };
 
                     unsafe {
-                        mist_mtl_enc_dsa_mqa_batch(
-                            dsa_q_m.raw(),
-                            md.page_table_raw(),
-                            sel_idx_raw,
-                            dsa_attn_m.raw(),
-                            t_u32,
-                            base_pos as u32,
-                            topk_dsa as u32,
-                        );
+                        if need_sparse && md.has_spilled() {
+                            if batch_open {
+                                mist_mtl_commit_and_wait();
+                            }
+                            let mut t_start = 0usize;
+                            while t_start < t_len {
+                                let sub = (t_len - t_start).min(512);
+                                let cold_kv = md
+                                    .prepare_cold_kv_gather(
+                                        &mut sh_out_m.as_u32_mut()
+                                            [t_start * topk_dsa..(t_start + sub) * topk_dsa],
+                                        Some((base_pos + t_start, topk_dsa, sub)),
+                                    )?
+                                    .unwrap_or(std::ptr::null_mut());
+                                mist_mtl_begin_batch();
+                                if is_bf16 {
+                                    mist_mtl_enc_dsa_mqa_batch_bf16_off(
+                                        dsa_q_m.raw(),
+                                        t_start * nh * hd * 4,
+                                        md.kv_page_table_raw(),
+                                        sh_out_m.raw(),
+                                        t_start * topk_dsa * 4,
+                                        cold_kv,
+                                        dsa_attn_m.raw(),
+                                        t_start * nh * hd * 4,
+                                        sub as u32,
+                                        (base_pos + t_start) as u32,
+                                        topk_dsa as u32,
+                                    );
+                                } else {
+                                    mist_mtl_enc_dsa_mqa_batch_off(
+                                        dsa_q_m.raw(),
+                                        t_start * nh * hd * 4,
+                                        md.kv_page_table_raw(),
+                                        sh_out_m.raw(),
+                                        t_start * topk_dsa * 4,
+                                        cold_kv,
+                                        dsa_attn_m.raw(),
+                                        t_start * nh * hd * 4,
+                                        sub as u32,
+                                        (base_pos + t_start) as u32,
+                                        topk_dsa as u32,
+                                    );
+                                }
+                                mist_mtl_commit_and_wait();
+                                t_start += sub;
+                            }
+                            md.shrink_cold_kv_buf();
+                            mist_mtl_begin_batch();
+                            batch_open = true;
+                        } else if is_bf16 {
+                            mist_mtl_enc_dsa_mqa_batch_bf16(
+                                dsa_q_m.raw(),
+                                md.kv_page_table_raw(),
+                                sel_idx_raw,
+                                std::ptr::null_mut(),
+                                dsa_attn_m.raw(),
+                                t_u32,
+                                base_pos as u32,
+                                topk_dsa as u32,
+                            );
+                        } else {
+                            mist_mtl_enc_dsa_mqa_batch(
+                                dsa_q_m.raw(),
+                                md.kv_page_table_raw(),
+                                sel_idx_raw,
+                                std::ptr::null_mut(),
+                                dsa_attn_m.raw(),
+                                t_u32,
+                                base_pos as u32,
+                                topk_dsa as u32,
+                            );
+                        }
                         mist_mtl_enc_bf16_gemm(
                             w.wo.mtl().unwrap().raw(),
                             dsa_attn_m.raw(),

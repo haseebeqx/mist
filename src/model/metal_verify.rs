@@ -347,7 +347,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                 MixerWeights::Dsa { dsa_idx, w } => {
                     let dst = &mut m.dsa[*dsa_idx];
                     let base_pos = dst.len;
-                    dst.ensure_cap(base_pos + t_len)?;
+                    let is_bf16 = dst.kv_bf16;
+                    dst.ensure_cap_for_write(base_pos + t_len, base_pos)?;
                     let vsc = m.verify.as_ref().unwrap();
                     unsafe {
                         mist_mtl_enc_bf16_gemm_off(
@@ -377,33 +378,70 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 crate::state::MetalDsaState::PAGE_TOKENS
                                     - (pos & crate::state::MetalDsaState::PAGE_MASK),
                             );
-                            let (pg_raw, k_off, v_off, ik_off) = dst.page_write_target(pos);
-                            mist_mtl_enc_bf16_gemm_off(
-                                w.wk.mtl().unwrap().raw(),
-                                vsc.cur.raw(),
-                                done * dim * 4,
-                                pg_raw,
-                                k_off,
-                                hd as u32,
-                                dim_u32,
-                                sub as u32,
-                            );
-                            mist_mtl_enc_bf16_gemm_off(
-                                w.wv.mtl().unwrap().raw(),
-                                vsc.cur.raw(),
-                                done * dim * 4,
-                                pg_raw,
-                                v_off,
-                                hd as u32,
-                                dim_u32,
-                                sub as u32,
-                            );
+                            let (kv_raw, k_off, v_off, ik_raw, ik_off) = dst.write_targets(pos);
+                            if is_bf16 {
+                                mist_mtl_enc_bf16_gemm_off(
+                                    w.wk.mtl().unwrap().raw(),
+                                    vsc.cur.raw(),
+                                    done * dim * 4,
+                                    vsc.dsa_attn.raw(),
+                                    0,
+                                    hd as u32,
+                                    dim_u32,
+                                    sub as u32,
+                                );
+                                mist_mtl_enc_cast_f32_to_bf16(
+                                    vsc.dsa_attn.raw(),
+                                    0,
+                                    kv_raw,
+                                    k_off,
+                                    (sub * hd) as u32,
+                                );
+                                mist_mtl_enc_bf16_gemm_off(
+                                    w.wv.mtl().unwrap().raw(),
+                                    vsc.cur.raw(),
+                                    done * dim * 4,
+                                    vsc.dsa_attn.raw(),
+                                    0,
+                                    hd as u32,
+                                    dim_u32,
+                                    sub as u32,
+                                );
+                                mist_mtl_enc_cast_f32_to_bf16(
+                                    vsc.dsa_attn.raw(),
+                                    0,
+                                    kv_raw,
+                                    v_off,
+                                    (sub * hd) as u32,
+                                );
+                            } else {
+                                mist_mtl_enc_bf16_gemm_off(
+                                    w.wk.mtl().unwrap().raw(),
+                                    vsc.cur.raw(),
+                                    done * dim * 4,
+                                    kv_raw,
+                                    k_off,
+                                    hd as u32,
+                                    dim_u32,
+                                    sub as u32,
+                                );
+                                mist_mtl_enc_bf16_gemm_off(
+                                    w.wv.mtl().unwrap().raw(),
+                                    vsc.cur.raw(),
+                                    done * dim * 4,
+                                    kv_raw,
+                                    v_off,
+                                    hd as u32,
+                                    dim_u32,
+                                    sub as u32,
+                                );
+                            }
                             mist_mtl_enc_layer_norm_batch(
                                 vsc.dsa_ik_raw.raw(),
                                 done * id * 4,
                                 w.m_idx_k_norm_w.as_ref().unwrap().raw(),
                                 w.m_idx_k_norm_b.as_ref().unwrap().raw(),
-                                pg_raw,
+                                ik_raw,
                                 ik_off,
                                 ieps,
                                 id as u32,
@@ -416,15 +454,29 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
 
                     if base_pos + t_len <= topk_dsa {
                         unsafe {
-                            mist_mtl_enc_dsa_mqa_batch(
-                                vsc.dsa_q.raw(),
-                                dst.page_table_raw(),
-                                std::ptr::null_mut(),
-                                vsc.dsa_attn.raw(),
-                                t_len as u32,
-                                base_pos as u32,
-                                topk_dsa as u32,
-                            );
+                            if is_bf16 {
+                                mist_mtl_enc_dsa_mqa_batch_bf16(
+                                    vsc.dsa_q.raw(),
+                                    dst.kv_page_table_raw(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    vsc.dsa_attn.raw(),
+                                    t_len as u32,
+                                    base_pos as u32,
+                                    topk_dsa as u32,
+                                );
+                            } else {
+                                mist_mtl_enc_dsa_mqa_batch(
+                                    vsc.dsa_q.raw(),
+                                    dst.kv_page_table_raw(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    vsc.dsa_attn.raw(),
+                                    t_len as u32,
+                                    base_pos as u32,
+                                    topk_dsa as u32,
+                                );
+                            }
                             mist_mtl_enc_bf16_gemm_off(
                                 w.wo.mtl().unwrap().raw(),
                                 vsc.dsa_attn.raw(),
@@ -437,7 +489,6 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             );
                         }
                     } else {
-                        // Experiment 3 + 9: 100% On-GPU Paged Sparse Lightning Indexer + Exact Radix Top-K!
                         let max_n_kv = base_pos + t_len;
                         {
                             let need_bytes = t_len * max_n_kv * 4;
@@ -449,8 +500,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 m.ensure_verify_dsa_scores(t_len * alloc_n * 4)?;
                             }
                         }
-                        let vsc = m.verify.as_ref().unwrap();
-                        let dst = &m.dsa[*dsa_idx];
+                        let vsc = m.verify.as_mut().unwrap();
+                        let dst = &mut m.dsa[*dsa_idx];
                         unsafe {
                             mist_mtl_enc_layer_norm_batch(
                                 vsc.cur.raw(),
@@ -486,7 +537,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             mist_mtl_enc_dsa_indexer_batch(
                                 vsc.dsa_iq.raw(),
                                 vsc.dsa_iw.raw(),
-                                dst.page_table_raw(),
+                                dst.ik_page_table_raw(),
                                 vsc.dsa_scores_b.raw(),
                                 t_len as u32,
                                 base_pos as u32,
@@ -506,15 +557,42 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     );
                                 }
                             }
-                            mist_mtl_enc_dsa_mqa_batch(
-                                vsc.dsa_q.raw(),
-                                dst.page_table_raw(),
-                                vsc.dsa_sel.raw(),
-                                vsc.dsa_attn.raw(),
-                                t_len as u32,
-                                base_pos as u32,
-                                topk_dsa as u32,
-                            );
+                            let cold_kv = if dst.has_spilled() {
+                                mist_mtl_commit_and_wait();
+                                let ptr = dst
+                                    .prepare_cold_kv_gather(
+                                        &mut vsc.dsa_sel.as_u32_mut()[..t_len * topk_dsa],
+                                        Some((base_pos, topk_dsa, t_len)),
+                                    )?
+                                    .unwrap_or(std::ptr::null_mut());
+                                mist_mtl_begin_batch();
+                                ptr
+                            } else {
+                                std::ptr::null_mut()
+                            };
+                            if is_bf16 {
+                                mist_mtl_enc_dsa_mqa_batch_bf16(
+                                    vsc.dsa_q.raw(),
+                                    dst.kv_page_table_raw(),
+                                    vsc.dsa_sel.raw(),
+                                    cold_kv,
+                                    vsc.dsa_attn.raw(),
+                                    t_len as u32,
+                                    base_pos as u32,
+                                    topk_dsa as u32,
+                                );
+                            } else {
+                                mist_mtl_enc_dsa_mqa_batch(
+                                    vsc.dsa_q.raw(),
+                                    dst.kv_page_table_raw(),
+                                    vsc.dsa_sel.raw(),
+                                    cold_kv,
+                                    vsc.dsa_attn.raw(),
+                                    t_len as u32,
+                                    base_pos as u32,
+                                    topk_dsa as u32,
+                                );
+                            }
                             mist_mtl_enc_bf16_gemm_off(
                                 w.wo.mtl().unwrap().raw(),
                                 vsc.dsa_attn.raw(),

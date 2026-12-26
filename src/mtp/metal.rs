@@ -34,10 +34,10 @@ impl<'a> MtpHead<'a> {
         let e_first = if self.concat_e_first { 1u32 } else { 0u32 };
 
         let m = state.metal.as_mut().unwrap();
-        m.mtp_dsa.ensure_cap(m.mtp_dsa.len + t_len)?;
 
         // Fast zero-alloc path for small refresh batches (T <= 4, reusing MetalVerifyScratch!)
         if t_len <= 4 && p.hidden_dim >= 2 * p.dim {
+            m.mtp_dsa.ensure_cap(m.mtp_dsa.len + t_len)?;
             m.ensure_verify_buffers(p)?;
             let vsc = m.verify.as_mut().unwrap();
             {
@@ -105,33 +105,70 @@ impl<'a> MtpHead<'a> {
                         crate::state::MetalDsaState::PAGE_TOKENS
                             - (pos & crate::state::MetalDsaState::PAGE_MASK),
                     );
-                    let (pg_raw, k_off, v_off, ik_off) = m.mtp_dsa.page_write_target(pos);
-                    mist_mtl_enc_bf16_gemm_off(
-                        self.wk.mtl().unwrap().raw(),
-                        vsc.cur.raw(),
-                        done * dim * 4,
-                        pg_raw,
-                        k_off,
-                        hd as u32,
-                        dim as u32,
-                        sub as u32,
-                    );
-                    mist_mtl_enc_bf16_gemm_off(
-                        self.wv.mtl().unwrap().raw(),
-                        vsc.cur.raw(),
-                        done * dim * 4,
-                        pg_raw,
-                        v_off,
-                        hd as u32,
-                        dim as u32,
-                        sub as u32,
-                    );
+                    let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos);
+                    if m.mtp_dsa.kv_bf16 {
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wk.mtl().unwrap().raw(),
+                            vsc.cur.raw(),
+                            done * dim * 4,
+                            vsc.dsa_attn.raw(),
+                            0,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                        mist_mtl_enc_cast_f32_to_bf16(
+                            vsc.dsa_attn.raw(),
+                            0,
+                            kv_raw,
+                            k_off,
+                            (sub * hd) as u32,
+                        );
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wv.mtl().unwrap().raw(),
+                            vsc.cur.raw(),
+                            done * dim * 4,
+                            vsc.dsa_attn.raw(),
+                            0,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                        mist_mtl_enc_cast_f32_to_bf16(
+                            vsc.dsa_attn.raw(),
+                            0,
+                            kv_raw,
+                            v_off,
+                            (sub * hd) as u32,
+                        );
+                    } else {
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wk.mtl().unwrap().raw(),
+                            vsc.cur.raw(),
+                            done * dim * 4,
+                            kv_raw,
+                            k_off,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wv.mtl().unwrap().raw(),
+                            vsc.cur.raw(),
+                            done * dim * 4,
+                            kv_raw,
+                            v_off,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                    }
                     mist_mtl_enc_layer_norm_batch(
                         vsc.dsa_ik_raw.raw(),
                         done * id * 4,
                         self.m_idx_k_norm_w.as_ref().unwrap().raw(),
                         self.m_idx_k_norm_b.as_ref().unwrap().raw(),
-                        pg_raw,
+                        ik_raw,
                         ik_off,
                         ieps,
                         id as u32,
@@ -145,114 +182,175 @@ impl<'a> MtpHead<'a> {
             return Ok(());
         }
 
-        // General batched prompt prefill (chunked to keep temporary scratch small)
-        let tmp_bytes = (t_len * dim * 5 + t_len * 2 * dim + t_len * id) as u64 * 4;
-        let _transient = memory::reserve_transient(tmp_bytes, "MTP prefill scratch")?;
-        let mut e_m = MtlBuf::alloc_cached(t_len * dim * 4).context("MTL mtp prefill e")?;
-        let mut h_m = MtlBuf::alloc_cached(t_len * dim * 4).context("MTL mtp prefill h")?;
-        let cat_m = MtlBuf::alloc_cached(t_len * 2 * dim * 4).context("MTL mtp prefill cat")?;
-        let x_m = MtlBuf::alloc_cached(t_len * dim * 4).context("MTL mtp prefill x")?;
-        let attn_m = MtlBuf::alloc_cached(t_len * dim * 4).context("MTL mtp prefill attn")?;
-        let ik_m = MtlBuf::alloc_cached(t_len * id * 4).context("MTL mtp prefill ik")?;
-        {
-            let e_s = e_m.as_f32_mut();
-            let h_s = h_m.as_f32_mut();
-            for i in 0..t_len {
-                if let Some(ov) = emb_overrides.and_then(|o| o.get(i)) {
-                    e_s[i * dim..(i + 1) * dim].copy_from_slice(ov);
-                } else {
-                    tok_embeddings
-                        .lookup_f32(next_tokens[i] as usize, &mut e_s[i * dim..(i + 1) * dim])?;
+        // General batched prompt prefill (chunked to keep temporary scratch small:
+        // 512 tokens * (6 * 3072 + 128) * 4 ~= 36 MiB instead of ~676 MiB for 8K chunks).
+        const MTP_PREFILL_CHUNK: usize = 512;
+        const MIN_MTP_PREFILL_CHUNK: usize = 32;
+        let mut chunk_cap = t_len.min(MTP_PREFILL_CHUNK);
+        let _transient = loop {
+            let tmp_bytes = (chunk_cap * (dim * 6 + id)) as u64 * 4;
+            match memory::reserve_transient(tmp_bytes, "MTP prefill scratch") {
+                Ok(g) => break g,
+                Err(e)
+                    if memory::is_allocation_error(&e) && chunk_cap > MIN_MTP_PREFILL_CHUNK =>
+                {
+                    chunk_cap = (chunk_cap / 2).max(MIN_MTP_PREFILL_CHUNK);
                 }
-                h_s[i * dim..(i + 1) * dim].copy_from_slice(&h_list[i]);
+                Err(e) => return Err(e),
             }
-        }
-        let base_pos = m.mtp_dsa.len;
-        unsafe {
-            mist_mtl_begin_batch();
-            mist_mtl_enc_rms_norm_concat(
-                e_m.raw(),
-                h_m.raw(),
-                self.m_norm_e.as_ref().unwrap().raw(),
-                self.m_norm_h.as_ref().unwrap().raw(),
-                cat_m.raw(),
-                eps,
-                dim as u32,
-                e_first,
-                t_len as u32,
-            );
-            mist_mtl_enc_bf16_gemm_off(
-                self.mtp_linear.mtl().unwrap().raw(),
-                cat_m.raw(),
-                0,
-                x_m.raw(),
-                0,
-                dim as u32,
-                (2 * dim) as u32,
-                t_len as u32,
-            );
-            mist_mtl_enc_rms_norm_batch(
-                x_m.raw(),
-                self.m_attn_norm.as_ref().unwrap().raw(),
-                attn_m.raw(),
-                eps,
-                dim as u32,
-                t_len as u32,
-            );
-            mist_mtl_enc_bf16_gemm_off(
-                self.idx_wk.mtl().unwrap().raw(),
-                attn_m.raw(),
-                0,
-                ik_m.raw(),
-                0,
-                id as u32,
-                dim as u32,
-                t_len as u32,
-            );
-            let mut done = 0usize;
-            while done < t_len {
-                let pos = base_pos + done;
-                let sub = (t_len - done).min(
-                    crate::state::MetalDsaState::PAGE_TOKENS
-                        - (pos & crate::state::MetalDsaState::PAGE_MASK),
-                );
-                let (pg_raw, k_off, v_off, ik_off) = m.mtp_dsa.page_write_target(pos);
-                mist_mtl_enc_bf16_gemm_off(
-                    self.wk.mtl().unwrap().raw(),
-                    attn_m.raw(),
-                    done * dim * 4,
-                    pg_raw,
-                    k_off,
-                    hd as u32,
+        };
+        let mut e_m = MtlBuf::alloc_cached(chunk_cap * dim * 4).context("MTL mtp prefill e")?;
+        let mut h_m = MtlBuf::alloc_cached(chunk_cap * dim * 4).context("MTL mtp prefill h")?;
+        let cat_m = MtlBuf::alloc_cached(chunk_cap * 2 * dim * 4).context("MTL mtp prefill cat")?;
+        let x_m = MtlBuf::alloc_cached(chunk_cap * dim * 4).context("MTL mtp prefill x")?;
+        let attn_m = MtlBuf::alloc_cached(chunk_cap * dim * 4).context("MTL mtp prefill attn")?;
+        let ik_m = MtlBuf::alloc_cached(chunk_cap * id * 4).context("MTL mtp prefill ik")?;
+
+        let mut offset = 0usize;
+        while offset < t_len {
+            let cur_len = (t_len - offset).min(chunk_cap);
+            m.mtp_dsa.ensure_cap(m.mtp_dsa.len + cur_len)?;
+            {
+                let e_s = e_m.as_f32_mut();
+                let h_s = h_m.as_f32_mut();
+                for i in 0..cur_len {
+                    let src_i = offset + i;
+                    if let Some(ov) = emb_overrides.and_then(|o| o.get(src_i)) {
+                        e_s[i * dim..(i + 1) * dim].copy_from_slice(ov);
+                    } else {
+                        tok_embeddings.lookup_f32(
+                            next_tokens[src_i] as usize,
+                            &mut e_s[i * dim..(i + 1) * dim],
+                        )?;
+                    }
+                    h_s[i * dim..(i + 1) * dim].copy_from_slice(&h_list[src_i]);
+                }
+            }
+            let base_pos = m.mtp_dsa.len;
+            unsafe {
+                mist_mtl_begin_batch();
+                mist_mtl_enc_rms_norm_concat(
+                    e_m.raw(),
+                    h_m.raw(),
+                    self.m_norm_e.as_ref().unwrap().raw(),
+                    self.m_norm_h.as_ref().unwrap().raw(),
+                    cat_m.raw(),
+                    eps,
                     dim as u32,
-                    sub as u32,
+                    e_first,
+                    cur_len as u32,
                 );
                 mist_mtl_enc_bf16_gemm_off(
-                    self.wv.mtl().unwrap().raw(),
-                    attn_m.raw(),
-                    done * dim * 4,
-                    pg_raw,
-                    v_off,
-                    hd as u32,
+                    self.mtp_linear.mtl().unwrap().raw(),
+                    cat_m.raw(),
+                    0,
+                    x_m.raw(),
+                    0,
                     dim as u32,
-                    sub as u32,
+                    (2 * dim) as u32,
+                    cur_len as u32,
                 );
-                mist_mtl_enc_layer_norm_batch(
+                mist_mtl_enc_rms_norm_batch(
+                    x_m.raw(),
+                    self.m_attn_norm.as_ref().unwrap().raw(),
+                    attn_m.raw(),
+                    eps,
+                    dim as u32,
+                    cur_len as u32,
+                );
+                mist_mtl_enc_bf16_gemm_off(
+                    self.idx_wk.mtl().unwrap().raw(),
+                    attn_m.raw(),
+                    0,
                     ik_m.raw(),
-                    done * id * 4,
-                    self.m_idx_k_norm_w.as_ref().unwrap().raw(),
-                    self.m_idx_k_norm_b.as_ref().unwrap().raw(),
-                    pg_raw,
-                    ik_off,
-                    ieps,
+                    0,
                     id as u32,
-                    sub as u32,
+                    dim as u32,
+                    cur_len as u32,
                 );
-                done += sub;
+                let mut done = 0usize;
+                while done < cur_len {
+                    let pos = base_pos + done;
+                    let sub = (cur_len - done).min(
+                        crate::state::MetalDsaState::PAGE_TOKENS
+                            - (pos & crate::state::MetalDsaState::PAGE_MASK),
+                    );
+                    let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos);
+                    if m.mtp_dsa.kv_bf16 {
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wk.mtl().unwrap().raw(),
+                            attn_m.raw(),
+                            done * dim * 4,
+                            x_m.raw(),
+                            0,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                        mist_mtl_enc_cast_f32_to_bf16(
+                            x_m.raw(),
+                            0,
+                            kv_raw,
+                            k_off,
+                            (sub * hd) as u32,
+                        );
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wv.mtl().unwrap().raw(),
+                            attn_m.raw(),
+                            done * dim * 4,
+                            x_m.raw(),
+                            0,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                        mist_mtl_enc_cast_f32_to_bf16(
+                            x_m.raw(),
+                            0,
+                            kv_raw,
+                            v_off,
+                            (sub * hd) as u32,
+                        );
+                    } else {
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wk.mtl().unwrap().raw(),
+                            attn_m.raw(),
+                            done * dim * 4,
+                            kv_raw,
+                            k_off,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wv.mtl().unwrap().raw(),
+                            attn_m.raw(),
+                            done * dim * 4,
+                            kv_raw,
+                            v_off,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                    }
+                    mist_mtl_enc_layer_norm_batch(
+                        ik_m.raw(),
+                        done * id * 4,
+                        self.m_idx_k_norm_w.as_ref().unwrap().raw(),
+                        self.m_idx_k_norm_b.as_ref().unwrap().raw(),
+                        ik_raw,
+                        ik_off,
+                        ieps,
+                        id as u32,
+                        sub as u32,
+                    );
+                    done += sub;
+                }
+                mist_mtl_commit_and_wait();
             }
-            mist_mtl_commit_and_wait();
+            m.mtp_dsa.len += cur_len;
+            offset += cur_len;
         }
-        m.mtp_dsa.len += t_len;
         drop(_transient);
         Ok(())
     }
@@ -375,7 +473,8 @@ impl<'a> MtpHead<'a> {
             //    concurrent 10x MXFP4 experts -> MoE merge -> mtp_norm -> FlashSampling LM-head!
             let mtp_sc = m.mtp.as_ref().unwrap();
             let pos_idx = m.mtp_dsa.len;
-            let (pg_raw, k_off, v_off, ik_off) = m.mtp_dsa.page_write_target(pos_idx);
+            let is_bf16 = m.mtp_dsa.kv_bf16;
+            let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos_idx);
             unsafe {
                 mist_mtl_begin_batch();
                 mist_mtl_enc_rms_norm(
@@ -395,26 +494,63 @@ impl<'a> MtpHead<'a> {
                     (p.n_heads * hd) as u32,
                     dim,
                 );
-                mist_mtl_enc_bf16_gemv(
-                    self.wk.mtl().unwrap().raw(),
-                    0,
-                    mtp_sc.attn_in.raw(),
-                    0,
-                    pg_raw,
-                    k_off,
-                    hd as u32,
-                    dim,
-                );
-                mist_mtl_enc_bf16_gemv(
-                    self.wv.mtl().unwrap().raw(),
-                    0,
-                    mtp_sc.attn_in.raw(),
-                    0,
-                    pg_raw,
-                    v_off,
-                    hd as u32,
-                    dim,
-                );
+                if is_bf16 {
+                    mist_mtl_enc_bf16_gemv(
+                        self.wk.mtl().unwrap().raw(),
+                        0,
+                        mtp_sc.attn_in.raw(),
+                        0,
+                        m.sc.dsa_k.raw(),
+                        0,
+                        hd as u32,
+                        dim,
+                    );
+                    mist_mtl_enc_cast_f32_to_bf16(
+                        m.sc.dsa_k.raw(),
+                        0,
+                        kv_raw,
+                        k_off,
+                        hd as u32,
+                    );
+                    mist_mtl_enc_bf16_gemv(
+                        self.wv.mtl().unwrap().raw(),
+                        0,
+                        mtp_sc.attn_in.raw(),
+                        0,
+                        m.sc.dsa_v.raw(),
+                        0,
+                        hd as u32,
+                        dim,
+                    );
+                    mist_mtl_enc_cast_f32_to_bf16(
+                        m.sc.dsa_v.raw(),
+                        0,
+                        kv_raw,
+                        v_off,
+                        hd as u32,
+                    );
+                } else {
+                    mist_mtl_enc_bf16_gemv(
+                        self.wk.mtl().unwrap().raw(),
+                        0,
+                        mtp_sc.attn_in.raw(),
+                        0,
+                        kv_raw,
+                        k_off,
+                        hd as u32,
+                        dim,
+                    );
+                    mist_mtl_enc_bf16_gemv(
+                        self.wv.mtl().unwrap().raw(),
+                        0,
+                        mtp_sc.attn_in.raw(),
+                        0,
+                        kv_raw,
+                        v_off,
+                        hd as u32,
+                        dim,
+                    );
+                }
                 mist_mtl_enc_bf16_gemv(
                     self.idx_wk.mtl().unwrap().raw(),
                     0,
@@ -429,7 +565,7 @@ impl<'a> MtpHead<'a> {
                     m.sc.dsa_idx_k_raw.raw(),
                     self.m_idx_k_norm_w.as_ref().unwrap().raw(),
                     self.m_idx_k_norm_b.as_ref().unwrap().raw(),
-                    pg_raw,
+                    ik_raw,
                     ik_off,
                     ieps,
                     id as u32,
@@ -441,22 +577,50 @@ impl<'a> MtpHead<'a> {
             if n_kv <= topk_dsa {
                 unsafe {
                     if n_kv >= 256 {
-                        mist_mtl_enc_dsa_mqa_split(
+                        if is_bf16 {
+                            mist_mtl_enc_dsa_mqa_split_bf16(
+                                m.sc.dsa_q.raw(),
+                                m.mtp_dsa.kv_page_table_raw(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                m.sc.dsa_part_o.raw(),
+                                m.sc.dsa_part_m.raw(),
+                                m.sc.dsa_part_l.raw(),
+                                m.sc.dsa_attn_out.raw(),
+                                n_kv as u32,
+                                0,
+                                8,
+                            );
+                        } else {
+                            mist_mtl_enc_dsa_mqa_split(
+                                m.sc.dsa_q.raw(),
+                                m.mtp_dsa.kv_page_table_raw(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                m.sc.dsa_part_o.raw(),
+                                m.sc.dsa_part_m.raw(),
+                                m.sc.dsa_part_l.raw(),
+                                m.sc.dsa_attn_out.raw(),
+                                n_kv as u32,
+                                0,
+                                8,
+                            );
+                        }
+                    } else if is_bf16 {
+                        mist_mtl_enc_dsa_mqa_bf16(
                             m.sc.dsa_q.raw(),
-                            m.mtp_dsa.page_table_raw(),
+                            m.mtp_dsa.kv_page_table_raw(),
                             std::ptr::null_mut(),
-                            m.sc.dsa_part_o.raw(),
-                            m.sc.dsa_part_m.raw(),
-                            m.sc.dsa_part_l.raw(),
+                            std::ptr::null_mut(),
                             m.sc.dsa_attn_out.raw(),
                             n_kv as u32,
                             0,
-                            8,
                         );
                     } else {
                         mist_mtl_enc_dsa_mqa(
                             m.sc.dsa_q.raw(),
-                            m.mtp_dsa.page_table_raw(),
+                            m.mtp_dsa.kv_page_table_raw(),
+                            std::ptr::null_mut(),
                             std::ptr::null_mut(),
                             m.sc.dsa_attn_out.raw(),
                             n_kv as u32,
@@ -514,7 +678,7 @@ impl<'a> MtpHead<'a> {
                     mist_mtl_enc_dsa_indexer(
                         m.sc.dsa_idx_q.raw(),
                         m.sc.dsa_idx_w.raw(),
-                        m.mtp_dsa.page_table_raw(),
+                        m.mtp_dsa.ik_page_table_raw(),
                         m.sc.dsa_scores.raw(),
                         n_kv as u32,
                     );
@@ -527,18 +691,49 @@ impl<'a> MtpHead<'a> {
                         n_kv as u32,
                         topk_dsa as u32,
                     );
-                    mist_mtl_enc_dsa_mqa_split(
-                        m.sc.dsa_q.raw(),
-                        m.mtp_dsa.page_table_raw(),
-                        m.sc.dsa_sel_idx.raw(),
-                        m.sc.dsa_part_o.raw(),
-                        m.sc.dsa_part_m.raw(),
-                        m.sc.dsa_part_l.raw(),
-                        m.sc.dsa_attn_out.raw(),
-                        topk_dsa as u32,
-                        1,
-                        8,
-                    );
+                    let cold_kv = if m.mtp_dsa.has_spilled() {
+                        mist_mtl_commit_and_wait();
+                        let ptr = m
+                            .mtp_dsa
+                            .prepare_cold_kv_gather(
+                                &mut m.sc.dsa_sel_idx.as_u32_mut()[..topk_dsa],
+                                None,
+                            )?
+                            .unwrap_or(std::ptr::null_mut());
+                        mist_mtl_begin_batch();
+                        ptr
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    if is_bf16 {
+                        mist_mtl_enc_dsa_mqa_split_bf16(
+                            m.sc.dsa_q.raw(),
+                            m.mtp_dsa.kv_page_table_raw(),
+                            m.sc.dsa_sel_idx.raw(),
+                            cold_kv,
+                            m.sc.dsa_part_o.raw(),
+                            m.sc.dsa_part_m.raw(),
+                            m.sc.dsa_part_l.raw(),
+                            m.sc.dsa_attn_out.raw(),
+                            topk_dsa as u32,
+                            1,
+                            8,
+                        );
+                    } else {
+                        mist_mtl_enc_dsa_mqa_split(
+                            m.sc.dsa_q.raw(),
+                            m.mtp_dsa.kv_page_table_raw(),
+                            m.sc.dsa_sel_idx.raw(),
+                            cold_kv,
+                            m.sc.dsa_part_o.raw(),
+                            m.sc.dsa_part_m.raw(),
+                            m.sc.dsa_part_l.raw(),
+                            m.sc.dsa_attn_out.raw(),
+                            topk_dsa as u32,
+                            1,
+                            8,
+                        );
+                    }
                     mist_mtl_enc_bf16_gemv(
                         self.wo.mtl().unwrap().raw(),
                         0,

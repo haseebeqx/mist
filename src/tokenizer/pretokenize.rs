@@ -1,4 +1,6 @@
-//! Tekken v15 byte-level pre-tokenizer (ASCII fast path + Unicode fallback).
+//! Tekken v15 byte-level pre-tokenizer (Exp 29: parallel segmented mixed-UTF8 + ASCII fast path).
+
+use rayon::prelude::*;
 
 #[inline]
 fn is_letter(c: char) -> bool {
@@ -10,8 +12,53 @@ fn is_number(c: char) -> bool {
     c.is_numeric()
 }
 
-/// Zero-alloc byte-level ASCII fast-path Tekken v15 pre-tokenizer with exact Unicode fallback.
+/// Zero-alloc byte-level ASCII fast-path Tekken v15 pre-tokenizer with Exp 29 parallel segmented
+/// mixed-UTF8 support (`>= 64 KiB` split at provably exact `\n` + ASCII-alnum boundaries).
 pub fn pretokenize_tekken_v15(text: &str) -> Vec<&str> {
+    const SEG_TARGET: usize = 64 * 1024;
+    if text.len() >= SEG_TARGET {
+        let b = text.as_bytes();
+        let n = b.len();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n / SEG_TARGET + 2);
+        let mut seg_start = 0usize;
+        while seg_start + SEG_TARGET < n {
+            let mut split = None;
+            let search_end = (seg_start + SEG_TARGET * 2).min(n.saturating_sub(1));
+            for i in (seg_start + SEG_TARGET)..search_end {
+                if b[i] == b'\n' && b[i + 1].is_ascii_alphanumeric() {
+                    split = Some(i + 1);
+                    break;
+                }
+            }
+            match split {
+                Some(cut) => {
+                    ranges.push((seg_start, cut));
+                    seg_start = cut;
+                }
+                None => break,
+            }
+        }
+        if !ranges.is_empty() {
+            ranges.push((seg_start, n));
+            let seg_chunks: Vec<Vec<&str>> = ranges
+                .par_iter()
+                .map(|&(s, e)| {
+                    let sub = &text[s..e];
+                    if sub.is_ascii() {
+                        pretokenize_ascii(sub)
+                    } else {
+                        pretokenize_unicode(sub)
+                    }
+                })
+                .collect();
+            let total: usize = seg_chunks.iter().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(total);
+            for v in seg_chunks {
+                out.extend(v);
+            }
+            return out;
+        }
+    }
     if text.is_ascii() {
         return pretokenize_ascii(text);
     }

@@ -246,6 +246,7 @@ pub(super) fn run_engine_worker(
         model.n_dsa,
         model.mtp.is_some(),
         model.metal_enabled,
+        cfg.kv_bf16,
         &memory_plan,
     );
     let info = ModelInfo {
@@ -267,7 +268,7 @@ pub(super) fn run_engine_worker(
     };
 
     let mut prefix_cache = HiStatePrefixCache::new(cfg.prefix_cache_dir);
-    let mut state = match model.new_state(2048, false) {
+    let mut state = match model.new_state(2048, cfg.kv_bf16) {
         Ok(s) => s,
         Err(e) => {
             let _ = ready_tx.send(Err(e));

@@ -269,47 +269,157 @@ impl HiStatePrefixCache {
         Self::write_radix_kv_page(dir, &key, start_tok, state)?;
 
         // 2. Stream Hybrid GDP Boundary Snapshot at `end_tok` via SplitZip F32!
-        if !gdp_path.exists() {
-            let gdp_tmp = gdp_path.with_extension("tmp");
-            {
-                let f = File::create(&gdp_tmp)?;
-                let mut w = BufWriter::with_capacity(1024 * 1024, f);
-                w.write_all(b"MISTPGG3")?;
-                w.write_all(&key)?;
-                w.write_all(&(end_tok as u64).to_le_bytes())?;
-                if let Some(ref m) = state.metal {
-                    w.write_all(&(m.gdp.len() as u32).to_le_bytes())?;
-                    for mg in &m.gdp {
-                        w.write_all(&mg.q_head.to_le_bytes())?;
-                        w.write_all(&mg.k_head.to_le_bytes())?;
-                        w.write_all(&mg.v_head.to_le_bytes())?;
-                        write_blob(&mut w, &splitzip_f32_compress(mg.q_conv.as_f32())?)?;
-                        write_blob(&mut w, &splitzip_f32_compress(mg.k_conv.as_f32())?)?;
-                        write_blob(&mut w, &splitzip_f32_compress(mg.v_conv.as_f32())?)?;
-                        write_blob(&mut w, &splitzip_f32_compress(mg.ssm.as_f32())?)?;
-                    }
-                } else {
-                    w.write_all(&(state.gdp.len() as u32).to_le_bytes())?;
-                    for cg in &state.gdp {
-                        w.write_all(&(cg.q_head as u32).to_le_bytes())?;
-                        w.write_all(&(cg.k_head as u32).to_le_bytes())?;
-                        w.write_all(&(cg.v_head as u32).to_le_bytes())?;
-                        write_blob(&mut w, &splitzip_f32_compress(&cg.q_conv)?)?;
-                        write_blob(&mut w, &splitzip_f32_compress(&cg.k_conv)?)?;
-                        write_blob(&mut w, &splitzip_f32_compress(&cg.v_conv)?)?;
-                        write_blob(&mut w, &splitzip_f32_compress(&cg.ssm)?)?;
-                    }
+        Self::write_radix_gdp_checkpoint(dir, &key, end_tok, state)?;
+        Self::prune_disk_cache_if_needed(dir);
+        Ok(key)
+    }
+
+    fn write_radix_gdp_checkpoint(
+        dir: &std::path::Path,
+        key: &[u8; 32],
+        end_tok: usize,
+        state: &ModelState,
+    ) -> Result<()> {
+        let tag = hex16(key);
+        let gdp_path = dir.join(format!("page_{tag}_gdp.bin"));
+        if gdp_path.exists() {
+            return Ok(());
+        }
+        let gdp_tmp = gdp_path.with_extension("tmp");
+        {
+            let f = File::create(&gdp_tmp)?;
+            let mut w = BufWriter::with_capacity(1024 * 1024, f);
+            w.write_all(b"MISTPGG3")?;
+            w.write_all(key)?;
+            w.write_all(&(end_tok as u64).to_le_bytes())?;
+            if let Some(ref m) = state.metal {
+                w.write_all(&(m.gdp.len() as u32).to_le_bytes())?;
+                for mg in &m.gdp {
+                    w.write_all(&mg.q_head.to_le_bytes())?;
+                    w.write_all(&mg.k_head.to_le_bytes())?;
+                    w.write_all(&mg.v_head.to_le_bytes())?;
+                    write_blob(&mut w, &splitzip_f32_compress(mg.q_conv.as_f32())?)?;
+                    write_blob(&mut w, &splitzip_f32_compress(mg.k_conv.as_f32())?)?;
+                    write_blob(&mut w, &splitzip_f32_compress(mg.v_conv.as_f32())?)?;
+                    write_blob(&mut w, &splitzip_f32_compress(mg.ssm.as_f32())?)?;
                 }
-                write_blob(
-                    &mut w,
-                    &splitzip_f32_compress(&state.scratch.last_hidden_pre_norm)?,
-                )?;
-                w.flush()?;
+            } else {
+                w.write_all(&(state.gdp.len() as u32).to_le_bytes())?;
+                for cg in &state.gdp {
+                    w.write_all(&(cg.q_head as u32).to_le_bytes())?;
+                    w.write_all(&(cg.k_head as u32).to_le_bytes())?;
+                    w.write_all(&(cg.v_head as u32).to_le_bytes())?;
+                    write_blob(&mut w, &splitzip_f32_compress(&cg.q_conv)?)?;
+                    write_blob(&mut w, &splitzip_f32_compress(&cg.k_conv)?)?;
+                    write_blob(&mut w, &splitzip_f32_compress(&cg.v_conv)?)?;
+                    write_blob(&mut w, &splitzip_f32_compress(&cg.ssm)?)?;
+                }
             }
-            fs::rename(&gdp_tmp, &gdp_path)?;
+            write_blob(
+                &mut w,
+                &splitzip_f32_compress(&state.scratch.last_hidden_pre_norm)?,
+            )?;
+            w.flush()?;
+        }
+        fs::rename(&gdp_tmp, &gdp_path)?;
+        Ok(())
+    }
+
+    /// Exp 27: Emit all completed 1,024-token `_kv.bin` radix pages across `[prev_pos .. end_tok)`
+    /// after a balanced 4K-8K prefill chunk, plus a strided `_gdp.bin` checkpoint at `end_tok`
+    /// (every chunk `<= 64K`, whenever crossing a `16K` boundary beyond `64K`, or whenever
+    /// `force_gdp` is true) provided `state.pos == end_tok`.
+    pub fn save_radix_chunk_range(
+        &self,
+        prefix_so_far: &[u32],
+        prev_pos: usize,
+        prev_key: &[u8; 32],
+        state: &ModelState,
+        force_gdp: bool,
+    ) -> Result<[u8; 32]> {
+        let pt = Self::RADIX_PAGE_TOKENS;
+        let end_tok = prefix_so_far.len();
+        debug_assert!(end_tok.is_multiple_of(pt) && prev_pos.is_multiple_of(pt));
+        if end_tok <= prev_pos {
+            return Ok(*prev_key);
+        }
+        let Some(ref dir) = self.disk_dir else {
+            let mut key = *prev_key;
+            for s in (prev_pos..end_tok).step_by(pt) {
+                key = Self::chain_page_key(&key, &prefix_so_far[s..s + pt])?;
+            }
+            return Ok(key);
+        };
+
+        let scratch_bytes = (pt * (256 * 2 + 128) * 8 + 4 * 1024 * 1024) as u64;
+        let _transient = memory::reserve_transient(scratch_bytes, "radix chunk range save")?;
+
+        // Backfill missing earlier KV pages if restored from a non-radix snapshot.
+        let prior_missing =
+            prev_pos > 0 && !dir.join(format!("page_{}_kv.bin", hex16(prev_key))).exists();
+        if prior_missing {
+            let mut chain = [0u8; 32];
+            for p in 0..(prev_pos / pt) {
+                chain = Self::chain_page_key(&chain, &prefix_so_far[p * pt..(p + 1) * pt])?;
+                Self::write_radix_kv_page(dir, &chain, p * pt, state)?;
+            }
         }
 
+        let mut key = *prev_key;
+        for s in (prev_pos..end_tok).step_by(pt) {
+            key = Self::chain_page_key(&key, &prefix_so_far[s..s + pt])?;
+            Self::write_radix_kv_page(dir, &key, s, state)?;
+        }
+
+        let crossed_16k = (end_tok / 16_384) > (prev_pos / 16_384);
+        let want_gdp = force_gdp || end_tok <= 65_536 || crossed_16k;
+        if want_gdp && state.pos == end_tok {
+            Self::write_radix_gdp_checkpoint(dir, &key, end_tok, state)?;
+        }
+        Self::prune_disk_cache_if_needed(dir);
         Ok(key)
+    }
+
+    /// Exp 27: Bounded mtime-LRU disk quota for `HiState v3` (`MIST_PREFIX_CACHE_MAX_GB`, default 64 GiB).
+    fn prune_disk_cache_if_needed(dir: &std::path::Path) {
+        let max_gb: u64 = std::env::var("MIST_PREFIX_CACHE_MAX_GB")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(64);
+        if max_gb == 0 {
+            return;
+        }
+        let max_bytes = max_gb.saturating_mul(1024 * 1024 * 1024);
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+        let mut total: u64 = 0;
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("bin") {
+                continue;
+            }
+            if let Ok(md) = ent.metadata() {
+                if md.is_file() {
+                    let len = md.len();
+                    total = total.saturating_add(len);
+                    let mt = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    files.push((mt, len, p));
+                }
+            }
+        }
+        if total <= max_bytes {
+            return;
+        }
+        files.sort_by_key(|(mt, _, _)| *mt);
+        let target = (max_bytes * 9) / 10;
+        for (_, len, p) in files {
+            if total <= target {
+                break;
+            }
+            if fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
     }
 
     fn try_restore_exact_disk(

@@ -425,3 +425,88 @@ fn try_restore_longest_prefers_longer_disk_radix_and_exact_over_shorter_ram() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
+    let tmp = std::env::temp_dir().join(format!(
+        "mist_prefix_cache_64k_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cache = HiStatePrefixCache::with_max_ram_bytes(Some(tmp.clone()), 0);
+    let params = tiny_test_params();
+    let total_prompt = 85_428usize;
+    let tokens: Vec<u32> = (0..total_prompt as u32).map(|i| i.wrapping_mul(31) ^ 7).collect();
+
+    let mut state = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+
+    // Seed radix cache up to 61 * 1,024 = 62,464 (odd page count just under 64K).
+    let base_pos = 61 * pt;
+    populate_test_state_to(&mut state, base_pos);
+    let mut prev_key = cache
+        .save_radix_chunk_range(&tokens[..base_pos], 0, &[0u8; 32], &state, true)
+        .unwrap();
+
+    // Chunk 1: 62,464 -> 70,656 (+8K). Crosses 65,536 (64K) boundary even though 70,656 % 16K != 0.
+    let pos1 = base_pos + 8 * pt; // 70,656
+    populate_test_state_to(&mut state, pos1);
+    prev_key = cache
+        .save_radix_chunk_range(&tokens[..pos1], base_pos, &prev_key, &state, false)
+        .unwrap();
+
+    let mut restored1 = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let skipped1 = cache.try_restore_longest(&tokens, &mut restored1).unwrap();
+    assert_eq!(
+        skipped1, pos1,
+        "crossing 64K must emit a GDP checkpoint even when end_tok is not a multiple of 16K"
+    );
+
+    // Chunk 2: 70,656 -> 78,848 (+8K). Same 16K bucket, force_gdp=false -> KV written, no GDP.
+    let pos2 = pos1 + 8 * pt; // 78,848
+    populate_test_state_to(&mut state, pos2);
+    prev_key = cache
+        .save_radix_chunk_range(&tokens[..pos2], pos1, &prev_key, &state, false)
+        .unwrap();
+
+    let mut restored2 = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let skipped2 = cache.try_restore_longest(&tokens, &mut restored2).unwrap();
+    assert_eq!(skipped2, pos1);
+
+    // Chunk 3: 78,848 -> 84,992 (+6K, final radix boundary before 435-token tail), force_gdp=true.
+    let pos3 = 83 * pt; // 84,992
+    populate_test_state_to(&mut state, pos3);
+    let key3 = cache
+        .save_radix_chunk_range(&tokens[..pos3], pos2, &prev_key, &state, true)
+        .unwrap();
+
+    let mut restored3 = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let skipped3 = cache.try_restore_longest(&tokens, &mut restored3).unwrap();
+    assert_eq!(skipped3, pos3);
+    assert_eq!(restored3.pos, pos3);
+
+    // Mismatched state.pos (> end_tok) must not emit a corrupt GDP checkpoint.
+    let pos4 = 84 * pt; // 86,016
+    let tokens_long: Vec<u32> = (0..(pos4 + 500) as u32)
+        .map(|i| i.wrapping_mul(31) ^ 7)
+        .collect();
+    populate_test_state_to(&mut state, pos4 + 100);
+    let _key4 = cache
+        .save_radix_chunk_range(&tokens_long[..pos4], pos3, &key3, &state, true)
+        .unwrap();
+    let mut restored4 = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let skipped4 = cache
+        .try_restore_longest(&tokens_long, &mut restored4)
+        .unwrap();
+    assert_eq!(
+        skipped4, pos3,
+        "GDP checkpoint must be skipped when state.pos != end_tok"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

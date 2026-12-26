@@ -12,8 +12,8 @@ pub use cache::HiStatePrefixCache;
 pub use codec::{blake3_hash, splitzip_f32_compress, splitzip_f32_decompress};
 pub use cpu::{DsaLayerState, GdpLayerState, ScratchBuffers};
 pub use metal::{
-    MetalDsaState, MetalGdpSnap, MetalGdpState, MetalModelState, MetalMtpScratch, MetalScratch,
-    MetalVerifyScratch,
+    resolve_kv_ram_pages_per_layer, MetalDsaState, MetalGdpSnap, MetalGdpState, MetalModelState,
+    MetalMtpScratch, MetalScratch, MetalVerifyScratch,
 };
 
 use anyhow::Result;
@@ -55,7 +55,13 @@ impl ModelState {
         use_metal: bool,
     ) -> Result<Self> {
         let metal = if use_metal {
-            Some(MetalModelState::new(p, n_gdp, n_dsa, reserve_tokens)?)
+            Some(MetalModelState::new(
+                p,
+                n_gdp,
+                n_dsa,
+                reserve_tokens,
+                kv_bf16,
+            )?)
         } else {
             None
         };
