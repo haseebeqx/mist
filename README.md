@@ -4,10 +4,13 @@
 [![Metal](https://img.shields.io/badge/GPU-Direct%20Metal%203-blue)](https://github.com/haseebeqx/mist)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/haseeb)
 
 Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI-compatible HTTP server for official unmodified MXFP4 Mistral models (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) on Apple Silicon.
 
 `mist` ships as a single self-contained ~5.2 MiB native binary with embedded Metal Shading Language (MSL) kernels, zero Python/runtime dependencies, zero weight conversion, and full **1,048,576-token (1M)** context support on 32–128+ GiB Macs.
+
+> If you find `mist` useful and want to support the project, you can [buy me a coffee](https://buymeacoffee.com/haseeb).
 
 ---
 
