@@ -447,16 +447,34 @@ pub fn build_mtp_expert_locs(
     Ok(locs)
 }
 
+fn huggingface_hub_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(hub) = std::env::var_os("HF_HUB_CACHE").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(hub));
+    }
+    if let Some(hf_home) = std::env::var_os("HF_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(hf_home).join("hub"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(home).join(".cache/huggingface/hub"));
+    }
+    dirs
+}
+
 pub fn default_model_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let snapshots = PathBuf::from(home)
-        .join(".cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots");
-    let entries = fs::read_dir(snapshots).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.join("params.json").exists() && p.join("consolidated.safetensors.index.json").exists()
-        {
-            return Some(p);
+    for hub_dir in huggingface_hub_cache_dirs() {
+        let snapshots = hub_dir
+            .join("models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots");
+        let Ok(entries) = fs::read_dir(snapshots) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.join("params.json").exists()
+                && p.join("consolidated.safetensors.index.json").exists()
+            {
+                return Some(p);
+            }
         }
     }
     None

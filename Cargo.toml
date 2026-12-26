@@ -2,7 +2,12 @@
 name = "mist"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Lossless Rust + Direct Metal 3 inference engine and OpenAI-compatible HTTP server for official MXFP4 Mistral models on Apple Silicon"
+repository = "https://github.com/haseebeqx/mist"
+readme = "README.md"
+keywords = ["llm", "inference", "metal", "mistral", "apple-silicon"]
+categories = ["command-line-utilities", "science"]
 
 [lib]
 name = "mist"

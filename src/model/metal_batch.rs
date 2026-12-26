@@ -1026,7 +1026,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             let mut wave_blobs = fetch_one(0);
                             dt_moe_pf += t_w0.elapsed().as_secs_f64() * 1000.0;
 
-                            for wi in 0..n_waves {
+                            for (wi, wave_vec) in wave_vecs.iter().enumerate() {
                                 let t_mx = Instant::now();
                                 unsafe {
                                     if wi > 0 {
@@ -1034,7 +1034,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     }
                                     mist_mtl_begin_concurrent();
                                     for (blob, &(_, start_tok, cnt)) in
-                                        wave_blobs.iter().zip(wave_vecs[wi].iter())
+                                        wave_blobs.iter().zip(wave_vec.iter())
                                     {
                                         let ok1 = blob.encode_metal_gemm_batch(
                                             true,
@@ -1051,7 +1051,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     }
                                     mist_mtl_concurrent_barrier();
                                     for (blob, &(_, start_tok, cnt)) in
-                                        wave_blobs.iter().zip(wave_vecs[wi].iter())
+                                        wave_blobs.iter().zip(wave_vec.iter())
                                     {
                                         let ok2 = blob.encode_metal_gemm_batch(
                                             false,
