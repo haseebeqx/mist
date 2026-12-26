@@ -1,0 +1,557 @@
+//! NemoChonk (Mistral 5) model weights, loading, and forward-pass dispatchers.
+//!
+//! The implementation is split across focused submodules:
+//! - [`load`]: checkpoint weight loading and layout assembly
+//! - [`cpu`]: single-token CPU (NEON/AMX) forward pass
+//! - [`batch`]: batched CPU prefill / verification kernels
+//! - [`metal_decode`]: single-token Metal GPU forward pass
+//! - [`metal_verify`]: speculative-draft Metal verification pass
+//! - [`metal_batch`]: batched Metal prefill engine
+//! - [`helpers`]: shared numerical and convolution helpers
+
+mod batch;
+mod cpu;
+mod helpers;
+mod load;
+mod metal_batch;
+mod metal_decode;
+mod metal_verify;
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+
+use crate::config::{BlockSpec, FfnKind, MistralParams, MixerKind};
+use crate::kernels::{sigmoid, ScreenedLmHead};
+use crate::metal::MtlBuf;
+use crate::mtp::MtpHead;
+use crate::sampler::Sampler;
+use crate::state::ModelState;
+use crate::weights::{Bf16Matrix, EmbeddingTable, ExpertBlobFile, ExpertStore, SafetensorsStore};
+
+/// Pre-transformed wide-residual branch weights (`num_streams` = 3).
+struct WideConnection {
+    read: Vec<f32>,
+    write: Vec<f32>,
+    retain: Vec<f32>,
+}
+
+impl WideConnection {
+    fn load(
+        store: &SafetensorsStore,
+        prefix: &str,
+        n_streams: usize,
+        max_forget: f32,
+    ) -> Result<Self> {
+        let read_logit =
+            store.load_f32_vec(&format!("{prefix}.reader.read_logit"), &[n_streams])?;
+        let write_logit =
+            store.load_f32_vec(&format!("{prefix}.writer.write_logit"), &[n_streams])?;
+        let ret_logit = store.load_f32_vec(
+            &format!("{prefix}.writer.discount.retention_logit"),
+            &[n_streams],
+        )?;
+        Ok(Self {
+            read: read_logit.into_iter().map(sigmoid).collect(),
+            write: write_logit.into_iter().map(|x| 2.0 * sigmoid(x)).collect(),
+            retain: ret_logit
+                .into_iter()
+                .map(|x| 1.0 - max_forget * sigmoid(-x))
+                .collect(),
+        })
+    }
+}
+
+struct GdpWeights<'a> {
+    /// Stage 4: Fused 6-way input projection `[wq; wk; wv; w_beta; w_decay; wo_gate]`!
+    /// Eliminates 5 dispatches & 5 input reads per GDP layer (1.43x faster CPU, 1 Metal dispatch!).
+    w_fused: Bf16Matrix<'a>,
+    wo: Bf16Matrix<'a>,
+    /// Transposed `[4, ch]` conv1d weights for contiguous NEON & Metal coalesced loads!
+    q_conv1d_t: Vec<f32>,
+    k_conv1d_t: Vec<f32>,
+    v_conv1d_t: Vec<f32>,
+    neg_exp_a: Vec<f32>,
+    dt_bias: Vec<f32>,
+    o_norm: Vec<f32>,
+    // Optional zero-copy Metal F32 buffers
+    m_q_conv_t: Option<MtlBuf>,
+    m_k_conv_t: Option<MtlBuf>,
+    m_v_conv_t: Option<MtlBuf>,
+    m_neg_exp_a: Option<MtlBuf>,
+    m_dt_bias: Option<MtlBuf>,
+    m_o_norm: Option<MtlBuf>,
+}
+
+struct DsaWeights<'a> {
+    wq: Bf16Matrix<'a>,
+    wk: Bf16Matrix<'a>,
+    wv: Bf16Matrix<'a>,
+    wo: Bf16Matrix<'a>,
+    idx_q_norm_w: Vec<f32>,
+    idx_q_norm_b: Vec<f32>,
+    idx_k_norm_w: Vec<f32>,
+    idx_k_norm_b: Vec<f32>,
+    idx_wq_b: Bf16Matrix<'a>,
+    idx_wk: Bf16Matrix<'a>,
+    idx_weights_proj: Bf16Matrix<'a>,
+    m_idx_q_norm_w: Option<MtlBuf>,
+    m_idx_q_norm_b: Option<MtlBuf>,
+    m_idx_k_norm_w: Option<MtlBuf>,
+    m_idx_k_norm_b: Option<MtlBuf>,
+}
+
+enum MixerWeights<'a> {
+    Gdp { gdp_idx: usize, w: GdpWeights<'a> },
+    Dsa { dsa_idx: usize, w: DsaWeights<'a> },
+}
+
+struct DenseFfnWeights<'a> {
+    w1: Bf16Matrix<'a>,
+    w2: Bf16Matrix<'a>,
+}
+
+struct MoeWeights<'a> {
+    moe_idx: usize,
+    shortcut_read: Vec<f32>,
+    shortcut_pre_norm: Vec<f32>,
+    m_shortcut_pre_norm: Option<MtlBuf>,
+    gate: Bf16Matrix<'a>,
+    router_biases: Vec<f32>,
+    m_router_biases: Option<MtlBuf>,
+    down_proj: Bf16Matrix<'a>,
+    routed_norm: Vec<f32>,
+    m_routed_norm: Option<MtlBuf>,
+    up_proj: Bf16Matrix<'a>,
+    shared_w1: Bf16Matrix<'a>,
+    shared_w2: Bf16Matrix<'a>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum FfnWeights<'a> {
+    None,
+    Dense {
+        conn: WideConnection,
+        norm: Vec<f32>,
+        m_norm: Option<MtlBuf>,
+        w: DenseFfnWeights<'a>,
+    },
+    Moe {
+        conn: WideConnection,
+        norm: Vec<f32>,
+        m_norm: Option<MtlBuf>,
+        w: MoeWeights<'a>,
+    },
+}
+
+struct BlockWeights<'a> {
+    attn_conn: WideConnection,
+    attn_norm: Vec<f32>,
+    m_attn_norm: Option<MtlBuf>,
+    mixer: MixerWeights<'a>,
+    ffn: FfnWeights<'a>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProfileStats {
+    pub tokens: u64,
+    pub embed: Duration,
+    pub gdp: Duration,
+    pub dsa: Duration,
+    pub dense_ffn: Duration,
+    pub moe_router_proj: Duration,
+    pub moe_routed_mxfp4: Duration,
+    pub moe_shared: Duration,
+    pub lm_head: Duration,
+}
+
+impl ProfileStats {
+    pub fn total(&self) -> Duration {
+        self.embed
+            + self.gdp
+            + self.dsa
+            + self.dense_ffn
+            + self.moe_router_proj
+            + self.moe_routed_mxfp4
+            + self.moe_shared
+            + self.lm_head
+    }
+}
+
+/// Optional per-position multimodal embedding overrides (e.g. projected Pixtral `[IMG]` vectors).
+#[derive(Clone, Copy)]
+pub struct EmbeddingOverrides<'e> {
+    /// Flattened `[n_rows, dim]` f32 embedding table.
+    pub table: &'e [f32],
+    /// Per-position row index (`Some(row)` overrides `tok_embeddings[token_id]`).
+    pub rows: &'e [Option<usize>],
+    pub dim: usize,
+}
+
+impl<'e> EmbeddingOverrides<'e> {
+    #[inline]
+    pub fn slice(&self, start: usize, end: usize) -> Self {
+        Self {
+            table: self.table,
+            rows: &self.rows[start..end],
+            dim: self.dim,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, pos: usize) -> Option<&'e [f32]> {
+        self.rows
+            .get(pos)
+            .and_then(|&opt| opt.map(|r| &self.table[r * self.dim..(r + 1) * self.dim]))
+    }
+}
+
+/// Output of multi-token speculative verification (`verify_draft_batch`).
+pub enum VerifyOutput {
+    /// Greedy fast path (`temp <= 0`): exact argmax token ID per verified position (zero 4.2 MiB logit copy!).
+    GreedyTokens(Vec<u32>),
+    /// Stochastic path (`temp > 0`): full `[T][vocab_size]` target logits.
+    FullLogits(Vec<Vec<f32>>),
+}
+
+pub struct ModelLoadOptions {
+    pub use_metal: bool,
+    pub compress_embeddings: bool,
+    pub build_screened_lm_head: bool,
+    pub load_mtp: bool,
+    pub fr_spec_vocab: usize,
+    pub blob_file: Option<std::sync::Arc<ExpertBlobFile>>,
+}
+
+pub struct NemoChonkModel<'a, E: ExpertStore> {
+    pub params: MistralParams,
+    #[allow(dead_code)]
+    pub blocks_spec: Vec<BlockSpec>,
+    pub n_gdp: usize,
+    pub n_dsa: usize,
+    #[allow(dead_code)]
+    pub n_moe: usize,
+    pub metal_enabled: bool,
+    mtp_pre_norm: bool,
+    prof_verify: bool,
+    prof_prefill: bool,
+
+    pub tok_embeddings: EmbeddingTable<'a>,
+    blocks: Vec<BlockWeights<'a>>,
+    readout_read: Vec<f32>,
+    output_norm: Vec<f32>,
+    m_output_norm: Option<MtlBuf>,
+    pub output: Bf16Matrix<'a>,
+    pub screened_lm: Option<ScreenedLmHead>,
+    pub mtp: Option<MtpHead<'a>>,
+    pub expert_store: E,
+}
+
+impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
+    pub fn estimate_trunk_bytes(params: &MistralParams, blocks_spec: &[BlockSpec]) -> u64 {
+        let dim = params.dim as u64;
+        let n_streams = params.num_streams() as u64;
+        let vocab = params.vocab_size as u64;
+        let bf16 = 2u64;
+        let f32b = 4u64;
+
+        let mut total = vocab * dim * bf16 * 2 + dim * f32b + n_streams * f32b;
+        let h = params.gdp.n_qk_heads as u64;
+        let d = params.gdp.qk_head_dim as u64;
+        let v = params.gdp.v_head_dim as u64;
+        let r = params.gdp.num_householder as u64;
+        let k = params.gdp.conv_kernel_size as u64;
+
+        let ih = params.dsa.n_heads as u64;
+        let id = params.dsa.head_dim as u64;
+        let nh = params.n_heads as u64;
+        let hd = params.head_dim as u64;
+
+        let hidden = params.hidden_dim as u64;
+        let lat = params.moe.expert_latent_dim as u64;
+        let eh = params.moe.expert_hidden_dim as u64;
+        let ne = params.moe.num_experts as u64;
+        let wide_conn = 3 * n_streams * f32b;
+
+        for spec in blocks_spec {
+            total += wide_conn + dim * f32b;
+            match spec.mixer {
+                MixerKind::Gdp => {
+                    let mat_elems = (h * d) * dim
+                        + (h * r * d) * dim
+                        + (h * r * v) * dim
+                        + dim * (h * v)
+                        + (h * v) * dim
+                        + (h * r) * dim
+                        + h * dim;
+                    let vec_elems = (h * d + h * r * d + h * r * v) * k + 2 * h + (h * v);
+                    total += mat_elems * bf16 + vec_elems * f32b;
+                }
+                MixerKind::Dsa => {
+                    let mat_elems = (nh * hd) * dim
+                        + hd * dim
+                        + hd * dim
+                        + dim * (nh * hd)
+                        + (ih * id) * dim
+                        + id * dim
+                        + ih * dim;
+                    let vec_elems = 2 * dim + 2 * id;
+                    total += mat_elems * bf16 + vec_elems * f32b;
+                }
+            }
+            match spec.ffn {
+                FfnKind::None => {}
+                FfnKind::Dense => {
+                    total += wide_conn + dim * f32b + (2 * hidden * dim) * bf16;
+                }
+                FfnKind::Moe => {
+                    let mat_elems = ne * dim + lat * dim + dim * lat + 2 * eh * dim;
+                    let vec_elems = n_streams + dim + ne + lat;
+                    total += wide_conn + dim * f32b + mat_elems * bf16 + vec_elems * f32b;
+                }
+            }
+        }
+        total
+    }
+
+    /// Estimate total RAM/Metal footprint added when `--speculative` (native MTP-3) is enabled:
+    /// MTP BF16 trunk + F32 norms + full 512-expert MXFP4 cache + Metal verify/GDP-snap scratch.
+    pub fn estimate_mtp_bytes(params: &MistralParams, n_gdp: usize, use_metal: bool) -> u64 {
+        let dim = params.dim as u64;
+        let bf16 = 2u64;
+        let f32b = 4u64;
+        let ih = params.dsa.n_heads as u64;
+        let id = params.dsa.head_dim as u64;
+        let nh = params.n_heads as u64;
+        let hd = params.head_dim as u64;
+        let lat = params.moe.expert_latent_dim as u64;
+        let eh = params.moe.expert_hidden_dim as u64;
+        let ne = params.moe.num_experts as u64;
+
+        let mtp_bf16 = (dim * 2 * dim
+            + (nh * hd) * dim
+            + 2 * hd * dim
+            + dim * (nh * hd)
+            + (ih * id) * dim
+            + id * dim
+            + ih * dim
+            + ne * dim
+            + lat * dim
+            + dim * lat
+            + 2 * eh * dim)
+            * bf16;
+        let mtp_f32 = (7 * dim + 2 * id + ne + lat) * f32b;
+        let expert_bytes = crate::weights::routed_expert_byte_size(
+            params.moe.expert_latent_dim,
+            params.moe.expert_hidden_dim,
+        ) * ne;
+
+        let metal_extra = if use_metal {
+            let h = params.gdp.n_qk_heads as u64;
+            let d = params.gdp.qk_head_dim as u64;
+            let v = params.gdp.v_head_dim as u64;
+            let r = params.gdp.num_householder as u64;
+            let conv_len = (params.gdp.conv_kernel_size - 1) as u64;
+            let gdp_snap_one = (conv_len * (h * d + h * r * d + h * r * v) + h * v * d) * f32b * 3;
+            // MetalVerifyScratch + MetalMtpScratch (approx 16 MiB) + 32x MetalGdpSnap
+            gdp_snap_one * (n_gdp as u64) + 16 * 1024 * 1024
+        } else {
+            0
+        };
+        mtp_bf16 + mtp_f32 + expert_bytes + metal_extra
+    }
+
+    pub fn trunk_memory_bytes(&self) -> u64 {
+        let mut total = self.tok_embeddings.byte_len()
+            + self.output.byte_len()
+            + (self.readout_read.len() + self.output_norm.len()) as u64 * 4;
+        if let Some(ref s) = self.screened_lm {
+            total += s.byte_len();
+        }
+        if let Some(ref mtp) = self.mtp {
+            total += mtp.trunk_memory_bytes();
+        }
+        let conn_bytes =
+            |c: &WideConnection| (c.read.len() + c.write.len() + c.retain.len()) as u64 * 4;
+        for b in &self.blocks {
+            total += conn_bytes(&b.attn_conn) + b.attn_norm.len() as u64 * 4;
+            match &b.mixer {
+                MixerWeights::Gdp { w, .. } => {
+                    total += w.w_fused.byte_len()
+                        + w.wo.byte_len()
+                        + (w.q_conv1d_t.len()
+                            + w.k_conv1d_t.len()
+                            + w.v_conv1d_t.len()
+                            + w.neg_exp_a.len()
+                            + w.dt_bias.len()
+                            + w.o_norm.len()) as u64
+                            * 4;
+                }
+                MixerWeights::Dsa { w, .. } => {
+                    total += w.wq.byte_len()
+                        + w.wk.byte_len()
+                        + w.wv.byte_len()
+                        + w.wo.byte_len()
+                        + w.idx_wq_b.byte_len()
+                        + w.idx_wk.byte_len()
+                        + w.idx_weights_proj.byte_len()
+                        + (w.idx_q_norm_w.len()
+                            + w.idx_q_norm_b.len()
+                            + w.idx_k_norm_w.len()
+                            + w.idx_k_norm_b.len()) as u64
+                            * 4;
+                }
+            }
+            match &b.ffn {
+                FfnWeights::None => {}
+                FfnWeights::Dense { conn, norm, w, .. } => {
+                    total += conn_bytes(conn)
+                        + norm.len() as u64 * 4
+                        + w.w1.byte_len()
+                        + w.w2.byte_len();
+                }
+                FfnWeights::Moe { conn, norm, w, .. } => {
+                    total += conn_bytes(conn)
+                        + norm.len() as u64 * 4
+                        + w.gate.byte_len()
+                        + w.down_proj.byte_len()
+                        + w.up_proj.byte_len()
+                        + w.shared_w1.byte_len()
+                        + w.shared_w2.byte_len()
+                        + (w.shortcut_read.len()
+                            + w.shortcut_pre_norm.len()
+                            + w.router_biases.len()
+                            + w.routed_norm.len()) as u64
+                            * 4;
+                }
+            }
+        }
+        total
+    }
+
+    pub fn new_state(&self, reserve_tokens: usize, kv_bf16: bool) -> Result<ModelState> {
+        ModelState::new(
+            &self.params,
+            self.n_gdp,
+            self.n_dsa,
+            reserve_tokens,
+            kv_bf16,
+            self.metal_enabled,
+        )
+    }
+
+    /// Select top-k experts & normalized weights from router logits (shared by CPU & Metal).
+    #[inline]
+    pub(super) fn select_moe_topk(
+        &self,
+        router_logits: &[f32],
+        biases: &[f32],
+    ) -> ([usize; 32], [f32; 32], usize) {
+        let topk = self.params.moe.num_experts_per_tok;
+        let routed_scale = self.params.moe.routed_scale;
+        let renorm = self.params.renorm_router_weights();
+        let bias_on_logits = self.params.router_bias_on_logits();
+
+        let mut top_ids = [0usize; 32];
+        let mut top_sel = [f32::NEG_INFINITY; 32];
+        let mut top_prob = [0.0f32; 32];
+
+        for (eid, &logit) in router_logits.iter().enumerate() {
+            let prob = sigmoid(logit);
+            let sel = if bias_on_logits { logit } else { prob } + biases[eid];
+            if sel > top_sel[topk - 1] {
+                let mut pos = topk - 1;
+                while pos > 0 && sel > top_sel[pos - 1] {
+                    top_sel[pos] = top_sel[pos - 1];
+                    top_ids[pos] = top_ids[pos - 1];
+                    top_prob[pos] = top_prob[pos - 1];
+                    pos -= 1;
+                }
+                top_sel[pos] = sel;
+                top_ids[pos] = eid;
+                top_prob[pos] = prob;
+            }
+        }
+        let mut weights = [0.0f32; 32];
+        if renorm {
+            let sum: f32 = top_prob[..topk].iter().sum();
+            let denom = sum.max(6.103_515_6e-5);
+            for k in 0..topk {
+                weights[k] = (top_prob[k] / denom) * routed_scale;
+            }
+        } else {
+            for k in 0..topk {
+                weights[k] = top_prob[k] * routed_scale;
+            }
+        }
+        (top_ids, weights, topk)
+    }
+
+    // =========================================================================
+    // Single-Token Forward Pass: Automatically dispatches to Direct Metal 3 GPU
+    // (batched CBs + FlashSampling + Pezzulli-3bit MXFP4 + Exact Pre-Mixer Prefetch)
+    // OR Optimized CPU (SpinPool + Fused 6-way GDP + Split-KV DSA + Screened LM Head)!
+    // =========================================================================
+
+    pub fn forward_token_and_sample(
+        &self,
+        token_id: u32,
+        state: &mut ModelState,
+        sampler: &mut Sampler,
+        prof: Option<&mut ProfileStats>,
+    ) -> Result<u32> {
+        self.forward_token_and_sample_with_emb(token_id, None, state, sampler, prof)
+    }
+
+    pub fn forward_token_and_sample_with_emb(
+        &self,
+        token_id: u32,
+        emb_override: Option<&[f32]>,
+        state: &mut ModelState,
+        sampler: &mut Sampler,
+        prof: Option<&mut ProfileStats>,
+    ) -> Result<u32> {
+        #[cfg(target_os = "macos")]
+        if self.metal_enabled && state.metal.is_some() {
+            return self
+                .forward_token_metal(token_id, emb_override, state, Some(sampler), prof)?
+                .context("Metal forward produced no token");
+        }
+        self.forward_token_cpu_sample(token_id, emb_override, state, Some(sampler), prof)?
+            .context("CPU forward produced no token")
+    }
+
+    pub fn forward_token<'s>(
+        &self,
+        token_id: u32,
+        state: &'s mut ModelState,
+        compute_logits: bool,
+        prof: Option<&mut ProfileStats>,
+    ) -> Result<Option<&'s [f32]>> {
+        self.forward_token_with_emb(token_id, None, state, compute_logits, prof)
+    }
+
+    pub fn forward_token_with_emb<'s>(
+        &self,
+        token_id: u32,
+        emb_override: Option<&[f32]>,
+        state: &'s mut ModelState,
+        compute_logits: bool,
+        prof: Option<&mut ProfileStats>,
+    ) -> Result<Option<&'s [f32]>> {
+        #[cfg(target_os = "macos")]
+        if self.metal_enabled && state.metal.is_some() {
+            self.forward_token_metal_logits(token_id, emb_override, state, compute_logits, prof)?;
+            if compute_logits {
+                return Ok(Some(&state.scratch.logits));
+            } else {
+                return Ok(None);
+            }
+        }
+        self.forward_token_cpu(token_id, emb_override, state, compute_logits, prof)
+    }
+
+    // -------------------------------------------------------------------------
+    // Direct Metal 3 GPU Forward Pass (Batched Command Buffers + FlashSampling!)
+    // -------------------------------------------------------------------------
+}

@@ -1,0 +1,959 @@
+//! Request execution: prompt formatting, prefix-cache prefill and decoding (standard / MTP-3).
+
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Result};
+use tokio::sync::mpsc;
+
+use crate::memory::{self, ClaimClass, MemoryManager};
+use crate::model::{EmbeddingOverrides, NemoChonkModel, VerifyOutput};
+use crate::output::TokenOutputParser;
+use crate::prompt::{build_chat_prompt, build_completion_prompt, encode_user_parts};
+use crate::sampler::{Sampler, SamplerConfig};
+use crate::state::{GdpLayerState, HiStatePrefixCache, ModelState};
+use crate::tokenizer::{ChatMessage, FormattedPrompt, TekkenTokenizer, TOK_EOS};
+use crate::weights::{ExpertStore, SafetensorsStore};
+
+use super::{
+    is_retryable_batch_scratch_error, FinishReason, GenerateEvent, GenerateRequest,
+    GenerateStartInfo, GenerateStats, PromptInput, SamplingParams, MAX_CPU_PREFILL_CHUNK,
+    MAX_METAL_PREFILL_CHUNK, MAX_MTP_DEPTH, MIN_PREFILL_CHUNK,
+};
+
+struct PrefillReady {
+    skipped: usize,
+    next_token: u32,
+    prefill_secs: f64,
+    prefill_eval_secs: f64,
+}
+
+enum PrefillOutcome {
+    Cancelled(GenerateStats),
+    Ready(PrefillReady),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_generate<E: ExpertStore>(
+    model: &NemoChonkModel<'_, E>,
+    store: &SafetensorsStore,
+    tokenizer: &TekkenTokenizer,
+    state: &mut ModelState,
+    prefix_cache: &mut HiStatePrefixCache,
+    session_started: &mut bool,
+    req: &GenerateRequest,
+    use_metal: bool,
+    mem_mgr: &Arc<MemoryManager>,
+    request_id: u64,
+    tx: &mpsc::UnboundedSender<GenerateEvent>,
+) -> Result<GenerateStats> {
+    let (formatted, img_table) = match &req.input {
+        PromptInput::Chat {
+            messages,
+            system,
+            tools_json,
+            settings,
+        } => build_chat_prompt(
+            &model.params,
+            store,
+            tokenizer,
+            settings,
+            system.as_deref(),
+            tools_json.as_deref(),
+            messages,
+            use_metal,
+            req.log_vision,
+        )?,
+        PromptInput::Completion {
+            prompt,
+            suffix,
+            images,
+        } => build_completion_prompt(
+            &model.params,
+            store,
+            tokenizer,
+            prompt,
+            suffix.as_deref(),
+            images,
+            use_metal,
+            req.log_vision,
+        )?,
+        PromptInput::InteractiveTurn {
+            text,
+            images,
+            system,
+            settings,
+        } => {
+            let (parts, img_table) = encode_user_parts(
+                &model.params,
+                store,
+                text,
+                images,
+                use_metal,
+                req.log_vision,
+            )?;
+            let prompt = if !*session_started {
+                *session_started = true;
+                tokenizer.format_chat_structured(
+                    settings,
+                    system.as_deref(),
+                    None,
+                    &[ChatMessage::user_parts(parts)],
+                )
+            } else {
+                tokenizer.format_user_turn(&parts)
+            };
+            (prompt, img_table)
+        }
+    };
+
+    let seed = req.sampling.seed.unwrap_or_else(|| {
+        if req.sampling.temperature <= 0.0 {
+            42
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(42)
+        }
+    });
+    let mut sampler = Sampler::new(SamplerConfig {
+        temperature: req.sampling.temperature,
+        top_p: req.sampling.top_p,
+        min_p: req.sampling.min_p,
+        top_k: req.sampling.top_k,
+        seed,
+    });
+
+    run_prefill_and_decode(
+        model,
+        tokenizer,
+        state,
+        &mut sampler,
+        prefix_cache,
+        &formatted,
+        &img_table,
+        &req.sampling,
+        req.use_session_state,
+        mem_mgr,
+        request_id,
+        tx,
+    )
+}
+
+/// Prefill all not-yet-cached prompt tokens, sync MTP KV pages, and sample the first token.
+#[allow(clippy::too_many_arguments)]
+fn run_prefill<'a, E: ExpertStore>(
+    model: &NemoChonkModel<'a, E>,
+    state: &mut ModelState,
+    prefix_cache: &mut HiStatePrefixCache,
+    prompt: &FormattedPrompt,
+    img_emb_table: &[f32],
+    sampling: &SamplingParams,
+    mem_mgr: &Arc<MemoryManager>,
+    request_id: u64,
+    sampler: &mut Sampler,
+    tx: &mpsc::UnboundedSender<GenerateEvent>,
+) -> Result<PrefillOutcome> {
+    let prompt_ids = &prompt.token_ids;
+    if prompt_ids.is_empty() {
+        bail!("prompt produced zero tokens");
+    }
+
+    let emb_overrides = if prompt.has_images() {
+        Some(EmbeddingOverrides {
+            table: img_emb_table,
+            rows: &prompt.img_emb_rows,
+            dim: model.params.dim,
+        })
+    } else {
+        None
+    };
+    // Never reuse token-ID-only prefix snapshots across image embeddings.
+    let use_prefix_cache = emb_overrides.is_none();
+
+    model.expert_store.reset_stats();
+
+    // --- Prefill with HiState v3 BLAKE3 Paged Radix Prefix Cache ---
+    let t_prefill = Instant::now();
+    let had_prior_state = state.pos > 0;
+    let skipped = if use_prefix_cache && state.pos == 0 {
+        prefix_cache.try_restore_longest(prompt_ids, state)?
+    } else {
+        0
+    };
+    preflight_state_growth(state, prompt_ids, skipped, sampling, mem_mgr, request_id)?;
+
+    let t_prefill_eval = Instant::now();
+    let _ = tx.send(GenerateEvent::Started(GenerateStartInfo {
+        prompt_tokens: prompt_ids.len(),
+        cached_prompt_tokens: skipped,
+    }));
+
+    let rem_prefix = &prompt_ids[skipped..prompt_ids.len() - 1];
+    let last_prompt_idx = prompt_ids.len() - 1;
+    let last_prompt_tok = prompt_ids[last_prompt_idx];
+    let mut prefill_hidden: Vec<Vec<f32>> = Vec::new();
+    let want_mtp_prefill = model.mtp.is_some();
+    // memory-bounded balanced chunking. Default max is MAX_METAL_PREFILL_CHUNK
+    // (8,192 tokens); when disk radix prefix pages are enabled keep exact 1,024-token
+    // boundaries so every 1,024-token page snapshot is emitted (unless MIST_PREFILL_CHUNK
+    // explicitly overrides). `--prefix-cache none` / RAM-only cache unlock balanced 8K chunks.
+    let chunk_env = std::env::var("MIST_PREFILL_CHUNK").ok();
+    let preserve_radix = chunk_env.is_none()
+        && model.metal_enabled
+        && use_prefix_cache
+        && prefix_cache.has_disk_cache();
+    let mut chunk_max = if model.metal_enabled {
+        MAX_METAL_PREFILL_CHUNK
+    } else {
+        MAX_CPU_PREFILL_CHUNK
+    };
+    if let Some(v) = chunk_env.as_deref().and_then(|v| v.parse::<usize>().ok()) {
+        chunk_max = v.clamp(MIN_PREFILL_CHUNK, 16_384);
+    } else if preserve_radix {
+        chunk_max = chunk_max.min(HiStatePrefixCache::RADIX_PAGE_TOKENS);
+    }
+    let hidden_chunk_max = if want_mtp_prefill {
+        if rem_prefix.len() >= 4 {
+            rem_prefix.len().min(chunk_max).saturating_add(1)
+        } else {
+            rem_prefix.len().saturating_add(1)
+        }
+    } else {
+        0
+    };
+    let hidden_guard = if hidden_chunk_max > 0 {
+        Some(memory::reserve_transient(
+            hidden_chunk_max.saturating_mul(model.params.dim) as u64 * 4,
+            "MTP prefill hidden buffer",
+        )?)
+    } else {
+        None
+    };
+    let mut mtp_next_tok_idx = if had_prior_state && skipped == 0 {
+        if want_mtp_prefill {
+            memory::try_push_f32_slice(
+                &mut prefill_hidden,
+                &state.scratch.last_hidden_pre_norm,
+                "MTP prefill hidden",
+            )?;
+        }
+        0usize
+    } else if skipped > 0 && skipped < prompt_ids.len() - 1 {
+        if want_mtp_prefill {
+            state.truncate_mtp_dsa(skipped - 1);
+            memory::try_push_f32_slice(
+                &mut prefill_hidden,
+                &state.scratch.last_hidden_pre_norm,
+                "MTP prefill hidden",
+            )?;
+        }
+        skipped
+    } else {
+        skipped + 1
+    };
+    let mut mtp_synced = 0usize;
+
+    if !rem_prefix.is_empty() {
+        if rem_prefix.len() >= 4 {
+            let mut chunk_sz = if model.metal_enabled && !preserve_radix {
+                // Balanced split avoids tiny tail chunks with poor GEMM tile fill.
+                let n_chunks = rem_prefix.len().div_ceil(chunk_max.max(1)).max(1);
+                rem_prefix.len().div_ceil(n_chunks).max(1)
+            } else {
+                chunk_max
+            };
+            let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
+            let mut radix_prev_key = [0u8; 32];
+            if use_prefix_cache && !had_prior_state && skipped >= pt && skipped % pt == 0 {
+                for p in 0..(skipped / pt) {
+                    radix_prev_key = HiStatePrefixCache::chain_page_key(
+                        &radix_prev_key,
+                        &prompt_ids[p * pt..(p + 1) * pt],
+                    )?;
+                }
+            }
+            let mut chunk_offset = 0usize;
+            while chunk_offset < rem_prefix.len() {
+                if tx.is_closed() {
+                    return Ok(PrefillOutcome::Cancelled(make_cancelled_stats(
+                        prompt_ids.len(),
+                        skipped,
+                        0,
+                        t_prefill.elapsed().as_secs_f64(),
+                        t_prefill_eval.elapsed().as_secs_f64(),
+                        0.0,
+                        model,
+                        state,
+                    )));
+                }
+                let take = chunk_sz.min(rem_prefix.len() - chunk_offset);
+                let chunk = &rem_prefix[chunk_offset..chunk_offset + take];
+                let chunk_start = skipped + chunk_offset;
+                let chunk_end = chunk_start + take;
+                let chunk_emb = emb_overrides.map(|o| o.slice(chunk_start, chunk_end));
+                match model.forward_batch_tokens_with_emb(
+                    chunk,
+                    chunk_emb,
+                    state,
+                    false,
+                    false,
+                    if want_mtp_prefill {
+                        Some(&mut prefill_hidden)
+                    } else {
+                        None
+                    },
+                    None,
+                ) {
+                    Ok(_) => {}
+                    Err(e) if is_retryable_batch_scratch_error(&e) && take > MIN_PREFILL_CHUNK => {
+                        let new_sz = (take / 2).max(MIN_PREFILL_CHUNK);
+                        if new_sz < take {
+                            if std::env::var_os("MIST_MEM_LOG").is_some() {
+                                eprintln!(
+                                    "[mist-mem] reducing prefill chunk {take} -> {new_sz}: {e:#}"
+                                );
+                            }
+                            chunk_sz = new_sz;
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+                chunk_offset += take;
+
+                if let Some(ref mtp) = model.mtp {
+                    let h_new = &prefill_hidden[mtp_synced..];
+                    if !h_new.is_empty() {
+                        let avail = prompt_ids.len().saturating_sub(mtp_next_tok_idx);
+                        let n = h_new.len().min(avail);
+                        if n > 0 {
+                            let mtp_emb = emb_overrides
+                                .map(|o| o.slice(mtp_next_tok_idx, mtp_next_tok_idx + n));
+                            mtp.prefill_batch_kv_with_emb(
+                                &model.params,
+                                &h_new[..n],
+                                &prompt_ids[mtp_next_tok_idx..mtp_next_tok_idx + n],
+                                mtp_emb,
+                                &model.tok_embeddings,
+                                state,
+                            )?;
+                            mtp_next_tok_idx += n;
+                            mtp_synced += n;
+                        }
+                    }
+                    // Release consumed prefill hidden rows immediately so long prompts never
+                    // accumulate one hidden vector per token across the whole conversation.
+                    if mtp_synced >= prefill_hidden.len() {
+                        prefill_hidden.clear();
+                        mtp_synced = 0;
+                    }
+                }
+
+                if use_prefix_cache
+                    && !had_prior_state
+                    && state.pos >= pt
+                    && state.pos.is_multiple_of(pt)
+                    && state.pos < prompt_ids.len()
+                {
+                    match prefix_cache.save_radix_page(
+                        &prompt_ids[..state.pos],
+                        &radix_prev_key,
+                        state,
+                    ) {
+                        Ok(new_key) => radix_prev_key = new_key,
+                        Err(e) => {
+                            if std::env::var_os("MIST_MEM_LOG").is_some() {
+                                eprintln!("[mist-mem] optional radix page save skipped: {e:#}");
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (offset, &tok) in rem_prefix.iter().enumerate() {
+                let abs_pos = skipped + offset;
+                let ov = emb_overrides.and_then(|o| o.get(abs_pos));
+                model.forward_token_with_emb(tok, ov, state, false, None)?;
+                if want_mtp_prefill {
+                    memory::try_push_f32_slice(
+                        &mut prefill_hidden,
+                        &state.scratch.last_hidden_pre_norm,
+                        "MTP prefill hidden",
+                    )?;
+                }
+            }
+        }
+    }
+
+    if let Some(ref mtp) = model.mtp {
+        let h_rem = &prefill_hidden[mtp_synced..];
+        if !h_rem.is_empty() {
+            let avail = prompt_ids.len().saturating_sub(mtp_next_tok_idx);
+            let n = h_rem.len().min(avail);
+            if n > 0 {
+                let mtp_emb =
+                    emb_overrides.map(|o| o.slice(mtp_next_tok_idx, mtp_next_tok_idx + n));
+                mtp.prefill_batch_kv_with_emb(
+                    &model.params,
+                    &h_rem[..n],
+                    &prompt_ids[mtp_next_tok_idx..mtp_next_tok_idx + n],
+                    mtp_emb,
+                    &model.tok_embeddings,
+                    state,
+                )?;
+            }
+        }
+    }
+    prefill_hidden.clear();
+    drop(hidden_guard);
+
+    if use_prefix_cache
+        && !had_prior_state
+        && prompt_ids.len() >= 16
+        && state.pos == prompt_ids.len() - 1
+        && skipped < prompt_ids.len() - 1
+    {
+        if let Err(e) = prefix_cache.save_prefix(&prompt_ids[..prompt_ids.len() - 1], state) {
+            // Prefix caching is an optional accelerator; never fail an otherwise healthy
+            // request because disk/RAM caching was skipped under memory pressure.
+            if std::env::var_os("MIST_MEM_LOG").is_some() {
+                eprintln!("[mist-mem] optional prefix snapshot save skipped: {e:#}");
+            }
+        }
+    }
+
+    let last_ov = emb_overrides.and_then(|o| o.get(last_prompt_idx));
+    let next_token =
+        model.forward_token_and_sample_with_emb(last_prompt_tok, last_ov, state, sampler, None)?;
+    let prefill_secs = t_prefill.elapsed().as_secs_f64();
+    let prefill_eval_secs = t_prefill_eval.elapsed().as_secs_f64();
+    Ok(PrefillOutcome::Ready(PrefillReady {
+        skipped,
+        next_token,
+        prefill_secs,
+        prefill_eval_secs,
+    }))
+}
+
+/// Reserve enough KV/state growth for the largest request shape before emitting `Started`.
+fn preflight_state_growth(
+    state: &ModelState,
+    prompt_ids: &[u32],
+    skipped: usize,
+    sampling: &SamplingParams,
+    mem_mgr: &Arc<MemoryManager>,
+    request_id: u64,
+) -> Result<()> {
+    // Preflight the request's maximum state/KV growth against the central budget before
+    // emitting Started. `reserve` reclaims expert/prefix caches and returns a clean error
+    // rather than letting long-context prefill/decode fail mid-allocation.
+    let final_tokens = state
+        .pos
+        .saturating_add(prompt_ids.len().saturating_sub(skipped))
+        .saturating_add(sampling.max_tokens)
+        .saturating_add(MAX_MTP_DEPTH);
+    let estimated_growth = state.estimate_growth_bytes(final_tokens);
+    if estimated_growth > 0 {
+        match mem_mgr.reserve(
+            ClaimClass::InService,
+            request_id,
+            estimated_growth,
+            "request KV growth",
+        ) {
+            Ok(preflight) => {
+                // The estimate only guards capacity up-front; actual growth is charged
+                // incrementally as KV/state allocates, so drop the preflight reservation to
+                // avoid double-counting.
+                drop(preflight);
+            }
+            // A host/footprint-pressure denial on the worst-case estimate must not fail an
+            // otherwise healthy request: reclaimable caches were already evicted by `reserve`
+            // and the incremental KV/page charges still enforce the hard budget. Only a real
+            // logical central-budget denial (or critical macOS pressure) fails the request early.
+            Err(err)
+                if mem_mgr.has_logical_budget_for(estimated_growth)
+                    && mem_mgr.snapshot().pressure_level < 2 =>
+            {
+                if std::env::var_os("MIST_MEM_LOG").is_some() {
+                    eprintln!("[mist-mem] continuing despite soft preflight denial: {err:#}");
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
+}
+
+/// Decode up to `sampling.max_tokens`, using MTP-3 speculative steps when available.
+#[allow(clippy::too_many_arguments)]
+fn run_decode<'a, E: ExpertStore>(
+    model: &NemoChonkModel<'a, E>,
+    tokenizer: &TekkenTokenizer,
+    state: &mut ModelState,
+    sampler: &mut Sampler,
+    prompt_ids: &[u32],
+    skipped: usize,
+    mut next_token: u32,
+    prefill_secs: f64,
+    prefill_eval_secs: f64,
+    sampling: &SamplingParams,
+    keep_session_eos: bool,
+    tx: &mpsc::UnboundedSender<GenerateEvent>,
+) -> Result<GenerateStats> {
+    // --- Decode: Native MTP-3 + FR-Spec-32K + Bayes-SVIP (Metal) or Standard (CPU) ---
+    let t_decode = Instant::now();
+    let mut parser = TokenOutputParser::new(sampling.stop.clone());
+    let mut generated = 0usize;
+    let mut eos_emitted = false;
+    let mut cancelled = false;
+    let mut mtp_steps = 0u64;
+    let mut mtp_drafted = 0u64;
+    let mut mtp_accepted = 0u64;
+
+    let mut ema_verify_ms = [52.0f32, 74.0f32, 96.0f32, 118.0f32];
+    let mut ema_draft_ms = 3.2f32;
+    let mut ema_pred_conf = [0.78f32, 0.75f32, 0.72f32];
+    let mut ema_obs_acc = [0.72f32, 0.65f32, 0.58f32];
+    let mut seen_depth = [false; 4];
+    let mut depth_obs = [0u32; 4];
+    let mut steps_since_k1 = 0usize;
+    let mut verify_h: Vec<Vec<f32>> = Vec::with_capacity(4);
+    let mut gdp_snaps: Vec<Vec<GdpLayerState>> = Vec::new();
+
+    let emit_tok = |tok: u32, parser: &mut TokenOutputParser| -> bool {
+        for delta in parser.push_token(tokenizer, tok) {
+            if tx.send(GenerateEvent::Delta(delta)).is_err() {
+                return false;
+            }
+        }
+        true
+    };
+
+    while generated < sampling.max_tokens {
+        if tx.is_closed() {
+            cancelled = true;
+            break;
+        }
+        if next_token == TOK_EOS {
+            eos_emitted = true;
+            if keep_session_eos {
+                model.forward_token(TOK_EOS, state, false, None)?;
+            }
+            break;
+        }
+
+        generated += 1;
+        if !emit_tok(next_token, &mut parser) {
+            cancelled = true;
+            break;
+        }
+        if parser.stop_hit() || generated >= sampling.max_tokens {
+            break;
+        }
+
+        let mut mtp_kv_already_synced = false;
+        if let Some(ref mtp) = model.mtp {
+            let remaining = sampling.max_tokens - generated;
+            let req_depth = if !seen_depth[0] {
+                0
+            } else {
+                MAX_MTP_DEPTH.min(remaining)
+            };
+
+            if req_depth >= 1 {
+                let base_pos = state.pos;
+                let base_dsa_lens = state.dsa_lens();
+                let base_mtp_len = state.mtp_dsa_len();
+
+                let cal = [
+                    (ema_obs_acc[0] / ema_pred_conf[0].max(0.1)).clamp(0.55, 1.15),
+                    (ema_obs_acc[1] / ema_pred_conf[1].max(0.1)).clamp(0.50, 1.15),
+                    (ema_obs_acc[2] / ema_pred_conf[2].max(0.1)).clamp(0.45, 1.15),
+                ];
+                let gate = crate::mtp::ConfidenceGate {
+                    ema_verify_ms,
+                    ema_draft_ms,
+                    cal,
+                    force_probe_depth: if steps_since_k1 >= 10 { Some(1) } else { None },
+                };
+
+                let t_dr = Instant::now();
+                let h_init = memory::try_clone_slice(
+                    &state.scratch.last_hidden_pre_norm,
+                    "MTP draft hidden snapshot",
+                )?;
+                let (proposals, drafts_run) = mtp.draft_chain(
+                    &model.params,
+                    &h_init,
+                    next_token,
+                    req_depth,
+                    Some(&gate),
+                    &model.tok_embeddings,
+                    &model.output,
+                    model.screened_lm.as_ref(),
+                    state,
+                    sampler,
+                )?;
+                if drafts_run > 0 {
+                    let ms_per_d = t_dr.elapsed().as_secs_f32() * 1000.0 / drafts_run as f32;
+                    ema_draft_ms = 0.85 * ema_draft_ms + 0.15 * ms_per_d;
+                }
+
+                let draft_k = proposals.len();
+                if draft_k == 0 {
+                    steps_since_k1 += 1;
+                    mtp_kv_already_synced = true;
+                } else {
+                    steps_since_k1 = 0;
+                    let mut drafts =
+                        memory::try_vec_with_capacity(draft_k, "speculative draft tokens")?;
+                    for pr in &proposals {
+                        drafts.push(pr.token);
+                    }
+
+                    let t_vf = Instant::now();
+                    let mut verify_batch =
+                        memory::try_vec_with_capacity(1 + draft_k, "speculative verify batch")?;
+                    verify_batch.push(next_token);
+                    verify_batch.extend_from_slice(&drafts);
+                    verify_h.clear();
+                    let (verify_out, used_gpu_snaps) = model.verify_draft_batch(
+                        &verify_batch,
+                        state,
+                        sampler.is_greedy(),
+                        &mut verify_h,
+                        &mut gdp_snaps,
+                    )?;
+                    let step_vf = t_vf.elapsed();
+
+                    let mut accepted = 0usize;
+                    let mut correction_or_bonus = 0u32;
+                    let mut rejected = false;
+                    let mut stopped_at_eos = false;
+                    match verify_out {
+                        VerifyOutput::GreedyTokens(ref target_toks) => {
+                            for i in 0..draft_k {
+                                if target_toks[i] == drafts[i] {
+                                    accepted += 1;
+                                    if drafts[i] == TOK_EOS {
+                                        stopped_at_eos = true;
+                                        break;
+                                    }
+                                } else {
+                                    correction_or_bonus = target_toks[i];
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                            if !rejected && !stopped_at_eos {
+                                correction_or_bonus = target_toks[draft_k];
+                            }
+                        }
+                        VerifyOutput::FullLogits(ref all_logits) => {
+                            for i in 0..draft_k {
+                                match sampler.verify_draft_proposal(&proposals[i], &all_logits[i]) {
+                                    Ok(_) => {
+                                        accepted += 1;
+                                        if drafts[i] == TOK_EOS {
+                                            stopped_at_eos = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(corr_tok) => {
+                                        correction_or_bonus = corr_tok;
+                                        rejected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !rejected && !stopped_at_eos {
+                                correction_or_bonus = sampler.sample(&all_logits[draft_k]);
+                            }
+                        }
+                    }
+
+                    let t_rb = Instant::now();
+                    if accepted < draft_k {
+                        #[cfg(target_os = "macos")]
+                        let gpu_ok = used_gpu_snaps && state.restore_gdp_from_metal_snap(accepted);
+                        #[cfg(not(target_os = "macos"))]
+                        let gpu_ok = false;
+                        if !gpu_ok {
+                            state.restore_gdp_only(&gdp_snaps[accepted]);
+                        }
+                        let mut new_lens = memory::try_vec_with_capacity(
+                            base_dsa_lens.len(),
+                            "DSA rollback lens",
+                        )?;
+                        for &l in &base_dsa_lens {
+                            new_lens.push(l + accepted + 1);
+                        }
+                        state.truncate_dsa(&new_lens);
+                        state.pos = base_pos + accepted + 1;
+                        state
+                            .scratch
+                            .last_hidden_pre_norm
+                            .copy_from_slice(&verify_h[accepted]);
+                    }
+                    let step_rb = t_rb.elapsed();
+
+                    let t_kv = Instant::now();
+                    state.truncate_mtp_dsa(base_mtp_len + 1);
+                    if accepted > 0 {
+                        mtp.prefill_batch_kv(
+                            &model.params,
+                            &verify_h[..accepted],
+                            &drafts[..accepted],
+                            &model.tok_embeddings,
+                            state,
+                        )?;
+                    }
+                    let step_kv = t_kv.elapsed();
+
+                    mtp_steps += 1;
+                    mtp_drafted += draft_k as u64;
+                    mtp_accepted += accepted as u64;
+
+                    let step_verify_ms = (step_vf + step_rb + step_kv).as_secs_f32() * 1000.0;
+                    depth_obs[draft_k] += 1;
+                    if !seen_depth[draft_k] {
+                        ema_verify_ms[draft_k] =
+                            0.65 * ema_verify_ms[draft_k] + 0.35 * step_verify_ms;
+                        seen_depth[draft_k] = true;
+                    } else {
+                        let alpha = if depth_obs[draft_k] <= 6 { 0.30 } else { 0.18 };
+                        ema_verify_ms[draft_k] =
+                            (1.0 - alpha) * ema_verify_ms[draft_k] + alpha * step_verify_ms;
+                    }
+                    if depth_obs[0] <= 3 && depth_obs[1] >= 4 {
+                        ema_verify_ms[0] = ema_verify_ms[0].min(ema_verify_ms[1] / 1.38);
+                    }
+                    for k in 1..=MAX_MTP_DEPTH {
+                        let min_k = ema_verify_ms[k - 1] * 1.05;
+                        if ema_verify_ms[k] < min_k {
+                            ema_verify_ms[k] = min_k;
+                        }
+                    }
+
+                    let tested = (accepted + 1).min(draft_k).min(3);
+                    for d in 0..tested {
+                        let obs = if d < accepted { 1.0 } else { 0.0 };
+                        ema_pred_conf[d] = 0.88 * ema_pred_conf[d] + 0.12 * proposals[d].confidence;
+                        ema_obs_acc[d] = 0.88 * ema_obs_acc[d] + 0.12 * obs;
+                    }
+
+                    let mut stop_now = false;
+                    for &acc_tok in &drafts[..accepted] {
+                        if acc_tok == TOK_EOS {
+                            eos_emitted = true;
+                            stop_now = true;
+                            break;
+                        }
+                        generated += 1;
+                        if !emit_tok(acc_tok, &mut parser) {
+                            cancelled = true;
+                            stop_now = true;
+                            break;
+                        }
+                        if parser.stop_hit() || generated >= sampling.max_tokens {
+                            stop_now = true;
+                            break;
+                        }
+                    }
+                    if stop_now {
+                        break;
+                    }
+                    next_token = correction_or_bonus;
+                    continue;
+                }
+            }
+        }
+
+        let h_prev_for_mtp = if mtp_kv_already_synced {
+            None
+        } else if model.mtp.is_some() {
+            Some(memory::try_clone_slice(
+                &state.scratch.last_hidden_pre_norm,
+                "MTP previous hidden",
+            )?)
+        } else {
+            None
+        };
+        let t_s1 = Instant::now();
+        let emitted_tok = next_token;
+        next_token = model.forward_token_and_sample(emitted_tok, state, sampler, None)?;
+        let s1_ms = t_s1.elapsed().as_secs_f32() * 1000.0;
+        depth_obs[0] += 1;
+        if !seen_depth[0] {
+            ema_verify_ms[0] = s1_ms;
+            let ratios = [1.0f32, 1.43, 1.82, 2.20];
+            for k in 1..=MAX_MTP_DEPTH {
+                if !seen_depth[k] {
+                    ema_verify_ms[k] = s1_ms * ratios[k];
+                }
+            }
+            seen_depth[0] = true;
+        } else {
+            ema_verify_ms[0] = 0.85 * ema_verify_ms[0] + 0.15 * s1_ms;
+        }
+
+        if let (Some(ref mtp), Some(h_prev)) = (&model.mtp, h_prev_for_mtp) {
+            mtp.prefill_batch_kv(
+                &model.params,
+                &[h_prev],
+                &[emitted_tok],
+                &model.tok_embeddings,
+                state,
+            )?;
+        }
+    }
+
+    if !cancelled {
+        for delta in parser.finish() {
+            if tx.send(GenerateEvent::Delta(delta)).is_err() {
+                cancelled = true;
+                break;
+            }
+        }
+    }
+
+    // Keep interactive session aligned on EOS when hitting max_tokens or stop sequence.
+    if keep_session_eos && !eos_emitted && !cancelled {
+        let h_before_eos = if model.mtp.is_some() {
+            Some(memory::try_clone_slice(
+                &state.scratch.last_hidden_pre_norm,
+                "MTP EOS hidden",
+            )?)
+        } else {
+            None
+        };
+        model.forward_token(TOK_EOS, state, false, None)?;
+        if let (Some(ref mtp), Some(h_prev)) = (&model.mtp, h_before_eos) {
+            mtp.prefill_batch_kv(
+                &model.params,
+                &[h_prev],
+                &[TOK_EOS],
+                &model.tok_embeddings,
+                state,
+            )?;
+        }
+    }
+
+    let decode_secs = t_decode.elapsed().as_secs_f64();
+    let finish_reason = if cancelled {
+        FinishReason::Cancelled
+    } else if parser.has_tool_calls() {
+        FinishReason::ToolCalls
+    } else if eos_emitted || parser.stop_hit() {
+        FinishReason::Stop
+    } else {
+        FinishReason::Length
+    };
+
+    let es = model.expert_store.stats();
+    let expert_hit_pct = if es.fetches > 0 {
+        100.0 * es.cache_hits as f64 / es.fetches as f64
+    } else {
+        100.0
+    };
+
+    Ok(GenerateStats {
+        prompt_tokens: prompt_ids.len(),
+        cached_prompt_tokens: skipped,
+        completion_tokens: generated,
+        finish_reason,
+        prefill_secs,
+        prefill_eval_secs,
+        decode_secs,
+        mtp_steps,
+        mtp_drafted,
+        mtp_accepted,
+        expert_hit_pct,
+        ssd_read_bytes: es.bytes_ssd_read,
+        state_bytes: state.state_memory_bytes(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_cancelled_stats<E: ExpertStore>(
+    prompt_tokens: usize,
+    cached_prompt_tokens: usize,
+    completion_tokens: usize,
+    prefill_secs: f64,
+    prefill_eval_secs: f64,
+    decode_secs: f64,
+    model: &NemoChonkModel<'_, E>,
+    state: &ModelState,
+) -> GenerateStats {
+    let es = model.expert_store.stats();
+    let expert_hit_pct = if es.fetches > 0 {
+        100.0 * es.cache_hits as f64 / es.fetches as f64
+    } else {
+        100.0
+    };
+    GenerateStats {
+        prompt_tokens,
+        cached_prompt_tokens,
+        completion_tokens,
+        finish_reason: FinishReason::Cancelled,
+        prefill_secs,
+        prefill_eval_secs,
+        decode_secs,
+        mtp_steps: 0,
+        mtp_drafted: 0,
+        mtp_accepted: 0,
+        expert_hit_pct,
+        ssd_read_bytes: es.bytes_ssd_read,
+        state_bytes: state.state_memory_bytes(),
+    }
+}
+
+/// Runs prefill followed by decode for a single generation request.
+#[allow(clippy::too_many_arguments)]
+fn run_prefill_and_decode<'a, E: ExpertStore>(
+    model: &NemoChonkModel<'a, E>,
+    tokenizer: &TekkenTokenizer,
+    state: &mut ModelState,
+    sampler: &mut Sampler,
+    prefix_cache: &mut HiStatePrefixCache,
+    prompt: &FormattedPrompt,
+    img_emb_table: &[f32],
+    sampling: &SamplingParams,
+    keep_session_eos: bool,
+    mem_mgr: &Arc<MemoryManager>,
+    request_id: u64,
+    tx: &mpsc::UnboundedSender<GenerateEvent>,
+) -> Result<GenerateStats> {
+    match run_prefill(
+        model,
+        state,
+        prefix_cache,
+        prompt,
+        img_emb_table,
+        sampling,
+        mem_mgr,
+        request_id,
+        sampler,
+        tx,
+    )? {
+        PrefillOutcome::Cancelled(stats) => Ok(stats),
+        PrefillOutcome::Ready(p) => run_decode(
+            model,
+            tokenizer,
+            state,
+            sampler,
+            &prompt.token_ids,
+            p.skipped,
+            p.next_token,
+            p.prefill_secs,
+            p.prefill_eval_secs,
+            sampling,
+            keep_session_eos,
+            tx,
+        ),
+    }
+}

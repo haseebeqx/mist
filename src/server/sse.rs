@@ -1,0 +1,209 @@
+//! Server-Sent Events serialization for streaming chat completions and completions.
+
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use crate::engine::GenerateEvent;
+use crate::output::OutputDelta;
+
+use super::format::RequestLogger;
+use super::types::{is_memory_error_message, UsagePayload};
+
+pub(super) fn chat_sse_response(
+    rx: mpsc::UnboundedReceiver<GenerateEvent>,
+    id: String,
+    created: u64,
+    model: String,
+    include_usage: bool,
+    mut logger: RequestLogger,
+) -> Response {
+    let init_chunk = serde_json::json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant" },
+            "finish_reason": serde_json::Value::Null
+        }]
+    });
+
+    let init_stream = futures_util::stream::once(async move {
+        Ok::<Event, Infallible>(Event::default().data(init_chunk.to_string()))
+    });
+
+    let body_stream = UnboundedReceiverStream::new(rx).flat_map(move |ev| {
+        let mut events: Vec<Result<Event, Infallible>> = Vec::new();
+        match ev {
+            GenerateEvent::Started(info) => {
+                logger.on_started(&info);
+            }
+            GenerateEvent::Delta(delta) => {
+                logger.on_delta(&delta);
+                let delta_json = match delta {
+                    OutputDelta::Content(s) => serde_json::json!({ "content": s }),
+                    OutputDelta::Reasoning(s) => serde_json::json!({ "reasoning_content": s }),
+                    OutputDelta::ToolCall(tc) => serde_json::json!({
+                        "tool_calls": [{
+                            "index": tc.index,
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments
+                            }
+                        }]
+                    }),
+                };
+                let chunk = serde_json::json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta_json,
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                });
+                events.push(Ok(Event::default().data(chunk.to_string())));
+            }
+            GenerateEvent::Done(stats) => {
+                logger.on_done(&stats);
+                let fin_chunk = serde_json::json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": stats.finish_reason.as_openai_str()
+                    }]
+                });
+                events.push(Ok(Event::default().data(fin_chunk.to_string())));
+                if include_usage {
+                    let usage_chunk = serde_json::json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [],
+                        "usage": UsagePayload::from_stats(&stats)
+                    });
+                    events.push(Ok(Event::default().data(usage_chunk.to_string())));
+                }
+                events.push(Ok(Event::default().data("[DONE]")));
+            }
+            GenerateEvent::Error(msg) => {
+                logger.on_error(&msg);
+                let err_type = if is_memory_error_message(&msg) {
+                    "insufficient_memory"
+                } else {
+                    "server_error"
+                };
+                let err_chunk = serde_json::json!({
+                    "error": { "message": msg, "type": err_type }
+                });
+                events.push(Ok(Event::default().data(err_chunk.to_string())));
+                events.push(Ok(Event::default().data("[DONE]")));
+            }
+        }
+        futures_util::stream::iter(events)
+    });
+
+    let stream = init_stream.chain(body_stream);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+pub(super) fn completion_sse_response(
+    rx: mpsc::UnboundedReceiver<GenerateEvent>,
+    id: String,
+    created: u64,
+    model: String,
+    include_usage: bool,
+    mut logger: RequestLogger,
+) -> Response {
+    let stream = UnboundedReceiverStream::new(rx).flat_map(move |ev| {
+        let mut events: Vec<Result<Event, Infallible>> = Vec::new();
+        match ev {
+            GenerateEvent::Started(info) => {
+                logger.on_started(&info);
+            }
+            GenerateEvent::Delta(delta) => {
+                logger.on_delta(&delta);
+                match delta {
+                    OutputDelta::Content(s) | OutputDelta::Reasoning(s) => {
+                        let chunk = serde_json::json!({
+                            "id": id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "text": s,
+                                "finish_reason": serde_json::Value::Null
+                            }]
+                        });
+                        events.push(Ok(Event::default().data(chunk.to_string())));
+                    }
+                    OutputDelta::ToolCall(_) => {}
+                }
+            }
+            GenerateEvent::Done(stats) => {
+                logger.on_done(&stats);
+                let fin_chunk = serde_json::json!({
+                    "id": id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "text": "",
+                        "finish_reason": stats.finish_reason.as_openai_str()
+                    }]
+                });
+                events.push(Ok(Event::default().data(fin_chunk.to_string())));
+                if include_usage {
+                    let usage_chunk = serde_json::json!({
+                        "id": id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [],
+                        "usage": UsagePayload::from_stats(&stats)
+                    });
+                    events.push(Ok(Event::default().data(usage_chunk.to_string())));
+                }
+                events.push(Ok(Event::default().data("[DONE]")));
+            }
+            GenerateEvent::Error(msg) => {
+                logger.on_error(&msg);
+                let err_type = if is_memory_error_message(&msg) {
+                    "insufficient_memory"
+                } else {
+                    "server_error"
+                };
+                let err_chunk = serde_json::json!({
+                    "error": { "message": msg, "type": err_type }
+                });
+                events.push(Ok(Event::default().data(err_chunk.to_string())));
+                events.push(Ok(Event::default().data("[DONE]")));
+            }
+        }
+        futures_util::stream::iter(events)
+    });
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}

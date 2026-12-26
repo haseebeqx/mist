@@ -1,0 +1,328 @@
+//! Core thread-safe `mist` inference engine running on a dedicated high-QoS worker thread.
+//!
+//! Locks in the empirically winning strictly-lossless Apple Silicon stack:
+//! - Direct Metal 3 GPU (`MTLResidencySet`, `MTLFunctionConstantValues`, MLX Steel `64x64`/`32x64`
+//!   GEMM, single-launch pointer-table MoE gather, on-GPU GDP & 32-core batched exact Top-K,
+//!   PagedAttention KV, FlashSampling LM-head, `fastMathEnabled = NO`)
+//! - 1-Blob APFS-aligned contiguous expert store (`~/.cache/mist/experts_<fp>.blob`) + single-slab
+//!   UMA recycler + live 16 KiB compressor-aware auto-headroom
+//! - BLAKE3 Paged Radix SSD Prefix Cache (`HiState v3` + bit-exact `SplitZip` F32 KV)
+//! - Native MTP-3 + FR-Spec Top-32K + Per-Step Confidence-Gated `Bayes-SVIP` speculative decoding
+//! - On-demand Pixtral Vision Tower (freed immediately after encoding)
+
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc as std_mpsc, Arc};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use tokio::sync::mpsc;
+
+use crate::config::MistralParams;
+use crate::output::OutputDelta;
+use crate::prompt::RawChatMessage;
+use crate::state::ModelState;
+use crate::tokenizer::ModelSettings;
+use crate::weights::MemoryPlan;
+
+const FR_SPEC_VOCAB: usize = 32_768;
+const MAX_MTP_DEPTH: usize = 3;
+const MAX_METAL_PREFILL_CHUNK: usize = 8192;
+const MAX_CPU_PREFILL_CHUNK: usize = 256;
+const MIN_PREFILL_CHUNK: usize = 16;
+
+/// Errors raised by the top-level batched prefill scratch reservation happen before any
+/// sequence-state mutation, so we can safely retry the same tokens with a smaller chunk.
+fn is_retryable_batch_scratch_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("Metal batch scratch") || msg.contains("CPU batch scratch")
+}
+
+/// Configuration for initializing the `mist` engine.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// Checkpoint directory (`params.json`, `tekken.json`, `consolidated*.safetensors`).
+    /// Auto-detected from `~/.cache/huggingface/hub` when `None`.
+    pub model_dir: Option<PathBuf>,
+    /// Explicit RAM headroom in bytes (`None` = live 16 KiB compressor-aware auto-headroom).
+    pub headroom_bytes: Option<u64>,
+    /// Directory for BLAKE3 Paged Radix SSD Prefix Cache (`None` disables disk persistence).
+    pub prefix_cache_dir: Option<PathBuf>,
+    /// Force pure CPU backend (`SpinPool` NEON + Apple AMX) instead of Direct Metal 3 GPU.
+    pub force_cpu: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            model_dir: None,
+            headroom_bytes: None,
+            prefix_cache_dir: default_prefix_cache_dir(),
+            force_cpu: false,
+        }
+    }
+}
+
+pub fn default_prefix_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/mist/prefix-cache"))
+}
+
+/// Static metadata about the loaded model and hardware placement plan.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub model_dir: String,
+    pub backend: String,
+    pub vocab_size: usize,
+    pub max_context: usize,
+    pub has_vision: bool,
+    pub has_mtp: bool,
+    pub total_ram_bytes: u64,
+    pub headroom_bytes: u64,
+    pub trunk_bytes: u64,
+    pub expert_budget_bytes: u64,
+    pub est_cached_experts: usize,
+    pub total_experts: usize,
+    pub scale_mode: String,
+    pub load_secs: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SamplingParams {
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub top_k: usize,
+    pub seed: Option<u64>,
+    pub stop: Vec<String>,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            max_tokens: 2048,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.005,
+            top_k: 0,
+            seed: None,
+            stop: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PromptInput {
+    Chat {
+        messages: Vec<RawChatMessage>,
+        system: Option<String>,
+        tools_json: Option<String>,
+        settings: ModelSettings,
+    },
+    Completion {
+        prompt: String,
+        suffix: Option<String>,
+        images: Vec<String>,
+    },
+    InteractiveTurn {
+        text: String,
+        images: Vec<String>,
+        system: Option<String>,
+        settings: ModelSettings,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerateRequest {
+    pub input: PromptInput,
+    pub sampling: SamplingParams,
+    /// When `true` (interactive chat), preserves `ModelState` across turns.
+    /// When `false` (stateless HTTP / one-shot), resets state and uses `HiStatePrefixCache`.
+    pub use_session_state: bool,
+    pub log_vision: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    Cancelled,
+}
+
+impl FinishReason {
+    pub fn as_openai_str(self) -> &'static str {
+        match self {
+            Self::Stop | Self::Cancelled => "stop",
+            Self::Length => "length",
+            Self::ToolCalls => "tool_calls",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct GenerateStartInfo {
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GenerateStats {
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub finish_reason: FinishReason,
+    pub prefill_secs: f64,
+    pub prefill_eval_secs: f64,
+    pub decode_secs: f64,
+    pub mtp_steps: u64,
+    pub mtp_drafted: u64,
+    pub mtp_accepted: u64,
+    pub expert_hit_pct: f64,
+    pub ssd_read_bytes: u64,
+    pub state_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum GenerateEvent {
+    Started(GenerateStartInfo),
+    Delta(OutputDelta),
+    Done(GenerateStats),
+    Error(String),
+}
+
+enum WorkerCommand {
+    Generate {
+        req: GenerateRequest,
+        tx: mpsc::UnboundedSender<GenerateEvent>,
+    },
+    ResetSession {
+        reply: std_mpsc::SyncSender<()>,
+    },
+    Shutdown,
+}
+
+/// Thread-safe, clonable handle to the loaded `mist` inference engine.
+#[derive(Clone)]
+pub struct EngineHandle {
+    info: Arc<ModelInfo>,
+    tx: std_mpsc::Sender<WorkerCommand>,
+}
+
+impl EngineHandle {
+    /// Load the model on a dedicated high-QoS worker thread and return a ready handle.
+    pub fn spawn(cfg: EngineConfig) -> Result<Self> {
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<ModelInfo>>(1);
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
+
+        std::thread::Builder::new()
+            .name("mist-engine".into())
+            .spawn(move || {
+                worker::run_engine_worker(cfg, ready_tx, cmd_rx);
+            })
+            .context("failed to spawn mist engine worker thread")?;
+
+        let info = ready_rx
+            .recv()
+            .context("mist engine worker exited unexpectedly during startup")??;
+
+        Ok(Self {
+            info: Arc::new(info),
+            tx: cmd_tx,
+        })
+    }
+
+    pub fn model_info(&self) -> &ModelInfo {
+        &self.info
+    }
+
+    /// Enqueue a generation request and receive a live stream of structured events.
+    /// Dropping the returned receiver immediately cancels in-flight generation.
+    pub fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.tx
+            .send(WorkerCommand::Generate { req, tx })
+            .map_err(|_| anyhow::anyhow!("mist engine worker is no longer running"))?;
+        Ok(rx)
+    }
+
+    /// Reset persistent interactive session state.
+    pub fn reset_session(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        self.tx
+            .send(WorkerCommand::ResetSession { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("mist engine worker is no longer running"))?;
+        reply_rx
+            .recv()
+            .context("mist engine worker closed during reset")?;
+        Ok(())
+    }
+
+    /// Gracefully stop the background engine worker thread.
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(WorkerCommand::Shutdown);
+    }
+}
+
+/// Derive a conservative max context from the planned RAM budget rather than advertising
+/// the model's full 1M window even on Macs whose unified memory cannot hold it.
+fn derive_max_context(
+    params: &MistralParams,
+    n_gdp: usize,
+    n_dsa: usize,
+    has_mtp: bool,
+    metal_enabled: bool,
+    plan: &MemoryPlan,
+) -> usize {
+    let model_max = params.max_position_embeddings.max(1) as u64;
+    let layers = n_dsa.saturating_add(usize::from(has_mtp)) as u64;
+    let per_token = layers.saturating_mul(
+        (2usize
+            .saturating_mul(params.head_dim)
+            .saturating_add(params.dsa.head_dim)) as u64
+            * 4,
+    );
+    if per_token == 0 {
+        return model_max.min(usize::MAX as u64) as usize;
+    }
+    let fixed_state = ModelState::estimated_bytes(params, n_gdp, n_dsa, 2048);
+    let page_overhead = if metal_enabled {
+        layers.saturating_mul(crate::state::MetalDsaState::PAGE_BYTES as u64)
+    } else {
+        0
+    };
+    let state_budget = plan
+        .ram_budget_bytes
+        .saturating_sub(plan.trunk_bytes)
+        .saturating_sub(MemoryPlan::PROCESS_OVERHEAD_BYTES);
+    let variable = state_budget
+        .saturating_sub(fixed_state)
+        .saturating_sub(page_overhead);
+    let tokens = 2048u64.saturating_add(variable / per_token);
+    let floor = 2048u64.min(model_max);
+    tokens.min(model_max).max(floor).min(usize::MAX as u64) as usize
+}
+
+fn infer_model_id(model_dir: &Path) -> String {
+    // Handle Hugging Face snapshot paths like .../models--org--Name/snapshots/<hash>
+    let mut cur = Some(model_dir);
+    while let Some(p) = cur {
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            if let Some(rest) = name.strip_prefix("models--") {
+                return rest.replace("--", "/");
+            }
+        }
+        cur = p.parent();
+    }
+    model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mist-model")
+        .to_string()
+}
+
+mod generate;
+#[cfg(test)]
+mod tests;
+mod worker;
