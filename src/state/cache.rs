@@ -150,44 +150,27 @@ impl HiStatePrefixCache {
         h
     }
 
-    /// Save one 1,024-token BLAKE3-chained Radix Page (`page_<hash>_kv.bin` SplitZip F32 KV
-    /// and `page_<hash>_gdp.bin` Hybrid GDP boundary snapshot) directly from `state`.
-    /// Called at every 1,024-token prefill chunk boundary so branching prompts reuse all matching
-    /// pages.
-    pub fn save_radix_page(
-        &self,
-        prefix_so_far: &[u32],
-        prev_key: &[u8; 32],
+    fn write_radix_kv_page(
+        dir: &std::path::Path,
+        key: &[u8; 32],
+        start_tok: usize,
         state: &ModelState,
-    ) -> Result<[u8; 32]> {
-        let page_tokens = &prefix_so_far[prefix_so_far.len() - Self::RADIX_PAGE_TOKENS..];
-        let key = Self::chain_page_key(prev_key, page_tokens)?;
-        let Some(ref dir) = self.disk_dir else {
-            return Ok(key);
-        };
-        let tag = hex16(&key);
+    ) -> Result<()> {
+        let pt = Self::RADIX_PAGE_TOKENS;
+        let end_tok = start_tok + pt;
+        let tag = hex16(key);
         let kv_path = dir.join(format!("page_{tag}_kv.bin"));
-        let gdp_path = dir.join(format!("page_{tag}_gdp.bin"));
-        if kv_path.exists() && gdp_path.exists() {
-            return Ok(key);
+        if kv_path.exists() {
+            return Ok(());
         }
 
-        let end_tok = prefix_so_far.len();
-        let start_tok = end_tok - Self::RADIX_PAGE_TOKENS;
-        let pt = Self::RADIX_PAGE_TOKENS;
-
-        // Reserve transient budget for the bounded per-page staging buffers before allocating.
-        // Each layer is compressed and streamed to disk one at a time (no giant in-RAM page Vec).
-        let scratch_bytes = (pt * (256 * 2 + 128) * 8 + 4 * 1024 * 1024) as u64;
-        let _transient = memory::reserve_transient(scratch_bytes, "radix page save")?;
-
-        // 1. Stream ONLY this page's 1,024 tokens of DSA KV + mtp_dsa KV via SplitZip F32!
+        // Stream ONLY this page's 1,024 tokens of DSA KV + mtp_dsa KV via SplitZip F32!
         let kv_tmp = kv_path.with_extension("tmp");
         {
             let f = File::create(&kv_tmp)?;
             let mut w = BufWriter::with_capacity(1024 * 1024, f);
             w.write_all(b"MISTPGK3")?;
-            w.write_all(&key)?;
+            w.write_all(key)?;
             w.write_all(&(pt as u32).to_le_bytes())?;
             if let Some(ref m) = state.metal {
                 w.write_all(&(m.dsa.len() as u32).to_le_bytes())?;
@@ -236,87 +219,111 @@ impl HiStatePrefixCache {
             w.flush()?;
         }
         fs::rename(&kv_tmp, &kv_path)?;
+        Ok(())
+    }
+
+    /// Save one 1,024-token BLAKE3-chained Radix Page (`page_<hash>_kv.bin` SplitZip F32 KV
+    /// and `page_<hash>_gdp.bin` Hybrid GDP boundary snapshot) directly from `state`.
+    /// Called at every 1,024-token prefill chunk boundary so branching prompts reuse all matching
+    /// pages. If any earlier page in the chain is missing its KV file on disk (e.g. restored from
+    /// an exact snapshot or skipped under transient pressure), backfills its KV directly from
+    /// `state` so the full chain up to `prefix_so_far.len()` remains restorable.
+    pub fn save_radix_page(
+        &self,
+        prefix_so_far: &[u32],
+        prev_key: &[u8; 32],
+        state: &ModelState,
+    ) -> Result<[u8; 32]> {
+        let pt = Self::RADIX_PAGE_TOKENS;
+        let end_tok = prefix_so_far.len();
+        let start_tok = end_tok - pt;
+        let page_tokens = &prefix_so_far[start_tok..end_tok];
+        let key = Self::chain_page_key(prev_key, page_tokens)?;
+        let Some(ref dir) = self.disk_dir else {
+            return Ok(key);
+        };
+        let tag = hex16(&key);
+        let kv_path = dir.join(format!("page_{tag}_kv.bin"));
+        let gdp_path = dir.join(format!("page_{tag}_gdp.bin"));
+        let prior_missing =
+            start_tok > 0 && !dir.join(format!("page_{}_kv.bin", hex16(prev_key))).exists();
+        if kv_path.exists() && gdp_path.exists() && !prior_missing {
+            return Ok(key);
+        }
+
+        // Reserve transient budget for the bounded per-page staging buffers before allocating.
+        // Each layer is compressed and streamed to disk one at a time (no giant in-RAM page Vec).
+        let scratch_bytes = (pt * (256 * 2 + 128) * 8 + 4 * 1024 * 1024) as u64;
+        let _transient = memory::reserve_transient(scratch_bytes, "radix page save")?;
+
+        // Backfill any missing earlier KV pages from `state` so the chain is contiguous on disk.
+        if prior_missing {
+            let mut chain = [0u8; 32];
+            for p in 0..(start_tok / pt) {
+                chain = Self::chain_page_key(&chain, &prefix_so_far[p * pt..(p + 1) * pt])?;
+                Self::write_radix_kv_page(dir, &chain, p * pt, state)?;
+            }
+        }
+
+        // 1. Stream ONLY this page's 1,024 tokens of DSA KV + mtp_dsa KV via SplitZip F32!
+        Self::write_radix_kv_page(dir, &key, start_tok, state)?;
 
         // 2. Stream Hybrid GDP Boundary Snapshot at `end_tok` via SplitZip F32!
-        let gdp_tmp = gdp_path.with_extension("tmp");
-        {
-            let f = File::create(&gdp_tmp)?;
-            let mut w = BufWriter::with_capacity(1024 * 1024, f);
-            w.write_all(b"MISTPGG3")?;
-            w.write_all(&key)?;
-            w.write_all(&(end_tok as u64).to_le_bytes())?;
-            if let Some(ref m) = state.metal {
-                w.write_all(&(m.gdp.len() as u32).to_le_bytes())?;
-                for mg in &m.gdp {
-                    w.write_all(&mg.q_head.to_le_bytes())?;
-                    w.write_all(&mg.k_head.to_le_bytes())?;
-                    w.write_all(&mg.v_head.to_le_bytes())?;
-                    write_blob(&mut w, &splitzip_f32_compress(mg.q_conv.as_f32())?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(mg.k_conv.as_f32())?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(mg.v_conv.as_f32())?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(mg.ssm.as_f32())?)?;
+        if !gdp_path.exists() {
+            let gdp_tmp = gdp_path.with_extension("tmp");
+            {
+                let f = File::create(&gdp_tmp)?;
+                let mut w = BufWriter::with_capacity(1024 * 1024, f);
+                w.write_all(b"MISTPGG3")?;
+                w.write_all(&key)?;
+                w.write_all(&(end_tok as u64).to_le_bytes())?;
+                if let Some(ref m) = state.metal {
+                    w.write_all(&(m.gdp.len() as u32).to_le_bytes())?;
+                    for mg in &m.gdp {
+                        w.write_all(&mg.q_head.to_le_bytes())?;
+                        w.write_all(&mg.k_head.to_le_bytes())?;
+                        w.write_all(&mg.v_head.to_le_bytes())?;
+                        write_blob(&mut w, &splitzip_f32_compress(mg.q_conv.as_f32())?)?;
+                        write_blob(&mut w, &splitzip_f32_compress(mg.k_conv.as_f32())?)?;
+                        write_blob(&mut w, &splitzip_f32_compress(mg.v_conv.as_f32())?)?;
+                        write_blob(&mut w, &splitzip_f32_compress(mg.ssm.as_f32())?)?;
+                    }
+                } else {
+                    w.write_all(&(state.gdp.len() as u32).to_le_bytes())?;
+                    for cg in &state.gdp {
+                        w.write_all(&(cg.q_head as u32).to_le_bytes())?;
+                        w.write_all(&(cg.k_head as u32).to_le_bytes())?;
+                        w.write_all(&(cg.v_head as u32).to_le_bytes())?;
+                        write_blob(&mut w, &splitzip_f32_compress(&cg.q_conv)?)?;
+                        write_blob(&mut w, &splitzip_f32_compress(&cg.k_conv)?)?;
+                        write_blob(&mut w, &splitzip_f32_compress(&cg.v_conv)?)?;
+                        write_blob(&mut w, &splitzip_f32_compress(&cg.ssm)?)?;
+                    }
                 }
-            } else {
-                w.write_all(&(state.gdp.len() as u32).to_le_bytes())?;
-                for cg in &state.gdp {
-                    w.write_all(&(cg.q_head as u32).to_le_bytes())?;
-                    w.write_all(&(cg.k_head as u32).to_le_bytes())?;
-                    w.write_all(&(cg.v_head as u32).to_le_bytes())?;
-                    write_blob(&mut w, &splitzip_f32_compress(&cg.q_conv)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&cg.k_conv)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&cg.v_conv)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&cg.ssm)?)?;
-                }
+                write_blob(
+                    &mut w,
+                    &splitzip_f32_compress(&state.scratch.last_hidden_pre_norm)?,
+                )?;
+                w.flush()?;
             }
-            write_blob(
-                &mut w,
-                &splitzip_f32_compress(&state.scratch.last_hidden_pre_norm)?,
-            )?;
-            w.flush()?;
+            fs::rename(&gdp_tmp, &gdp_path)?;
         }
-        fs::rename(&gdp_tmp, &gdp_path)?;
 
         Ok(key)
     }
 
-    /// Find the longest cached exact OR partial-page radix prefix strictly shorter than
-    /// `prompt_ids` and hydrate it directly into `state` (zero-copy `mmap` hydration on SSD!).
-    pub fn try_restore_longest(&self, prompt_ids: &[u32], state: &mut ModelState) -> Result<usize> {
-        if prompt_ids.len() < 2 {
-            return Ok(0);
-        }
-        // 1. Check in-RAM exact prefixes first (take ownership out of the cache before restore
-        // so the reclaimer can evict other coverage without deadlocking on the RAM lock).
-        let mut best_len = 0usize;
-        let mut best_key: Option<[u8; 32]> = None;
-        if let Ok(g) = self.ram.lock() {
-            for (key, (stored_ids, _, _, _)) in g.ram.iter() {
-                let l = stored_ids.len();
-                if l > best_len && l < prompt_ids.len() && &prompt_ids[..l] == stored_ids.as_slice()
-                {
-                    best_len = l;
-                    best_key = Some(*key);
-                }
-            }
-        }
-        if let Some(key) = best_key {
-            if self.restore_ram_entry(&key, state)? {
-                return Ok(best_len);
-            }
-        }
-
-        let Some(ref dir) = self.disk_dir else {
-            return Ok(0);
-        };
-
-        // 2. Check exact full-prefix SSD snapshot (`MISTHS03` BLAKE3 or legacy `MISTHS02`) via mmap!
-        let prefix = &prompt_ids[..prompt_ids.len() - 1];
+    fn try_restore_exact_disk(
+        &self,
+        dir: &std::path::Path,
+        prefix: &[u32],
+        state: &mut ModelState,
+    ) -> Result<bool> {
         let b3 = Self::hash_tokens_blake3(prefix);
         let b3_path = dir.join(format!("histate_b3_{}_{}.bin", hex16(&b3), prefix.len()));
         if let Ok(file) = File::open(&b3_path) {
             if let Ok(mmap) = unsafe { Mmap::map(&file) } {
                 match self.try_restore_deserialized(&mmap, prefix, state) {
-                    Ok(true) => return Ok(prefix.len()),
+                    Ok(true) => return Ok(true),
                     Ok(false) => {}
                     Err(e) if memory::is_allocation_error(&e) => {
                         state.reset();
@@ -330,7 +337,7 @@ impl HiStatePrefixCache {
         if let Ok(file) = File::open(&leg_path) {
             if let Ok(mmap) = unsafe { Mmap::map(&file) } {
                 match self.try_restore_deserialized(&mmap, prefix, state) {
-                    Ok(true) => return Ok(prefix.len()),
+                    Ok(true) => return Ok(true),
                     Ok(false) => {}
                     Err(e) if memory::is_allocation_error(&e) => {
                         state.reset();
@@ -339,40 +346,122 @@ impl HiStatePrefixCache {
                 }
             }
         }
+        Ok(false)
+    }
 
-        // 3. Experiment 9: Walk BLAKE3-chained 1,024-token Paged Radix SSD cache for partial hits!
+    /// Walk BLAKE3-chained 1,024-token radix pages on disk. Intermediate pages only need their
+    /// KV file (`page_<tag>_kv.bin`); the terminal page must also have its GDP boundary snapshot
+    /// (`page_<tag>_gdp.bin`).
+    fn find_radix_page_keys(
+        dir: &std::path::Path,
+        prompt_ids: &[u32],
+        max_pages: usize,
+    ) -> Result<Vec<[u8; 32]>> {
         let pt = Self::RADIX_PAGE_TOKENS;
-        let max_pages = (prompt_ids.len() - 1) / pt;
-        if max_pages == 0 {
-            return Ok(0);
-        }
         let mut matched_keys = memory::try_vec_with_capacity(max_pages, "radix matched keys")?;
         let mut prev_key = [0u8; 32];
+        let mut best_valid_len = 0usize;
         for p in 0..max_pages {
             let page_toks = &prompt_ids[p * pt..(p + 1) * pt];
             let key = Self::chain_page_key(&prev_key, page_toks)?;
             let tag = hex16(&key);
             let kv_path = dir.join(format!("page_{tag}_kv.bin"));
-            let gdp_path = dir.join(format!("page_{tag}_gdp.bin"));
-            if kv_path.exists() && gdp_path.exists() {
-                matched_keys.push(key);
-                prev_key = key;
-            } else {
+            if !kv_path.exists() {
                 break;
             }
+            matched_keys.push(key);
+            let gdp_path = dir.join(format!("page_{tag}_gdp.bin"));
+            if gdp_path.exists() {
+                best_valid_len = matched_keys.len();
+            }
+            prev_key = key;
         }
-        if matched_keys.is_empty() {
+        matched_keys.truncate(best_valid_len);
+        Ok(matched_keys)
+    }
+
+    /// Find the longest cached exact OR partial-page radix prefix strictly shorter than
+    /// `prompt_ids` and hydrate it directly into `state` (zero-copy `mmap` hydration on SSD!).
+    pub fn try_restore_longest(&self, prompt_ids: &[u32], state: &mut ModelState) -> Result<usize> {
+        if prompt_ids.len() < 2 {
             return Ok(0);
         }
+        let prefix = &prompt_ids[..prompt_ids.len() - 1];
 
-        // Hydrate KV pages 0..matched_keys.len() via zero-copy mmap + ONLY the last page's GDP snapshot!
-        match self.hydrate_radix_pages(dir, &matched_keys, state) {
-            Ok(()) => Ok(matched_keys.len() * pt),
-            Err(_) => {
-                state.reset();
-                Ok(0)
+        // 1. Scan in-RAM exact prefixes first, but do not return early if disk may hold a
+        //    longer exact snapshot or longer BLAKE3-chained radix page prefix.
+        let mut best_ram_len = 0usize;
+        let mut best_ram_key: Option<[u8; 32]> = None;
+        if let Ok(g) = self.ram.lock() {
+            for (key, (stored_ids, _, _, _)) in g.ram.iter() {
+                let l = stored_ids.len();
+                if l > best_ram_len
+                    && l < prompt_ids.len()
+                    && &prompt_ids[..l] == stored_ids.as_slice()
+                {
+                    best_ram_len = l;
+                    best_ram_key = Some(*key);
+                }
             }
         }
+
+        // Exact full-prefix hit in RAM cannot be beaten in length; restore immediately.
+        if best_ram_len == prefix.len() {
+            if let Some(key) = best_ram_key.take() {
+                if self.restore_ram_entry(&key, state)? {
+                    return Ok(best_ram_len);
+                }
+                best_ram_len = 0;
+            }
+        }
+
+        let mut tried_radix = false;
+        if let Some(ref dir) = self.disk_dir {
+            // 2. Check exact full-prefix SSD snapshot (`MISTHS03` BLAKE3 or legacy `MISTHS02`) via mmap!
+            if prefix.len() > best_ram_len && self.try_restore_exact_disk(dir, prefix, state)? {
+                return Ok(prefix.len());
+            }
+
+            // 3. Walk BLAKE3-chained 1,024-token Paged Radix SSD cache when it can beat RAM.
+            let pt = Self::RADIX_PAGE_TOKENS;
+            let max_pages = prefix.len() / pt;
+            if max_pages * pt > best_ram_len {
+                tried_radix = true;
+                let matched_keys = Self::find_radix_page_keys(dir, prompt_ids, max_pages)?;
+                let radix_len = matched_keys.len() * pt;
+                if radix_len > best_ram_len {
+                    match self.hydrate_radix_pages(dir, &matched_keys, state) {
+                        Ok(()) => return Ok(radix_len),
+                        Err(_) => state.reset(),
+                    }
+                }
+            }
+        }
+
+        // 4. Restore the longest in-RAM prefix when nothing longer was restored from disk.
+        if let Some(key) = best_ram_key {
+            if self.restore_ram_entry(&key, state)? {
+                return Ok(best_ram_len);
+            }
+            // RAM entry was evicted or could not be restored; fall back to disk radix pages.
+            if !tried_radix {
+                if let Some(ref dir) = self.disk_dir {
+                    let pt = Self::RADIX_PAGE_TOKENS;
+                    let max_pages = prefix.len() / pt;
+                    if max_pages > 0 {
+                        let matched_keys = Self::find_radix_page_keys(dir, prompt_ids, max_pages)?;
+                        if !matched_keys.is_empty() {
+                            match self.hydrate_radix_pages(dir, &matched_keys, state) {
+                                Ok(()) => return Ok(matched_keys.len() * pt),
+                                Err(_) => state.reset(),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(0)
     }
 
     fn try_restore_deserialized(

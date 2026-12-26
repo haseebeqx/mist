@@ -285,3 +285,143 @@ fn splitzip_f32_is_bit_exact_and_compresses_kv() {
         assert_eq!(out[i].to_bits(), src[i].to_bits(), "bit mismatch at {i}");
     }
 }
+
+fn tiny_test_params() -> MistralParams {
+    let json = serde_json::json!({
+        "dim": 16, "n_layers": 2, "head_dim": 8, "hidden_dim": 32,
+        "n_heads": 2, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 128,
+        "tied_embeddings": false, "max_position_embeddings": 16384,
+        "nope": "nope",
+        "dsa": { "topk": 32, "n_heads": 2, "head_dim": 4, "rope_head_dim": 0, "norm_eps": 1e-6 },
+        "moe": {
+            "num_experts": 4, "num_experts_per_tok": 2, "routed_scale": 1.0,
+            "expert_hidden_dim": 16, "num_shared_experts": 1,
+            "expert_latent_dim": 8, "expert_latent_rms_norm": true,
+            "shortcut_moe_pos1": true, "experts_fake_quant": "mxfp4",
+            "renorm_strategy": "NORMALIZED_SIGMOID", "use_load_balancing_bias": true,
+            "router_bias_space": "score"
+        },
+        "hybrid_layer_pattern": "M*", "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": 16.0, "unemb_logits_in_fp32": true,
+        "gdp": {
+            "n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 4,
+            "v_head_dim": 4, "conv_kernel_size": 4, "output_gate": "mamba2",
+            "decay": { "activation": "softplus", "lower_bound": null },
+            "num_householder": 2
+        },
+        "residual": { "wide_residual": {
+            "num_residuals": 3, "wide_embedding": false,
+            "retention": { "max_forget": 0.1 }
+        }},
+        "converted": { "PackMxfp4RoutedExperts": true }
+    });
+    serde_json::from_value(json).unwrap()
+}
+
+fn populate_test_state_to(state: &mut ModelState, target_pos: usize) {
+    let hd = state.dsa[0].head_dim;
+    let id = state.dsa[0].idx_head_dim;
+    while state.pos < target_pos {
+        let p = state.pos as f32;
+        let k: Vec<f32> = (0..hd).map(|j| p * 0.1 + j as f32).collect();
+        let v: Vec<f32> = (0..hd).map(|j| -p * 0.05 + j as f32).collect();
+        let ik: Vec<f32> = (0..id).map(|j| p * 0.01 + j as f32).collect();
+        state.dsa[0].push(&k, &v, &ik).unwrap();
+        state.mtp_dsa.push(&k, &v, &ik).unwrap();
+        state.pos += 1;
+    }
+    state.gdp[0].q_head = target_pos % 3;
+    state.gdp[0].k_head = (target_pos + 1) % 3;
+    state.gdp[0].v_head = (target_pos + 2) % 3;
+    for (i, x) in state.gdp[0].ssm.iter_mut().enumerate() {
+        *x = target_pos as f32 + i as f32 * 0.25;
+    }
+    for (i, x) in state.scratch.last_hidden_pre_norm.iter_mut().enumerate() {
+        *x = target_pos as f32 * 0.5 + i as f32;
+    }
+}
+
+#[test]
+fn try_restore_longest_prefers_longer_disk_radix_and_exact_over_shorter_ram() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
+    let tmp = std::env::temp_dir().join(format!(
+        "mist_prefix_cache_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut cache = HiStatePrefixCache::with_max_ram_bytes(Some(tmp.clone()), 64 * 1024 * 1024);
+
+    let params = tiny_test_params();
+    let tokens: Vec<u32> = (100..(100 + 3 * pt + 500) as u32).collect();
+
+    let mut state = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+
+    // 1. Save radix page 0 at 1,024 tokens.
+    populate_test_state_to(&mut state, pt);
+    let k0 = cache
+        .save_radix_page(&tokens[..pt], &[0u8; 32], &state)
+        .unwrap();
+
+    // 2. Save a shorter in-RAM snapshot at 1,500 tokens (like a small Turn 1).
+    populate_test_state_to(&mut state, pt + 476);
+    cache.save_prefix(&tokens[..pt + 476], &mut state).unwrap();
+
+    // 3. Also save an exact disk snapshot at 1,600 tokens, then remove it from RAM so only disk
+    //    holds it while RAM still holds the 1,500-token prefix.
+    populate_test_state_to(&mut state, pt + 576);
+    let exact_len = pt + 576;
+    let mut exact_cache =
+        HiStatePrefixCache::with_max_ram_bytes(Some(tmp.clone()), 64 * 1024 * 1024);
+    exact_cache
+        .save_prefix(&tokens[..exact_len], &mut state)
+        .unwrap();
+
+    // 4. Skip saving page 1 (2,048) on disk, advance to 3,072 (page 2), and save page 2.
+    //    `save_radix_page` must backfill missing page 1 KV from `state`.
+    let k1 = HiStatePrefixCache::chain_page_key(&k0, &tokens[pt..2 * pt]).unwrap();
+    populate_test_state_to(&mut state, 3 * pt);
+    let _k2 = cache.save_radix_page(&tokens[..3 * pt], &k1, &state).unwrap();
+    let expected_last_hidden = state.scratch.last_hidden_pre_norm.clone();
+    let expected_ssm = state.gdp[0].ssm.clone();
+    let expected_k_page1 = state.dsa[0].k_cache[pt * 8..(pt + 1) * 8].to_vec();
+
+    // A) Prompt of length 3*pt + 200: must pick 3*pt disk radix over shorter 1,500-token RAM hit.
+    let mut restored = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let skipped = cache
+        .try_restore_longest(&tokens[..3 * pt + 200], &mut restored)
+        .unwrap();
+    assert_eq!(skipped, 3 * pt);
+    assert_eq!(restored.pos, 3 * pt);
+    assert_eq!(restored.dsa[0].len, 3 * pt);
+    assert_eq!(restored.mtp_dsa.len, 3 * pt);
+    assert_eq!(restored.scratch.last_hidden_pre_norm, expected_last_hidden);
+    assert_eq!(restored.gdp[0].ssm, expected_ssm);
+    assert_eq!(
+        &restored.dsa[0].k_cache[pt * 8..(pt + 1) * 8],
+        expected_k_page1.as_slice()
+    );
+
+    // B) Prompt of length exact_len + 1: must pick exact disk snapshot (1,600) over RAM (1,500).
+    let mut restored_exact = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let skipped_exact = cache
+        .try_restore_longest(&tokens[..exact_len + 1], &mut restored_exact)
+        .unwrap();
+    assert_eq!(skipped_exact, exact_len);
+    assert_eq!(restored_exact.pos, exact_len);
+
+    // C) Prompt of length 1,800 (no exact disk match, only 1,024 radix page < 1,500 RAM):
+    //    must pick the longer 1,500-token RAM entry.
+    let mut restored_ram = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let skipped_ram = cache
+        .try_restore_longest(&tokens[..pt + 776], &mut restored_ram)
+        .unwrap();
+    assert_eq!(skipped_ram, pt + 476);
+    assert_eq!(restored_ram.pos, pt + 476);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

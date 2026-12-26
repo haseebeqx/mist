@@ -42,6 +42,110 @@ pub(super) fn is_cancelled(
     tx.is_closed() || shutdown.load(Ordering::Acquire)
 }
 
+/// Choose the next prefill chunk length, snapping to the next `radix_page_tokens` boundary
+/// when disk radix caching is active so non-aligned restores (e.g. RAM snapshots) still hit
+/// every 1,024-token page boundary.
+pub(super) fn next_prefill_chunk_len(
+    chunk_start: usize,
+    remaining: usize,
+    chunk_sz: usize,
+    align_radix: bool,
+    radix_page_tokens: usize,
+) -> usize {
+    let mut take = chunk_sz.min(remaining);
+    if align_radix && radix_page_tokens > 0 {
+        let to_boundary = radix_page_tokens - (chunk_start % radix_page_tokens);
+        take = take.min(to_boundary);
+    }
+    take
+}
+
+/// Compute the BLAKE3 chain key for the `skipped / radix_page_tokens` full radix pages
+/// already covered by `prompt_ids[..skipped]`, regardless of whether `skipped` is page-aligned.
+pub(super) fn compute_radix_prev_key(
+    prompt_ids: &[u32],
+    skipped: usize,
+    radix_page_tokens: usize,
+) -> Result<[u8; 32]> {
+    let mut prev = [0u8; 32];
+    if radix_page_tokens == 0 || skipped < radix_page_tokens {
+        return Ok(prev);
+    }
+    for p in 0..(skipped / radix_page_tokens) {
+        prev = HiStatePrefixCache::chain_page_key(
+            &prev,
+            &prompt_ids[p * radix_page_tokens..(p + 1) * radix_page_tokens],
+        )?;
+    }
+    Ok(prev)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_mtp_prefill_hidden<E: ExpertStore>(
+    model: &NemoChonkModel<'_, E>,
+    prompt_ids: &[u32],
+    emb_overrides: Option<EmbeddingOverrides<'_>>,
+    prefill_hidden: &mut Vec<Vec<f32>>,
+    mtp_next_tok_idx: &mut usize,
+    mtp_synced: &mut usize,
+    state: &mut ModelState,
+) -> Result<()> {
+    if let Some(ref mtp) = model.mtp {
+        let h_new = &prefill_hidden[*mtp_synced..];
+        if !h_new.is_empty() {
+            let avail = prompt_ids.len().saturating_sub(*mtp_next_tok_idx);
+            let n = h_new.len().min(avail);
+            if n > 0 {
+                let mtp_emb = emb_overrides
+                    .map(|o| o.slice(*mtp_next_tok_idx, *mtp_next_tok_idx + n));
+                mtp.prefill_batch_kv_with_emb(
+                    &model.params,
+                    &h_new[..n],
+                    &prompt_ids[*mtp_next_tok_idx..*mtp_next_tok_idx + n],
+                    mtp_emb,
+                    &model.tok_embeddings,
+                    state,
+                )?;
+                *mtp_next_tok_idx += n;
+                *mtp_synced += n;
+            }
+        }
+        // Release consumed prefill hidden rows immediately so long prompts never
+        // accumulate one hidden vector per token across the whole conversation.
+        if *mtp_synced >= prefill_hidden.len() {
+            prefill_hidden.clear();
+            *mtp_synced = 0;
+        }
+    }
+    Ok(())
+}
+
+fn maybe_save_radix_boundary(
+    prefix_cache: &HiStatePrefixCache,
+    prompt_ids: &[u32],
+    radix_prev_key: &mut [u8; 32],
+    state: &ModelState,
+    pt: usize,
+) {
+    if state.pos >= pt && state.pos.is_multiple_of(pt) && state.pos < prompt_ids.len() {
+        match prefix_cache.save_radix_page(&prompt_ids[..state.pos], radix_prev_key, state) {
+            Ok(new_key) => *radix_prev_key = new_key,
+            Err(e) => {
+                // Keep the chain key aligned even if this page was skipped under pressure.
+                if let Ok(next_key) = HiStatePrefixCache::chain_page_key(
+                    radix_prev_key,
+                    &prompt_ids[state.pos - pt..state.pos],
+                ) {
+                    *radix_prev_key = next_key;
+                }
+                if std::env::var_os("MIST_MEM_LOG").is_some() {
+                    eprintln!("[mist-mem] optional radix page save skipped: {e:#}");
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_generate<E: ExpertStore>(
     model: &NemoChonkModel<'_, E>,
@@ -227,10 +331,11 @@ fn run_prefill<'a, E: ExpertStore>(
     // boundaries so every 1,024-token page snapshot is emitted (unless MIST_PREFILL_CHUNK
     // explicitly overrides). `--prefix-cache none` / RAM-only cache unlock balanced 8K chunks.
     let chunk_env = std::env::var("MIST_PREFILL_CHUNK").ok();
-    let preserve_radix = chunk_env.is_none()
-        && model.metal_enabled
+    let align_radix = chunk_env.is_none()
         && use_prefix_cache
+        && !had_prior_state
         && prefix_cache.has_disk_cache();
+    let preserve_radix = align_radix && model.metal_enabled;
     let mut chunk_max = if model.metal_enabled {
         MAX_METAL_PREFILL_CHUNK
     } else {
@@ -283,6 +388,13 @@ fn run_prefill<'a, E: ExpertStore>(
     let mut mtp_synced = 0usize;
 
     if !rem_prefix.is_empty() {
+        let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
+        let mut radix_prev_key = if use_prefix_cache && !had_prior_state {
+            compute_radix_prev_key(prompt_ids, skipped, pt)?
+        } else {
+            [0u8; 32]
+        };
+
         if rem_prefix.len() >= 4 {
             let mut chunk_sz = if model.metal_enabled && !preserve_radix {
                 // Balanced split avoids tiny tail chunks with poor GEMM tile fill.
@@ -291,16 +403,6 @@ fn run_prefill<'a, E: ExpertStore>(
             } else {
                 chunk_max
             };
-            let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
-            let mut radix_prev_key = [0u8; 32];
-            if use_prefix_cache && !had_prior_state && skipped >= pt && skipped % pt == 0 {
-                for p in 0..(skipped / pt) {
-                    radix_prev_key = HiStatePrefixCache::chain_page_key(
-                        &radix_prev_key,
-                        &prompt_ids[p * pt..(p + 1) * pt],
-                    )?;
-                }
-            }
             let mut chunk_offset = 0usize;
             while chunk_offset < rem_prefix.len() {
                 if is_cancelled(tx, shutdown) {
@@ -315,9 +417,15 @@ fn run_prefill<'a, E: ExpertStore>(
                         state,
                     )));
                 }
-                let take = chunk_sz.min(rem_prefix.len() - chunk_offset);
-                let chunk = &rem_prefix[chunk_offset..chunk_offset + take];
                 let chunk_start = skipped + chunk_offset;
+                let take = next_prefill_chunk_len(
+                    chunk_start,
+                    rem_prefix.len() - chunk_offset,
+                    chunk_sz,
+                    align_radix,
+                    pt,
+                );
+                let chunk = &rem_prefix[chunk_offset..chunk_offset + take];
                 let chunk_end = chunk_start + take;
                 let chunk_emb = emb_overrides.map(|o| o.slice(chunk_start, chunk_end));
                 match model.forward_batch_tokens_with_emb(
@@ -364,52 +472,24 @@ fn run_prefill<'a, E: ExpertStore>(
                     )));
                 }
 
-                if let Some(ref mtp) = model.mtp {
-                    let h_new = &prefill_hidden[mtp_synced..];
-                    if !h_new.is_empty() {
-                        let avail = prompt_ids.len().saturating_sub(mtp_next_tok_idx);
-                        let n = h_new.len().min(avail);
-                        if n > 0 {
-                            let mtp_emb = emb_overrides
-                                .map(|o| o.slice(mtp_next_tok_idx, mtp_next_tok_idx + n));
-                            mtp.prefill_batch_kv_with_emb(
-                                &model.params,
-                                &h_new[..n],
-                                &prompt_ids[mtp_next_tok_idx..mtp_next_tok_idx + n],
-                                mtp_emb,
-                                &model.tok_embeddings,
-                                state,
-                            )?;
-                            mtp_next_tok_idx += n;
-                            mtp_synced += n;
-                        }
-                    }
-                    // Release consumed prefill hidden rows immediately so long prompts never
-                    // accumulate one hidden vector per token across the whole conversation.
-                    if mtp_synced >= prefill_hidden.len() {
-                        prefill_hidden.clear();
-                        mtp_synced = 0;
-                    }
-                }
+                flush_mtp_prefill_hidden(
+                    model,
+                    prompt_ids,
+                    emb_overrides,
+                    &mut prefill_hidden,
+                    &mut mtp_next_tok_idx,
+                    &mut mtp_synced,
+                    state,
+                )?;
 
-                if use_prefix_cache
-                    && !had_prior_state
-                    && state.pos >= pt
-                    && state.pos.is_multiple_of(pt)
-                    && state.pos < prompt_ids.len()
-                {
-                    match prefix_cache.save_radix_page(
-                        &prompt_ids[..state.pos],
-                        &radix_prev_key,
+                if use_prefix_cache && !had_prior_state {
+                    maybe_save_radix_boundary(
+                        prefix_cache,
+                        prompt_ids,
+                        &mut radix_prev_key,
                         state,
-                    ) {
-                        Ok(new_key) => radix_prev_key = new_key,
-                        Err(e) => {
-                            if std::env::var_os("MIST_MEM_LOG").is_some() {
-                                eprintln!("[mist-mem] optional radix page save skipped: {e:#}");
-                            }
-                        }
-                    }
+                        pt,
+                    );
                 }
             }
         } else {
@@ -435,6 +515,29 @@ fn run_prefill<'a, E: ExpertStore>(
                         &state.scratch.last_hidden_pre_norm,
                         "MTP prefill hidden",
                     )?;
+                }
+                if use_prefix_cache
+                    && !had_prior_state
+                    && state.pos >= pt
+                    && state.pos.is_multiple_of(pt)
+                    && state.pos < prompt_ids.len()
+                {
+                    flush_mtp_prefill_hidden(
+                        model,
+                        prompt_ids,
+                        emb_overrides,
+                        &mut prefill_hidden,
+                        &mut mtp_next_tok_idx,
+                        &mut mtp_synced,
+                        state,
+                    )?;
+                    maybe_save_radix_boundary(
+                        prefix_cache,
+                        prompt_ids,
+                        &mut radix_prev_key,
+                        state,
+                        pt,
+                    );
                 }
             }
         }
