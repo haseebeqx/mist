@@ -208,7 +208,7 @@ main() {
   printf '\nNext steps:\n'
   printf '  1. Download an official MXFP4 Mistral checkpoint (if not already cached):\n'
   printf '     hf download mistralai/NemoChonk-Nano-95B-A7B-Preview\n'
-  printf '     # or for 96-256+ GiB Macs:\n'
+  printf '     # or for 128-256+ GiB Macs:\n'
   printf '     hf download mistralai/NemoChonk-Flash-422B-A24B-Preview\n'
   printf '  2. Start the OpenAI-compatible server or interactive chat:\n'
   printf '     mist serve\n'
