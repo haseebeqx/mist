@@ -105,7 +105,7 @@ hf download mistralai/NemoChonk-Nano-95B-A7B-Preview
 hf download mistralai/NemoChonk-Flash-422B-A24B-Preview
 ```
 
-`mist` automatically discovers cached checkpoints under `HF_HUB_CACHE`, `HF_HOME/hub`, and `~/.cache/huggingface/hub` (preferring Nano-95B if both are installed, falling back to Flash-422B). Pass `--model /path/to/snapshot` to select an explicit checkpoint explicitly.
+`mist` automatically discovers cached checkpoints under `HF_HUB_CACHE`, `HF_HOME/hub`, and `~/.cache/huggingface/hub` (preferring Nano-95B if both are installed, falling back to Flash-422B). Pass `--model /path/to/snapshot` to select a specific checkpoint.
 
 > **First-run note:** For Nano-95B (`3.19 MiB`/expert), `mist` builds a one-time 16 KiB APFS-aligned expert blob at `~/.cache/mist/experts_<fingerprint>.blob` (`46.2 GiB`) so subsequent startups take **< 1 second**. For Flash-422B (`11.16 MiB`/expert), `mist` automatically streams directly from the official safetensors shards (`4-pread-shards`), saturating Apple Silicon NVMe without duplicating `206 GiB` on disk (`MIST_FORCE_BLOB=1` overrides).
 
@@ -143,24 +143,6 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
     "reasoning_effort": "low",
     "stream": true
   }'
-```
-
-**Python `openai` SDK:**
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="not-needed")
-stream = client.chat.completions.create(
-    model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
-    messages=[{"role": "user", "content": "Explain Apple Silicon unified memory in 3 bullets."}],
-    temperature=0.0,
-    stream=True,
-)
-for chunk in stream:
-    delta = chunk.choices[0].delta
-    if delta.content:
-        print(delta.content, end="", flush=True)
 ```
 
 **Tool calling & JSON Schema:**
@@ -218,6 +200,20 @@ mist chat --stats
 #   /reset
 #   /quit
 ```
+
+### 4. Running Flash-422B
+
+If Flash-422B is the only downloaded model, `mist serve`, `mist run`, and `mist chat` pick it up automatically. If Nano-95B is also cached, pass `--model` with the Flash-422B snapshot directory:
+
+```bash
+FLASH_MODEL=$(ls -d ~/.cache/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/* | head -n 1)
+
+mist serve --model "$FLASH_MODEL"
+mist run --model "$FLASH_MODEL" "Explain Apple Silicon unified memory in 3 bullets."
+mist chat --model "$FLASH_MODEL"
+```
+
+On 64 GiB Macs, MTP-3 is auto-disabled to maximize expert cache (override with `MIST_FORCE_MTP=1 MIST_MTP_EXPERT_BUDGET=1G`); on 128+ GiB Macs, MTP-3 is enabled automatically.
 
 ---
 
@@ -284,7 +280,7 @@ Reusing a shared 3,072-token document prefix across requests (`3,796` total prom
 
 `mist` auto-calibrates headroom and split-tiered KV budgets (`idx_k` always in UMA RAM, cold `K+V` pages spilled to APFS NVMe on 32–64 GiB Macs) so the full **1,048,576-token** context window works across all Apple Silicon RAM tiers:
 
-| Unified Memory | Default `K+V` RAM Tier (`auto`) | In-RAM KV Depth (F32 / `--kv-bf16`) | Resident MoE Experts (Short Context) | Max Context |
+| Unified Memory | Default `K+V` RAM Tier (`auto`) | In-RAM KV Depth (F32 / `--kv-bf16`) | Resident MoE Experts (Nano-95B, Short Context) | Max Context |
 | :---: | :---: | :---: | :---: | :---: |
 | **32 GiB** | `1.5 GiB` + NVMe spill | ~87K / ~174K tok in RAM | ~10–15% (+ NVMe streaming) | **1,048,576** |
 | **48 GiB** | `3.0 GiB` + NVMe spill | ~174K / ~349K tok in RAM | ~48–55% (+ NVMe streaming) | **1,048,576** |
