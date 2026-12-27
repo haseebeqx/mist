@@ -31,7 +31,7 @@ Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI-co
 
 | Requirement | Minimum | Recommended |
 | :--- | :--- | :--- |
-| **Hardware** | Apple Silicon Mac (`arm64` — M1/M2/M3/M4) | M1/M2/M3/M4 Max or Ultra |
+| **Hardware** | Apple Silicon Mac (`arm64` — M1/M2/M3/M4; M5 experimental/unverified) | M1/M2/M3/M4 Max or Ultra |
 | **Unified Memory** | **32 GiB** (full 1M context via split-tiered KV + NVMe MoE streaming) | **64 GiB+** (~83% MoE experts resident in RAM; 96–128+ GiB holds 100% in RAM) |
 | **OS** | macOS on Apple Silicon (Metal 3+) | macOS 15+ |
 | **Disk Space (APFS SSD)** | ~110 GiB free | ~150 GiB free (~60 GiB HF checkpoint + 46.2 GiB expert blob + prefix cache) |

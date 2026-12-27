@@ -123,6 +123,7 @@
     // ------------------------------------------------------------------------
     BOOL use_metal4;
     BOOL has_apple10_nax;
+    BOOL is_experimental_m5;
     BOOL in_concurrent4;
     BOOL has_dispatched4;
     BOOL residency_dirty;
@@ -151,17 +152,26 @@
 
 static MistMetalEngine *g_eng = nil;
 
-static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
+static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name,
+                                            BOOL *all_ok) {
     NSError *err = nil;
     id<MTLFunction> fn = [lib newFunctionWithName:name];
-    if (!fn) { fprintf(stderr, "[mist-metal] missing kernel %s\n", [name UTF8String]); return nil; }
+    if (!fn) {
+        fprintf(stderr, "[mist-metal] missing kernel %s\n", [name UTF8String]);
+        if (all_ok) *all_ok = NO;
+        return nil;
+    }
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) { fprintf(stderr, "[mist-metal] PSO err %s: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]); }
+    if (!pso) {
+        fprintf(stderr, "[mist-metal] PSO err %s: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+        if (all_ok) *all_ok = NO;
+    }
     return pso;
 }
 
 static id<MTLComputePipelineState> make_pso_fc(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name,
-                                               BOOL even_m, uint32_t batch_b, BOOL has_relu, BOOL use_sel) {
+                                               BOOL even_m, uint32_t batch_b, BOOL has_relu, BOOL use_sel,
+                                               BOOL *all_ok) {
     NSError *err = nil;
     MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
     bool b_even = (even_m != NO);
@@ -178,15 +188,19 @@ static id<MTLComputePipelineState> make_pso_fc(id<MTLDevice> dev, id<MTLLibrary>
     if (!fn) {
         fprintf(stderr, "[mist-metal] missing FC kernel %s: %s\n", [name UTF8String],
                 err ? [[err localizedDescription] UTF8String] : "unknown");
+        if (all_ok) *all_ok = NO;
         return nil;
     }
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) { fprintf(stderr, "[mist-metal] PSO FC err %s: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]); }
+    if (!pso) {
+        fprintf(stderr, "[mist-metal] PSO FC err %s: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+        if (all_ok) *all_ok = NO;
+    }
     return pso;
 }
 
 static id<MTLComputePipelineState> make_pso_dsa(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name,
-                                                BOOL use_sel, BOOL has_cold) {
+                                                BOOL use_sel, BOOL has_cold, BOOL *all_ok) {
     NSError *err = nil;
     MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
     bool b_sel = (use_sel != NO);
@@ -197,10 +211,14 @@ static id<MTLComputePipelineState> make_pso_dsa(id<MTLDevice> dev, id<MTLLibrary
     if (!fn) {
         fprintf(stderr, "[mist-metal] missing DSA FC kernel %s: %s\n", [name UTF8String],
                 err ? [[err localizedDescription] UTF8String] : "unknown");
+        if (all_ok) *all_ok = NO;
         return nil;
     }
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) { fprintf(stderr, "[mist-metal] PSO DSA FC err %s: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]); }
+    if (!pso) {
+        fprintf(stderr, "[mist-metal] PSO DSA FC err %s: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+        if (all_ok) *all_ok = NO;
+    }
     return pso;
 }
 
@@ -339,6 +357,22 @@ int mist_metal_is_metal4(void) {
     return (g_eng && g_eng->use_metal4) ? 1 : 0;
 }
 
+static BOOL mist_device_is_apple10_or_m5(id<MTLDevice> dev) {
+    if (!dev) return NO;
+#if MIST_HAS_METAL4_SDK
+    if (@available(macOS 26.0, *)) {
+        if ([dev supportsFamily:MTLGPUFamilyApple10]) {
+            return YES;
+        }
+    }
+#endif
+    NSString *name = [dev name];
+    if (name && [name rangeOfString:@"Apple M5" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return YES;
+    }
+    return NO;
+}
+
 int mist_metal_init_ex(int prefer_metal4) {
     if (g_eng) {
         if (prefer_metal4 && !g_eng->use_metal4) return -3;
@@ -351,6 +385,7 @@ int mist_metal_init_ex(int prefer_metal4) {
         BOOL want_m4 = (prefer_metal4 != 0);
         BOOL active_m4 = NO;
         BOOL has_apple10 = NO;
+        BOOL is_m5 = mist_device_is_apple10_or_m5(dev);
 
 #if MIST_HAS_METAL4_SDK
         if (@available(macOS 26.0, *)) {
@@ -377,7 +412,17 @@ int mist_metal_init_ex(int prefer_metal4) {
 
         NSError *err = nil;
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        opts.fastMathEnabled = NO; // Strictly lossless IEEE-754!
+        // Strictly lossless IEEE-754!
+#if MIST_HAS_RESIDENCY_SET_SDK
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeSafe;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else {
+            opts.fastMathEnabled = NO;
+        }
+#else
+        opts.fastMathEnabled = NO;
+#endif
 #if MIST_HAS_METAL4_SDK
         if (@available(macOS 26.0, *)) {
             if (active_m4) {
@@ -396,6 +441,7 @@ int mist_metal_init_ex(int prefer_metal4) {
         e->library = lib;
         e->use_metal4 = active_m4;
         e->has_apple10_nax = has_apple10;
+        e->is_experimental_m5 = is_m5;
 
         if (active_m4) {
 #if MIST_HAS_METAL4_SDK
@@ -415,7 +461,7 @@ int mist_metal_init_ex(int prefer_metal4) {
                 e->pending_allocs4 = [NSMutableArray array];
 
                 MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
-                rsd.initialCapacity = 2048;
+                rsd.initialCapacity = 8192;
                 rsd.label = @"mist.mtl4.residency";
                 e->residency_set = [dev newResidencySetWithDescriptor:rsd error:&err];
 
@@ -452,109 +498,154 @@ int mist_metal_init_ex(int prefer_metal4) {
 #endif
         }
 
-        e->pso_wide_read           = make_pso(dev, lib, @"wide_read_rmsnorm");
-        e->pso_wide_write          = make_pso(dev, lib, @"wide_write_fused");
-        e->pso_rms_norm            = make_pso(dev, lib, @"rms_norm_k");
-        e->pso_layer_norm          = make_pso(dev, lib, @"layer_norm_k");
-        e->pso_bf16_gemv           = make_pso_fc(dev, lib, @"bf16_gemv_k", NO, 0, NO, NO);
-        e->pso_bf16_gemv_even      = make_pso_fc(dev, lib, @"bf16_gemv_k", YES, 0, NO, NO);
-        e->pso_bf16_gemm           = make_pso_fc(dev, lib, @"bf16_gemm_batch_k", NO, 0, NO, NO);
+        BOOL all_ok = YES;
+        e->pso_wide_read           = make_pso(dev, lib, @"wide_read_rmsnorm", &all_ok);
+        e->pso_wide_write          = make_pso(dev, lib, @"wide_write_fused", &all_ok);
+        e->pso_rms_norm            = make_pso(dev, lib, @"rms_norm_k", &all_ok);
+        e->pso_layer_norm          = make_pso(dev, lib, @"layer_norm_k", &all_ok);
+        e->pso_bf16_gemv           = make_pso_fc(dev, lib, @"bf16_gemv_k", NO, 0, NO, NO, &all_ok);
+        e->pso_bf16_gemv_even      = make_pso_fc(dev, lib, @"bf16_gemv_k", YES, 0, NO, NO, &all_ok);
+        e->pso_bf16_gemm           = make_pso_fc(dev, lib, @"bf16_gemm_batch_k", NO, 0, NO, NO, &all_ok);
         for (uint32_t b = 1; b <= 4; b++) {
-            e->pso_bf16_gemm_b[b]  = make_pso_fc(dev, lib, @"bf16_gemm_batch_k", NO, b, NO, NO);
+            e->pso_bf16_gemm_b[b]  = make_pso_fc(dev, lib, @"bf16_gemm_batch_k", NO, b, NO, NO, &all_ok);
         }
-        e->pso_bf16_gemm_sg        = make_pso(dev, lib, @"bf16_gemm_sg_k");
-        e->pso_bf16_gemm_sg64      = make_pso(dev, lib, @"bf16_gemm_sg64_k");
-        e->pso_clamped_sq_relu     = make_pso(dev, lib, @"clamped_sq_relu_k");
-        e->pso_vec_add             = make_pso(dev, lib, @"vec_add_k");
-        e->pso_gdp_conv1d          = make_pso(dev, lib, @"gdp_conv1d_ring_k");
-        e->pso_gdp_recurrent       = make_pso(dev, lib, @"gdp_recurrent_full_k");
+        e->pso_bf16_gemm_sg        = make_pso(dev, lib, @"bf16_gemm_sg_k", &all_ok);
+        e->pso_bf16_gemm_sg64      = make_pso(dev, lib, @"bf16_gemm_sg64_k", &all_ok);
+        e->pso_clamped_sq_relu     = make_pso(dev, lib, @"clamped_sq_relu_k", &all_ok);
+        e->pso_vec_add             = make_pso(dev, lib, @"vec_add_k", &all_ok);
+        e->pso_gdp_conv1d          = make_pso(dev, lib, @"gdp_conv1d_ring_k", &all_ok);
+        e->pso_gdp_recurrent       = make_pso(dev, lib, @"gdp_recurrent_full_k", &all_ok);
         for (int us = 0; us < 2; us++) {
             for (int hc = 0; hc < 2; hc++) {
-                e->pso_dsa_mqa[us][hc]       = make_pso_dsa(dev, lib, @"dsa_mqa_attn_k", us != 0, hc != 0);
-                e->pso_dsa_mqa_split[us][hc] = make_pso_dsa(dev, lib, @"dsa_mqa_split_k", us != 0, hc != 0);
-                e->pso_dsa_mqa_bf16[us][hc]       = make_pso_dsa(dev, lib, @"dsa_mqa_attn_bf16_k", us != 0, hc != 0);
-                e->pso_dsa_mqa_split_bf16[us][hc] = make_pso_dsa(dev, lib, @"dsa_mqa_split_bf16_k", us != 0, hc != 0);
+                e->pso_dsa_mqa[us][hc]       = make_pso_dsa(dev, lib, @"dsa_mqa_attn_k", us != 0, hc != 0, &all_ok);
+                e->pso_dsa_mqa_split[us][hc] = make_pso_dsa(dev, lib, @"dsa_mqa_split_k", us != 0, hc != 0, &all_ok);
+                e->pso_dsa_mqa_bf16[us][hc]       = make_pso_dsa(dev, lib, @"dsa_mqa_attn_bf16_k", us != 0, hc != 0, &all_ok);
+                e->pso_dsa_mqa_split_bf16[us][hc] = make_pso_dsa(dev, lib, @"dsa_mqa_split_bf16_k", us != 0, hc != 0, &all_ok);
             }
         }
-        e->pso_dsa_mqa_merge       = make_pso(dev, lib, @"dsa_mqa_merge_k");
-        e->pso_dsa_mqa_batch[0]    = make_pso(dev, lib, @"dsa_mqa_batch_k");
-        e->pso_dsa_mqa_batch[1]    = make_pso(dev, lib, @"dsa_mqa_batch_cold_k");
-        e->pso_cast_f32_to_bf16    = make_pso(dev, lib, @"cast_f32_to_bf16_k");
-        e->pso_dsa_mqa_batch_bf16[0] = make_pso(dev, lib, @"dsa_mqa_batch_bf16_k");
-        e->pso_dsa_mqa_batch_bf16[1] = make_pso(dev, lib, @"dsa_mqa_batch_cold_bf16_k");
-        e->pso_dsa_indexer         = make_pso(dev, lib, @"dsa_indexer_score_k");
-        e->pso_dsa_indexer_batch   = make_pso(dev, lib, @"dsa_indexer_score_batch_k");
-        e->pso_dsa_indexer_batch_sg = make_pso(dev, lib, @"dsa_indexer_score_batch_sg_k");
-        e->pso_dsa_topk_clear      = make_pso(dev, lib, @"dsa_topk_clear_k");
-        e->pso_dsa_topk_hist_hi    = make_pso(dev, lib, @"dsa_topk_hist_hi_k");
-        e->pso_dsa_topk_find_hi    = make_pso(dev, lib, @"dsa_topk_find_hi_k");
-        e->pso_dsa_topk_hist_mid   = make_pso(dev, lib, @"dsa_topk_hist_mid_k");
-        e->pso_dsa_topk_find_mid   = make_pso(dev, lib, @"dsa_topk_find_mid_k");
-        e->pso_dsa_topk_hist_lo    = make_pso(dev, lib, @"dsa_topk_hist_lo_k");
-        e->pso_dsa_topk_find_lo    = make_pso(dev, lib, @"dsa_topk_find_lo_k");
-        e->pso_dsa_topk_gather     = make_pso(dev, lib, @"dsa_topk_gather_k");
-        e->pso_dsa_topk_batch_tg   = make_pso(dev, lib, @"dsa_topk_batch_tg_k");
+        e->pso_dsa_mqa_merge       = make_pso(dev, lib, @"dsa_mqa_merge_k", &all_ok);
+        e->pso_dsa_mqa_batch[0]    = make_pso(dev, lib, @"dsa_mqa_batch_k", &all_ok);
+        e->pso_dsa_mqa_batch[1]    = make_pso(dev, lib, @"dsa_mqa_batch_cold_k", &all_ok);
+        e->pso_cast_f32_to_bf16    = make_pso(dev, lib, @"cast_f32_to_bf16_k", &all_ok);
+        e->pso_dsa_mqa_batch_bf16[0] = make_pso(dev, lib, @"dsa_mqa_batch_bf16_k", &all_ok);
+        e->pso_dsa_mqa_batch_bf16[1] = make_pso(dev, lib, @"dsa_mqa_batch_cold_bf16_k", &all_ok);
+        e->pso_dsa_indexer         = make_pso(dev, lib, @"dsa_indexer_score_k", &all_ok);
+        e->pso_dsa_indexer_batch   = make_pso(dev, lib, @"dsa_indexer_score_batch_k", &all_ok);
+        e->pso_dsa_indexer_batch_sg = make_pso(dev, lib, @"dsa_indexer_score_batch_sg_k", &all_ok);
+        e->pso_dsa_topk_clear      = make_pso(dev, lib, @"dsa_topk_clear_k", &all_ok);
+        e->pso_dsa_topk_hist_hi    = make_pso(dev, lib, @"dsa_topk_hist_hi_k", &all_ok);
+        e->pso_dsa_topk_find_hi    = make_pso(dev, lib, @"dsa_topk_find_hi_k", &all_ok);
+        e->pso_dsa_topk_hist_mid   = make_pso(dev, lib, @"dsa_topk_hist_mid_k", &all_ok);
+        e->pso_dsa_topk_find_mid   = make_pso(dev, lib, @"dsa_topk_find_mid_k", &all_ok);
+        e->pso_dsa_topk_hist_lo    = make_pso(dev, lib, @"dsa_topk_hist_lo_k", &all_ok);
+        e->pso_dsa_topk_find_lo    = make_pso(dev, lib, @"dsa_topk_find_lo_k", &all_ok);
+        e->pso_dsa_topk_gather     = make_pso(dev, lib, @"dsa_topk_gather_k", &all_ok);
+        e->pso_dsa_topk_batch_tg   = make_pso(dev, lib, @"dsa_topk_batch_tg_k", &all_ok);
         for (int em = 0; em < 2; em++) {
             for (int hr = 0; hr < 2; hr++) {
-                e->pso_mxfp4_gemv[em][hr] = make_pso_fc(dev, lib, @"mxfp4_gemv_k", em != 0, 0, hr != 0, NO);
+                e->pso_mxfp4_gemv[em][hr] = make_pso_fc(dev, lib, @"mxfp4_gemv_k", em != 0, 0, hr != 0, NO, &all_ok);
             }
         }
         for (int sx = 0; sx < 2; sx++) {
             for (int hr = 0; hr < 2; hr++) {
-                e->pso_mxfp4_gather_gemv[sx][hr] = make_pso_fc(dev, lib, @"mxfp4_gather_gemv_k", YES, 0, hr != 0, sx != 0);
-                e->pso_mxfp4_gather_indexed[sx][hr] = make_pso_fc(dev, lib, @"mxfp4_gather_indexed_gemv_k", YES, 0, hr != 0, sx != 0);
+                e->pso_mxfp4_gather_gemv[sx][hr] = make_pso_fc(dev, lib, @"mxfp4_gather_gemv_k", YES, 0, hr != 0, sx != 0, &all_ok);
+                e->pso_mxfp4_gather_indexed[sx][hr] = make_pso_fc(dev, lib, @"mxfp4_gather_indexed_gemv_k", YES, 0, hr != 0, sx != 0, &all_ok);
             }
         }
-        e->pso_mxfp4_gather_gemm_batch[0] = make_pso_fc(dev, lib, @"mxfp4_gather_gemm_batch_k", NO, 0, NO, NO);
-        e->pso_mxfp4_gather_gemm_batch[1] = make_pso_fc(dev, lib, @"mxfp4_gather_gemm_batch_k", NO, 0, YES, NO);
-        e->pso_moe_router_topk     = make_pso(dev, lib, @"moe_router_topk_k");
-        e->pso_pezzulli_mxfp4_gemv = make_pso(dev, lib, @"pezzulli_mxfp4_gemv_k");
+        e->pso_mxfp4_gather_gemm_batch[0] = make_pso_fc(dev, lib, @"mxfp4_gather_gemm_batch_k", NO, 0, NO, NO, &all_ok);
+        e->pso_mxfp4_gather_gemm_batch[1] = make_pso_fc(dev, lib, @"mxfp4_gather_gemm_batch_k", NO, 0, YES, NO, &all_ok);
+        e->pso_moe_router_topk     = make_pso(dev, lib, @"moe_router_topk_k", &all_ok);
+        e->pso_pezzulli_mxfp4_gemv = make_pso(dev, lib, @"pezzulli_mxfp4_gemv_k", &all_ok);
         for (uint32_t b = 0; b <= 4; b++) {
             for (int hr = 0; hr < 2; hr++) {
-                e->pso_mxfp4_gemm_batch[b][hr] = make_pso_fc(dev, lib, @"mxfp4_gemm_batch_k", NO, b, hr != 0, NO);
+                e->pso_mxfp4_gemm_batch[b][hr] = make_pso_fc(dev, lib, @"mxfp4_gemm_batch_k", NO, b, hr != 0, NO, &all_ok);
             }
         }
-        e->pso_pezzulli_mxfp4_gemm_batch = make_pso(dev, lib, @"pezzulli_mxfp4_gemm_batch_k");
-        e->pso_mxfp4_gemm_sg       = make_pso(dev, lib, @"mxfp4_gemm_sg_k");
-        e->pso_mxfp4_gemm_sg64[0]  = make_pso_fc(dev, lib, @"mxfp4_gemm_sg64_k", NO, 0, NO, NO);
-        e->pso_mxfp4_gemm_sg64[1]  = make_pso_fc(dev, lib, @"mxfp4_gemm_sg64_k", NO, 0, YES, NO);
-        e->pso_pezzulli_mxfp4_gemm_sg = make_pso(dev, lib, @"pezzulli_mxfp4_gemm_sg_k");
-        e->pso_moe_accum           = make_pso(dev, lib, @"moe_accum_k");
-        e->pso_flash_lm            = make_pso(dev, lib, @"flash_sampling_lm_k");
-        e->pso_rms_norm_concat     = make_pso(dev, lib, @"rms_norm_concat_k");
-        e->pso_wide_read_batch     = make_pso(dev, lib, @"wide_read_rmsnorm_batch_k");
-        e->pso_wide_write_batch    = make_pso(dev, lib, @"wide_write_fused_batch_k");
-        e->pso_rms_norm_batch      = make_pso(dev, lib, @"rms_norm_batch_k");
-        e->pso_layer_norm_batch    = make_pso(dev, lib, @"layer_norm_batch_k");
-        e->pso_gdp_conv1d_batch    = make_pso(dev, lib, @"gdp_conv1d_batch_k");
-        e->pso_gdp_recurrent_batch = make_pso(dev, lib, @"gdp_recurrent_batch_k");
-        e->pso_gdp_recurrent_batch_split = make_pso(dev, lib, @"gdp_recurrent_batch_split_k");
-        e->pso_gdp_out_norm_batch = make_pso(dev, lib, @"gdp_out_norm_batch_k");
-        e->pso_copy_f32            = make_pso(dev, lib, @"copy_f32_k");
-        e->pso_moe_gather          = make_pso(dev, lib, @"moe_gather_k");
-        e->pso_moe_scatter_accum   = make_pso(dev, lib, @"moe_scatter_accum_k");
+        e->pso_pezzulli_mxfp4_gemm_batch = make_pso(dev, lib, @"pezzulli_mxfp4_gemm_batch_k", &all_ok);
+        e->pso_mxfp4_gemm_sg       = make_pso(dev, lib, @"mxfp4_gemm_sg_k", &all_ok);
+        e->pso_mxfp4_gemm_sg64[0]  = make_pso_fc(dev, lib, @"mxfp4_gemm_sg64_k", NO, 0, NO, NO, &all_ok);
+        e->pso_mxfp4_gemm_sg64[1]  = make_pso_fc(dev, lib, @"mxfp4_gemm_sg64_k", NO, 0, YES, NO, &all_ok);
+        e->pso_pezzulli_mxfp4_gemm_sg = make_pso(dev, lib, @"pezzulli_mxfp4_gemm_sg_k", &all_ok);
+        e->pso_moe_accum           = make_pso(dev, lib, @"moe_accum_k", &all_ok);
+        e->pso_flash_lm            = make_pso(dev, lib, @"flash_sampling_lm_k", &all_ok);
+        e->pso_rms_norm_concat     = make_pso(dev, lib, @"rms_norm_concat_k", &all_ok);
+        e->pso_wide_read_batch     = make_pso(dev, lib, @"wide_read_rmsnorm_batch_k", &all_ok);
+        e->pso_wide_write_batch    = make_pso(dev, lib, @"wide_write_fused_batch_k", &all_ok);
+        e->pso_rms_norm_batch      = make_pso(dev, lib, @"rms_norm_batch_k", &all_ok);
+        e->pso_layer_norm_batch    = make_pso(dev, lib, @"layer_norm_batch_k", &all_ok);
+        e->pso_gdp_conv1d_batch    = make_pso(dev, lib, @"gdp_conv1d_batch_k", &all_ok);
+        e->pso_gdp_recurrent_batch = make_pso(dev, lib, @"gdp_recurrent_batch_k", &all_ok);
+        e->pso_gdp_recurrent_batch_split = make_pso(dev, lib, @"gdp_recurrent_batch_split_k", &all_ok);
+        e->pso_gdp_out_norm_batch = make_pso(dev, lib, @"gdp_out_norm_batch_k", &all_ok);
+        e->pso_copy_f32            = make_pso(dev, lib, @"copy_f32_k", &all_ok);
+        e->pso_moe_gather          = make_pso(dev, lib, @"moe_gather_k", &all_ok);
+        e->pso_moe_scatter_accum   = make_pso(dev, lib, @"moe_scatter_accum_k", &all_ok);
         for (uint32_t b = 0; b <= 4; b++) {
-            e->pso_flash_lm_batch[b] = make_pso_fc(dev, lib, @"flash_sampling_lm_batch_k", NO, b, NO, NO);
+            e->pso_flash_lm_batch[b] = make_pso_fc(dev, lib, @"flash_sampling_lm_batch_k", NO, b, NO, NO, &all_ok);
         }
-        e->pso_vision_rope2d       = make_pso(dev, lib, @"vision_rope2d_k");
-        e->pso_vision_attn         = make_pso(dev, lib, @"vision_attn_k");
-        e->pso_vision_swiglu       = make_pso(dev, lib, @"vision_swiglu_k");
-        e->pso_vision_gelu_tanh    = make_pso(dev, lib, @"vision_gelu_tanh_k");
+        e->pso_vision_rope2d       = make_pso(dev, lib, @"vision_rope2d_k", &all_ok);
+        e->pso_vision_attn         = make_pso(dev, lib, @"vision_attn_k", &all_ok);
+        e->pso_vision_swiglu       = make_pso(dev, lib, @"vision_swiglu_k", &all_ok);
+        e->pso_vision_gelu_tanh    = make_pso(dev, lib, @"vision_gelu_tanh_k", &all_ok);
+        if (!all_ok) {
+#if MIST_HAS_RESIDENCY_SET_SDK
+            if (@available(macOS 15.0, *)) {
+                if (e->residency_set) {
+                    [e->residency_set endResidency];
+                }
+            }
+#endif
+            return -5;
+        }
         g_eng = e;
         return 0;
     }
 }
 
 int mist_metal_init(void) {
+    if (g_eng) return 0;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return -1;
+
+        if (mist_device_is_apple10_or_m5(dev)) {
+#if MIST_HAS_METAL4_SDK
+            if (@available(macOS 26.0, *)) {
+                if ([dev supportsFamily:MTLGPUFamilyMetal4]) {
+                    int rc = mist_metal_init_ex(1);
+                    if (rc == 0) {
+                        fprintf(stderr,
+                                "[mist] %s: experimental unverified M5 support active (Metal 4)\n",
+                                [[dev name] UTF8String]);
+                        return 0;
+                    }
+                    fprintf(stderr,
+                            "[mist] %s: experimental Metal 4 init failed (rc=%d), falling back to Direct Metal 3\n",
+                            [[dev name] UTF8String], rc);
+                }
+            }
+#endif
+            int rc = mist_metal_init_ex(0);
+            if (rc == 0) {
+                fprintf(stderr,
+                        "[mist] %s: experimental unverified M5 support active (Direct Metal 3)\n",
+                        [[dev name] UTF8String]);
+            }
+            return rc;
+        }
+    }
     return mist_metal_init_ex(0);
 }
 
 void mist_metal_device_name(char *buf, size_t max_len) {
     if (!g_eng) { snprintf(buf, max_len, "none"); return; }
     if (g_eng->use_metal4) {
-        snprintf(buf, max_len, "%s [MTL4-EXPERIMENTAL%s]",
+        snprintf(buf, max_len, "%s [MTL4-experimental/unverified%s]",
                  [[g_eng->device name] UTF8String],
                  g_eng->has_apple10_nax ? "+Apple10" : "");
+    } else if (g_eng->is_experimental_m5) {
+        snprintf(buf, max_len, "%s [experimental/unverified]",
+                 [[g_eng->device name] UTF8String]);
     } else {
         snprintf(buf, max_len, "%s", [[g_eng->device name] UTF8String]);
     }
@@ -668,6 +759,10 @@ void mist_mtl_flush_async(void) {
                 g_eng->cb4 = [g_eng->device newCommandBuffer];
                 [g_eng->cb4 beginCommandBufferWithAllocator:g_eng->alloc4];
                 g_eng->enc4 = [g_eng->cb4 computeCommandEncoder];
+                // Metal 4 has no implicit cross-CB hazard tracking; wait for prior flushed dispatches.
+                [g_eng->enc4 barrierAfterQueueStages:MTLStageDispatch
+                                        beforeStages:MTLStageDispatch
+                                   visibilityOptions:MTL4VisibilityOptionDevice];
                 g_eng->in_concurrent4 = NO;
                 g_eng->has_dispatched4 = NO;
             }
@@ -778,7 +873,9 @@ void mist_mtl_commit_and_wait(void) {
                 [g_eng->queue4 commit:cbs count:1];
                 uint64_t sig = ++g_eng->sync_val4;
                 [g_eng->queue4 signalEvent:g_eng->sync_event4 value:sig];
-                [g_eng->sync_event4 waitUntilSignaledValue:sig timeoutMS:60000];
+                while (![g_eng->sync_event4 waitUntilSignaledValue:sig timeoutMS:60000]) {
+                    // Keep waiting until GPU finishes long prefill chunks.
+                }
                 [g_eng->pending_cbs4 removeAllObjects];
                 [g_eng->pending_allocs4 removeAllObjects];
                 g_eng->cb4 = nil;

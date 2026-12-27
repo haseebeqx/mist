@@ -130,7 +130,11 @@ pub(super) fn run_engine_worker(
         };
 
         let backend = if use_metal {
-            format!("metal3({})", metal::device_name())
+            if metal::is_metal4() {
+                format!("metal4({})", metal::device_name())
+            } else {
+                format!("metal3({})", metal::device_name())
+            }
         } else {
             format!("cpu({n_threads}P-spinpool+AMX)")
         };
