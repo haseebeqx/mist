@@ -37,7 +37,23 @@ pub struct MistralParams {
     #[serde(default)]
     pub vision_encoder: Option<VisionEncoderConfig>,
     #[serde(default)]
+    pub mtp: Option<MtpConfig>,
+    #[serde(default)]
     pub converted: Option<ConvertedConfig>,
+}
+
+/// Official Mistral `mtp` configuration in `params.json`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MtpConfig {
+    #[allow(dead_code)]
+    #[serde(default = "default_mtp_depth")]
+    pub depth: usize,
+    #[serde(default)]
+    pub shortcut_moe: bool,
+}
+
+fn default_mtp_depth() -> usize {
+    3
 }
 
 /// Official Mistral / Pixtral `vision_encoder` configuration in `params.json`.
@@ -438,6 +454,11 @@ impl MistralParams {
     pub fn router_bias_on_logits(&self) -> bool {
         self.moe.router_bias_space == "logit"
     }
+
+    #[allow(dead_code)]
+    pub fn mtp_shortcut_moe(&self) -> bool {
+        self.mtp.as_ref().map(|m| m.shortcut_moe).unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -522,5 +543,80 @@ mod tests {
         // Block 39 is M- (layers 70 + 71)
         assert_eq!(blocks[39].mixer_layer_idx, 70);
         assert_eq!(blocks[39].ffn_layer_idx, Some(71));
+    }
+
+    #[test]
+    fn parse_flash_422b_pattern() {
+        let pattern =
+            "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
+        assert_eq!(pattern.len(), 92);
+        let json = serde_json::json!({
+            "dim": 5632,
+            "n_layers": 92,
+            "head_dim": 256,
+            "hidden_dim": 22528,
+            "n_heads": 32,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-5,
+            "vocab_size": 262144,
+            "tied_embeddings": false,
+            "max_position_embeddings": 1048576,
+            "nope": "nope",
+            "dsa": { "topk": 2048, "n_heads": 8, "head_dim": 128, "rope_head_dim": 0, "norm_eps": 1e-6 },
+            "moe": {
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "routed_scale": 3.16,
+                "expert_hidden_dim": 7168,
+                "num_shared_experts": 1,
+                "expert_latent_dim": 1536,
+                "expert_latent_rms_norm": true,
+                "shortcut_moe_pos1": true,
+                "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": true,
+                "router_bias_space": "logit"
+            },
+            "mtp": { "depth": 3 },
+            "hybrid_layer_pattern": pattern,
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "unemb_logits_in_fp32": true,
+            "gdp": {
+                "n_qk_heads": 40,
+                "n_v_heads": 40,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": { "activation": "softplus", "lower_bound": -20.0 },
+                "num_householder": 3
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "wide_embedding": false,
+                    "retention": { "max_forget": 0.1 }
+                }
+            },
+            "converted": { "PackMxfp4RoutedExperts": true }
+        });
+        let params: MistralParams = serde_json::from_value(json).unwrap();
+        params.validate().unwrap();
+        assert!(params.router_bias_on_logits());
+        assert!(!params.mtp_shortcut_moe());
+        let blocks = params.parse_blocks().unwrap();
+        assert_eq!(blocks.len(), 52);
+        assert_eq!(
+            blocks.iter().filter(|b| b.mixer == MixerKind::Gdp).count(),
+            40
+        );
+        assert_eq!(
+            blocks.iter().filter(|b| b.mixer == MixerKind::Dsa).count(),
+            12
+        );
+        assert_eq!(blocks.iter().filter(|b| b.ffn == FfnKind::Dense).count(), 4);
+        assert_eq!(blocks.iter().filter(|b| b.ffn == FfnKind::Moe).count(), 36);
+        assert_eq!(blocks.iter().filter(|b| b.ffn == FfnKind::None).count(), 12);
     }
 }

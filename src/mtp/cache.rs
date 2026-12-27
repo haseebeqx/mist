@@ -1,7 +1,7 @@
 //! MTP expert blob storage, on-demand cache and prefetching.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -130,9 +130,17 @@ impl MtpExpertBlob {
     }
 }
 
+struct MtpLruState {
+    tick: u64,
+    last_seen: Vec<u64>,
+    resident: Vec<usize>,
+}
+
 pub(super) struct MtpCacheShared {
     pub(super) slots: Vec<RwLock<Option<Arc<MtpExpertBlob>>>>,
     pub(super) resident_bytes: AtomicU64,
+    lru: Mutex<MtpLruState>,
+    max_slots: usize,
 }
 
 pub(super) struct MtpExpertCache {
@@ -164,9 +172,24 @@ impl MtpExpertCache {
             p.moe.expert_latent_dim,
             p.moe.expert_hidden_dim,
         )?;
+        let exp_bytes = crate::weights::routed_expert_byte_size(
+            p.moe.expert_latent_dim,
+            p.moe.expert_hidden_dim,
+        );
+        let max_slots = std::env::var("MIST_MTP_EXPERT_BUDGET")
+            .ok()
+            .and_then(|s| crate::weights::parse_byte_size(&s).ok())
+            .map(|cap| ((cap / exp_bytes.max(1)) as usize).max(p.moe.num_experts_per_tok * 2))
+            .unwrap_or(usize::MAX);
         let shared = Arc::new(MtpCacheShared {
             slots: (0..p.moe.num_experts).map(|_| RwLock::new(None)).collect(),
             resident_bytes: AtomicU64::new(0),
+            lru: Mutex::new(MtpLruState {
+                tick: 1,
+                last_seen: vec![0u64; p.moe.num_experts],
+                resident: Vec::new(),
+            }),
+            max_slots,
         });
         if let Some(mgr) = memory::global() {
             let weak = Arc::downgrade(&shared);
@@ -332,6 +355,11 @@ impl MtpExpertCache {
 
     pub(super) fn get(&self, store: &SafetensorsStore, eid: usize) -> Result<Arc<MtpExpertBlob>> {
         if let Some(ref b) = *self.shared.slots[eid].read().unwrap() {
+            if self.shared.max_slots < self.shared.slots.len() {
+                let mut lru = self.shared.lru.lock().unwrap();
+                lru.tick += 1;
+                lru.last_seen[eid] = lru.tick;
+            }
             return Ok(Arc::clone(b));
         }
         let bytes = self.blob_bytes(eid);
@@ -343,6 +371,41 @@ impl MtpExpertCache {
                 return Err(e);
             }
         };
+        let mut victim_to_evict = None;
+        if self.shared.max_slots < self.shared.slots.len() {
+            let mut lru = self.shared.lru.lock().unwrap();
+            lru.tick += 1;
+            lru.last_seen[eid] = lru.tick;
+            if !lru.resident.contains(&eid) {
+                if lru.resident.len() >= self.shared.max_slots {
+                    if let Some((pos, &v)) = lru
+                        .resident
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(_, &id)| lru.last_seen[id])
+                    {
+                        lru.resident.swap_remove(pos);
+                        victim_to_evict = Some(v);
+                    }
+                }
+                lru.resident.push(eid);
+            }
+        }
+        if let Some(v) = victim_to_evict {
+            if v != eid {
+                if let Some(old) = self.shared.slots[v].write().unwrap().take() {
+                    let old_bytes = old.byte_len();
+                    let prev = self
+                        .shared
+                        .resident_bytes
+                        .fetch_sub(old_bytes, Ordering::Relaxed);
+                    memory::set_current_global(
+                        MemoryAccount::MtpExperts,
+                        prev.saturating_sub(old_bytes),
+                    );
+                }
+            }
+        }
         let mut g = self.shared.slots[eid].write().unwrap();
         if let Some(ref existing) = *g {
             memory::release_global(MemoryAccount::MtpExperts, bytes);

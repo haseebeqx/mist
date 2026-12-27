@@ -17,10 +17,10 @@ use std::ffi::c_void;
 
 #[cfg(target_os = "macos")]
 use crate::metal::ffi::{
-    mist_metal_device_name, mist_metal_init, mist_metal_init_ex, mist_metal_is_metal4,
-    mist_metal_supports_metal4, mist_mtl_buf_alloc, mist_mtl_buf_contents, mist_mtl_buf_free,
-    mist_mtl_buf_from_bytes, mist_mtl_buf_gpu_addr, mist_mtl_device_allocated_bytes,
-    mist_mtl_flush_residency,
+    mist_metal_configure_model, mist_metal_device_name, mist_metal_init, mist_metal_init_ex,
+    mist_metal_is_metal4, mist_metal_supports_metal4, mist_mtl_buf_alloc, mist_mtl_buf_contents,
+    mist_mtl_buf_free, mist_mtl_buf_from_bytes, mist_mtl_buf_gpu_addr,
+    mist_mtl_device_allocated_bytes, mist_mtl_flush_residency,
 };
 #[cfg(target_os = "macos")]
 use crate::metal::scratch::{return_to_scratch_pool, take_cached_from_scratch_pool};
@@ -47,6 +47,20 @@ pub fn init_metal_with_mode(prefer_metal4: bool) -> bool {
     {
         let _ = prefer_metal4;
         false
+    }
+}
+
+/// Specialize model-shape Metal PSOs (`FC_GDP_HEADS`, `FC_DSA_Q_HEADS`, `FC_DSA_IDX_HEADS`).
+/// Zero-cost no-op when matching the default Nano-95B shape `(24, 16, 4)`.
+pub fn configure_model_shapes(gdp_heads: u32, dsa_q_heads: u32, dsa_idx_heads: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { mist_metal_configure_model(gdp_heads, dsa_q_heads, dsa_idx_heads) == 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (gdp_heads, dsa_q_heads, dsa_idx_heads);
+        true
     }
 }
 

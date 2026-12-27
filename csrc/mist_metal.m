@@ -115,6 +115,10 @@
     id<MTLCommandBuffer> cur_cb;
     id<MTLComputeCommandEncoder> cur_enc;
     NSMutableArray<id<MTLCommandBuffer>> *pending_cbs;
+    uint32_t gdp_heads;
+    uint32_t dsa_q_heads;
+    uint32_t dsa_idx_heads;
+    uint32_t mqa_q_groups;
 
     // ------------------------------------------------------------------------
     // EXPERIMENTAL Metal 4 (MTL4) Backend (unverified on M5 / Metal 4 hardware)
@@ -200,13 +204,15 @@ static id<MTLComputePipelineState> make_pso_fc(id<MTLDevice> dev, id<MTLLibrary>
 }
 
 static id<MTLComputePipelineState> make_pso_dsa(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name,
-                                                BOOL use_sel, BOOL has_cold, BOOL *all_ok) {
+                                                BOOL use_sel, BOOL has_cold, uint32_t q_heads,
+                                                BOOL *all_ok) {
     NSError *err = nil;
     MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
     bool b_sel = (use_sel != NO);
     bool b_cold = (has_cold != NO);
-    [fcv setConstantValue:&b_sel  type:MTLDataTypeBool atIndex:3];
-    [fcv setConstantValue:&b_cold type:MTLDataTypeBool atIndex:4];
+    [fcv setConstantValue:&b_sel   type:MTLDataTypeBool atIndex:3];
+    [fcv setConstantValue:&b_cold  type:MTLDataTypeBool atIndex:4];
+    [fcv setConstantValue:&q_heads type:MTLDataTypeUInt atIndex:6];
     id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:fcv error:&err];
     if (!fn) {
         fprintf(stderr, "[mist-metal] missing DSA FC kernel %s: %s\n", [name UTF8String],
@@ -220,6 +226,84 @@ static id<MTLComputePipelineState> make_pso_dsa(id<MTLDevice> dev, id<MTLLibrary
         if (all_ok) *all_ok = NO;
     }
     return pso;
+}
+
+static id<MTLComputePipelineState> make_pso_model_fc(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name,
+                                                     uint32_t gdp_heads, uint32_t q_heads,
+                                                     uint32_t idx_heads, BOOL *all_ok) {
+    NSError *err = nil;
+    MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+    [fcv setConstantValue:&gdp_heads type:MTLDataTypeUInt atIndex:5];
+    [fcv setConstantValue:&q_heads   type:MTLDataTypeUInt atIndex:6];
+    [fcv setConstantValue:&idx_heads type:MTLDataTypeUInt atIndex:7];
+    id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:fcv error:&err];
+    if (!fn) {
+        fprintf(stderr, "[mist-metal] missing model FC kernel %s: %s\n", [name UTF8String],
+                err ? [[err localizedDescription] UTF8String] : "unknown");
+        if (all_ok) *all_ok = NO;
+        return nil;
+    }
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        fprintf(stderr, "[mist-metal] PSO model FC err %s: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+        if (all_ok) *all_ok = NO;
+    }
+    return pso;
+}
+
+static BOOL mist_compile_model_psos(MistMetalEngine *e, uint32_t gdp_heads,
+                                    uint32_t dsa_q_heads, uint32_t dsa_idx_heads,
+                                    BOOL *all_ok) {
+    if (gdp_heads == 0 || dsa_q_heads == 0 || (dsa_q_heads % 16u) != 0u || dsa_idx_heads == 0) {
+        fprintf(stderr, "[mist-metal] unsupported model head shapes: gdp=%u dsa_q=%u dsa_idx=%u\n",
+                gdp_heads, dsa_q_heads, dsa_idx_heads);
+        if (all_ok) *all_ok = NO;
+        return NO;
+    }
+    uint32_t q_groups = dsa_q_heads / 16u;
+    id<MTLDevice> dev = e->device;
+    id<MTLLibrary> lib = e->library;
+    BOOL ok = YES;
+    for (int us = 0; us < 2; us++) {
+        for (int hc = 0; hc < 2; hc++) {
+            e->pso_dsa_mqa[us][hc]            = make_pso_dsa(dev, lib, @"dsa_mqa_attn_k", us != 0, hc != 0, dsa_q_heads, &ok);
+            e->pso_dsa_mqa_split[us][hc]      = make_pso_dsa(dev, lib, @"dsa_mqa_split_k", us != 0, hc != 0, dsa_q_heads, &ok);
+            e->pso_dsa_mqa_bf16[us][hc]       = make_pso_dsa(dev, lib, @"dsa_mqa_attn_bf16_k", us != 0, hc != 0, dsa_q_heads, &ok);
+            e->pso_dsa_mqa_split_bf16[us][hc] = make_pso_dsa(dev, lib, @"dsa_mqa_split_bf16_k", us != 0, hc != 0, dsa_q_heads, &ok);
+        }
+    }
+    e->pso_dsa_mqa_merge            = make_pso_model_fc(dev, lib, @"dsa_mqa_merge_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_mqa_batch[0]         = make_pso_model_fc(dev, lib, @"dsa_mqa_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_mqa_batch[1]         = make_pso_model_fc(dev, lib, @"dsa_mqa_batch_cold_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_mqa_batch_bf16[0]    = make_pso_model_fc(dev, lib, @"dsa_mqa_batch_bf16_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_mqa_batch_bf16[1]    = make_pso_model_fc(dev, lib, @"dsa_mqa_batch_cold_bf16_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_indexer              = make_pso_model_fc(dev, lib, @"dsa_indexer_score_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_indexer_batch        = make_pso_model_fc(dev, lib, @"dsa_indexer_score_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_indexer_batch_sg     = make_pso_model_fc(dev, lib, @"dsa_indexer_score_batch_sg_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_gdp_recurrent_batch      = make_pso_model_fc(dev, lib, @"gdp_recurrent_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_gdp_recurrent_batch_split = make_pso_model_fc(dev, lib, @"gdp_recurrent_batch_split_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_gdp_out_norm_batch       = make_pso_model_fc(dev, lib, @"gdp_out_norm_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    if (!ok) {
+        if (all_ok) *all_ok = NO;
+        return NO;
+    }
+    e->gdp_heads = gdp_heads;
+    e->dsa_q_heads = dsa_q_heads;
+    e->dsa_idx_heads = dsa_idx_heads;
+    e->mqa_q_groups = q_groups;
+    return YES;
+}
+
+int mist_metal_configure_model(uint32_t gdp_heads, uint32_t dsa_q_heads, uint32_t dsa_idx_heads) {
+    if (!g_eng) return -1;
+    if (g_eng->gdp_heads == gdp_heads &&
+        g_eng->dsa_q_heads == dsa_q_heads &&
+        g_eng->dsa_idx_heads == dsa_idx_heads) {
+        return 0;
+    }
+    @autoreleasepool {
+        return mist_compile_model_psos(g_eng, gdp_heads, dsa_q_heads, dsa_idx_heads, NULL) ? 0 : -2;
+    }
 }
 
 static inline void mist_residency_add(id<MTLBuffer> buf) {
@@ -515,23 +599,7 @@ int mist_metal_init_ex(int prefer_metal4) {
         e->pso_vec_add             = make_pso(dev, lib, @"vec_add_k", &all_ok);
         e->pso_gdp_conv1d          = make_pso(dev, lib, @"gdp_conv1d_ring_k", &all_ok);
         e->pso_gdp_recurrent       = make_pso(dev, lib, @"gdp_recurrent_full_k", &all_ok);
-        for (int us = 0; us < 2; us++) {
-            for (int hc = 0; hc < 2; hc++) {
-                e->pso_dsa_mqa[us][hc]       = make_pso_dsa(dev, lib, @"dsa_mqa_attn_k", us != 0, hc != 0, &all_ok);
-                e->pso_dsa_mqa_split[us][hc] = make_pso_dsa(dev, lib, @"dsa_mqa_split_k", us != 0, hc != 0, &all_ok);
-                e->pso_dsa_mqa_bf16[us][hc]       = make_pso_dsa(dev, lib, @"dsa_mqa_attn_bf16_k", us != 0, hc != 0, &all_ok);
-                e->pso_dsa_mqa_split_bf16[us][hc] = make_pso_dsa(dev, lib, @"dsa_mqa_split_bf16_k", us != 0, hc != 0, &all_ok);
-            }
-        }
-        e->pso_dsa_mqa_merge       = make_pso(dev, lib, @"dsa_mqa_merge_k", &all_ok);
-        e->pso_dsa_mqa_batch[0]    = make_pso(dev, lib, @"dsa_mqa_batch_k", &all_ok);
-        e->pso_dsa_mqa_batch[1]    = make_pso(dev, lib, @"dsa_mqa_batch_cold_k", &all_ok);
         e->pso_cast_f32_to_bf16    = make_pso(dev, lib, @"cast_f32_to_bf16_k", &all_ok);
-        e->pso_dsa_mqa_batch_bf16[0] = make_pso(dev, lib, @"dsa_mqa_batch_bf16_k", &all_ok);
-        e->pso_dsa_mqa_batch_bf16[1] = make_pso(dev, lib, @"dsa_mqa_batch_cold_bf16_k", &all_ok);
-        e->pso_dsa_indexer         = make_pso(dev, lib, @"dsa_indexer_score_k", &all_ok);
-        e->pso_dsa_indexer_batch   = make_pso(dev, lib, @"dsa_indexer_score_batch_k", &all_ok);
-        e->pso_dsa_indexer_batch_sg = make_pso(dev, lib, @"dsa_indexer_score_batch_sg_k", &all_ok);
         e->pso_dsa_topk_clear      = make_pso(dev, lib, @"dsa_topk_clear_k", &all_ok);
         e->pso_dsa_topk_hist_hi    = make_pso(dev, lib, @"dsa_topk_hist_hi_k", &all_ok);
         e->pso_dsa_topk_find_hi    = make_pso(dev, lib, @"dsa_topk_find_hi_k", &all_ok);
@@ -574,9 +642,7 @@ int mist_metal_init_ex(int prefer_metal4) {
         e->pso_rms_norm_batch      = make_pso(dev, lib, @"rms_norm_batch_k", &all_ok);
         e->pso_layer_norm_batch    = make_pso(dev, lib, @"layer_norm_batch_k", &all_ok);
         e->pso_gdp_conv1d_batch    = make_pso(dev, lib, @"gdp_conv1d_batch_k", &all_ok);
-        e->pso_gdp_recurrent_batch = make_pso(dev, lib, @"gdp_recurrent_batch_k", &all_ok);
-        e->pso_gdp_recurrent_batch_split = make_pso(dev, lib, @"gdp_recurrent_batch_split_k", &all_ok);
-        e->pso_gdp_out_norm_batch = make_pso(dev, lib, @"gdp_out_norm_batch_k", &all_ok);
+        mist_compile_model_psos(e, 24u, 16u, 4u, &all_ok);
         e->pso_copy_f32            = make_pso(dev, lib, @"copy_f32_k", &all_ok);
         e->pso_moe_gather          = make_pso(dev, lib, @"moe_gather_k", &all_ok);
         e->pso_moe_scatter_accum   = make_pso(dev, lib, @"moe_scatter_accum_k", &all_ok);
@@ -1046,7 +1112,7 @@ void mist_mtl_enc_gdp_recurrent(void *ssm, void *q_conv, size_t q_off, void *k_c
     mist_enc_buf(out_all,   0,         10);
     mist_enc_bytes(&eps,       4, 11);
     mist_enc_bytes(&lower_bnd, 4, 12);
-    mist_enc_dispatch(MTLSizeMake(24, 1, 1), MTLSizeMake(256, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(g_eng->gdp_heads, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 void mist_mtl_enc_dsa_mqa(void *Q, void *kv_pages, void *sel_idx, void *cold_kv, void *out,
@@ -1059,7 +1125,7 @@ void mist_mtl_enc_dsa_mqa(void *Q, void *kv_pages, void *sel_idx, void *cold_kv,
     mist_enc_bytes(&n_act,   4, 4);
     mist_enc_bytes(&use_sel, 4, 5);
     mist_enc_buf(cold_kv ? cold_kv : Q, 0, 6);
-    mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(1, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 }
 
 void mist_mtl_enc_dsa_mqa_split(void *Q, void *kv_pages, void *sel_idx, void *cold_kv,
@@ -1076,7 +1142,7 @@ void mist_mtl_enc_dsa_mqa_split(void *Q, void *kv_pages, void *sel_idx, void *co
     mist_enc_bytes(&use_sel,  4, 7);
     mist_enc_bytes(&n_splits, 4, 8);
     mist_enc_buf(cold_kv ? cold_kv : Q, 0, 9);
-    mist_enc_dispatch(MTLSizeMake(n_splits, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(n_splits, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 
     mist_enc_begin(g_eng->pso_dsa_mqa_merge);
     mist_enc_buf(part_o, 0, 0);
@@ -1084,7 +1150,7 @@ void mist_mtl_enc_dsa_mqa_split(void *Q, void *kv_pages, void *sel_idx, void *co
     mist_enc_buf(part_l, 0, 2);
     mist_enc_buf(out,    0, 3);
     mist_enc_bytes(&n_splits, 4, 4);
-    mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(1, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 }
 
 void mist_mtl_enc_dsa_mqa_batch(void *Q, void *kv_pages, void *sel_idx, void *cold_kv, void *out,
@@ -1097,7 +1163,7 @@ void mist_mtl_enc_dsa_mqa_batch(void *Q, void *kv_pages, void *sel_idx, void *co
     mist_enc_bytes(&base_pos, 4, 4);
     mist_enc_bytes(&topk,     4, 5);
     if (cold_kv != NULL) mist_enc_buf(cold_kv, 0, 6);
-    mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(T, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 }
 
 void mist_mtl_enc_dsa_mqa_batch_off(void *Q, size_t q_off, void *kv_pages,
@@ -1112,7 +1178,7 @@ void mist_mtl_enc_dsa_mqa_batch_off(void *Q, size_t q_off, void *kv_pages,
     mist_enc_bytes(&base_pos, 4, 4);
     mist_enc_bytes(&topk,     4, 5);
     if (cold_kv != NULL) mist_enc_buf(cold_kv, 0, 6);
-    mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(T, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 }
 
 void mist_mtl_enc_cast_f32_to_bf16(void *src, size_t src_off, void *dst, size_t dst_off, uint32_t n) {
@@ -1133,7 +1199,7 @@ void mist_mtl_enc_dsa_mqa_bf16(void *Q, void *kv_pages, void *sel_idx, void *col
     mist_enc_bytes(&n_act,   4, 4);
     mist_enc_bytes(&use_sel, 4, 5);
     mist_enc_buf(cold_kv ? cold_kv : Q, 0, 6);
-    mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(1, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 }
 
 void mist_mtl_enc_dsa_mqa_split_bf16(void *Q, void *kv_pages, void *sel_idx, void *cold_kv,
@@ -1150,7 +1216,7 @@ void mist_mtl_enc_dsa_mqa_split_bf16(void *Q, void *kv_pages, void *sel_idx, voi
     mist_enc_bytes(&use_sel,  4, 7);
     mist_enc_bytes(&n_splits, 4, 8);
     mist_enc_buf(cold_kv ? cold_kv : Q, 0, 9);
-    mist_enc_dispatch(MTLSizeMake(n_splits, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(n_splits, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 
     mist_enc_begin(g_eng->pso_dsa_mqa_merge);
     mist_enc_buf(part_o, 0, 0);
@@ -1158,7 +1224,7 @@ void mist_mtl_enc_dsa_mqa_split_bf16(void *Q, void *kv_pages, void *sel_idx, voi
     mist_enc_buf(part_l, 0, 2);
     mist_enc_buf(out,    0, 3);
     mist_enc_bytes(&n_splits, 4, 4);
-    mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(1, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 }
 
 void mist_mtl_enc_dsa_mqa_batch_bf16(void *Q, void *kv_pages, void *sel_idx, void *cold_kv, void *out,
@@ -1171,7 +1237,7 @@ void mist_mtl_enc_dsa_mqa_batch_bf16(void *Q, void *kv_pages, void *sel_idx, voi
     mist_enc_bytes(&base_pos, 4, 4);
     mist_enc_bytes(&topk,     4, 5);
     if (cold_kv != NULL) mist_enc_buf(cold_kv, 0, 6);
-    mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(T, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 }
 
 void mist_mtl_enc_dsa_mqa_batch_bf16_off(void *Q, size_t q_off, void *kv_pages,
@@ -1186,7 +1252,7 @@ void mist_mtl_enc_dsa_mqa_batch_bf16_off(void *Q, size_t q_off, void *kv_pages,
     mist_enc_bytes(&base_pos, 4, 4);
     mist_enc_bytes(&topk,     4, 5);
     if (cold_kv != NULL) mist_enc_buf(cold_kv, 0, 6);
-    mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(T, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
 }
 
 void mist_mtl_enc_dsa_indexer(void *idx_q, void *idx_w, void *kv_pages, void *scores, uint32_t N_kv) {
@@ -1710,7 +1776,7 @@ void mist_mtl_enc_gdp_recurrent_batch(void *ssm, void *q_conv, void *k_conv, voi
     mist_enc_bytes(&eps,          4, 15);
     mist_enc_bytes(&lower_bnd,    4, 16);
     mist_enc_bytes(&save_snaps,   4, 17);
-    mist_enc_dispatch(MTLSizeMake(24, 1, 1), MTLSizeMake(256, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(g_eng->gdp_heads, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 void mist_mtl_enc_gdp_recurrent_batch_split(void *ssm, void *q_conv, void *k_conv, void *v_conv,
@@ -1739,7 +1805,7 @@ void mist_mtl_enc_gdp_recurrent_batch_split(void *ssm, void *q_conv, void *k_con
     mist_enc_bytes(&lower_bnd,    4, 16);
     uint32_t zero_snaps = 0u;
     mist_enc_bytes(&zero_snaps,   4, 17);
-    mist_enc_dispatch(MTLSizeMake(24, 4, 1), MTLSizeMake(256, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(g_eng->gdp_heads, 4, 1), MTLSizeMake(256, 1, 1));
 }
 
 void mist_mtl_enc_gdp_out_norm_batch(void *out_all, void *o_norm, uint32_t T, float eps) {

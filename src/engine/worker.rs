@@ -54,6 +54,20 @@ pub(super) fn run_engine_worker(
 
         let t_load = Instant::now();
         let params = MistralParams::from_dir(&model_dir)?;
+        if use_metal
+            && !metal::configure_model_shapes(
+                params.gdp.n_qk_heads as u32,
+                params.n_heads as u32,
+                params.dsa.n_heads as u32,
+            )
+        {
+            bail!(
+                "failed to configure Metal 3 kernels for model shapes (gdp_heads={}, n_heads={}, dsa_idx_heads={})",
+                params.gdp.n_qk_heads,
+                params.n_heads,
+                params.dsa.n_heads
+            );
+        }
         let store = SafetensorsStore::open(&model_dir, LoadMode::RamFNoCache)?;
         let blocks_spec = params.parse_blocks()?;
 
@@ -71,13 +85,19 @@ pub(super) fn run_engine_worker(
             .map(|b| b.ffn_layer_idx.unwrap())
             .collect();
         let total_experts = moe_layer_indices.len() * params.moe.num_experts;
+        let expert_size_bytes = crate::weights::routed_expert_byte_size(
+            params.moe.expert_latent_dim,
+            params.moe.expert_hidden_dim,
+        );
 
         let has_mtp = store.has_tensor("mtp_linear.weight");
+        let force_mtp = std::env::var("MIST_FORCE_MTP").as_deref() == Ok("1");
+        let disable_mtp = std::env::var("MIST_NO_MTP").as_deref() == Ok("1");
         // Empirically winning defaults: Metal -> MTP-3 + FR-Spec-32K; CPU -> Screened LM-Head
-        let use_speculative = use_metal && has_mtp;
+        let mut use_speculative = use_metal && has_mtp && !disable_mtp;
         let use_screened_lm_head = !use_metal;
 
-        let mut trunk_bytes_est =
+        let mut base_trunk_bytes_est =
             NemoChonkModel::<AnyExpertStore<'_>>::estimate_trunk_bytes(&params, &blocks_spec);
         if std::env::var("MIST_FULL_EMBEDDINGS").is_err() {
             let emb_raw = (params.vocab_size as u64) * (params.dim as u64) * 2;
@@ -85,14 +105,11 @@ pub(super) fn run_engine_worker(
                 params.vocab_size,
                 params.dim,
             );
-            trunk_bytes_est = trunk_bytes_est.saturating_sub(emb_raw.saturating_sub(emb_tiered));
-        }
-        if use_speculative {
-            trunk_bytes_est +=
-                NemoChonkModel::<AnyExpertStore<'_>>::estimate_mtp_bytes(&params, n_gdp, use_metal);
+            base_trunk_bytes_est =
+                base_trunk_bytes_est.saturating_sub(emb_raw.saturating_sub(emb_tiered));
         }
         if use_screened_lm_head {
-            trunk_bytes_est += (params.vocab_size as u64) * (params.dim as u64 + 12);
+            base_trunk_bytes_est += (params.vocab_size as u64) * (params.dim as u64 + 12);
         }
         let state_bytes_est = ModelState::estimated_bytes(&params, n_gdp, n_dsa, 2048);
 
@@ -101,6 +118,34 @@ pub(super) fn run_engine_worker(
         let headroom_bytes = cfg
             .headroom_bytes
             .unwrap_or_else(|| detect_auto_headroom_bytes(total_ram));
+
+        // Regime-driven MTP policy: in the Deep-NVMe-Streaming regime (<15% main expert residency
+        // where MTP would steal >25% of the expert cache, e.g. Flash-422B on 64 GiB), auto-disable
+        // MTP-3 unless MIST_FORCE_MTP=1 is set. Zero effect on Nano-95B or 128-256+ GiB Macs.
+        let mtp_bytes_est = if use_speculative {
+            NemoChonkModel::<AnyExpertStore<'_>>::estimate_mtp_bytes(&params, n_gdp, use_metal)
+        } else {
+            0
+        };
+        if use_speculative && !force_mtp {
+            let ram_budget = total_ram.saturating_sub(headroom_bytes);
+            let main_exp_budget = ram_budget
+                .saturating_sub(base_trunk_bytes_est)
+                .saturating_sub(state_bytes_est.saturating_add(MemoryPlan::PROCESS_OVERHEAD_BYTES));
+            let full_pool = (total_experts as u64).saturating_mul(expert_size_bytes);
+            if full_pool > 0
+                && main_exp_budget.saturating_mul(100) < full_pool.saturating_mul(15)
+                && mtp_bytes_est.saturating_mul(4) > main_exp_budget
+            {
+                use_speculative = false;
+            }
+        }
+        let trunk_bytes_est = if use_speculative {
+            base_trunk_bytes_est + mtp_bytes_est
+        } else {
+            base_trunk_bytes_est
+        };
+
         let memory_plan = MemoryPlan::compute(
             total_ram,
             headroom_bytes,
@@ -114,7 +159,15 @@ pub(super) fn run_engine_worker(
         );
 
         let tokenizer = TekkenTokenizer::from_dir(&model_dir)?;
-        let blob_path = ExpertBlobFile::default_path(&store);
+        // Regime-driven 1-blob policy: experts >= 8 MiB (e.g. Flash-422B: 11.16 MiB/expert,
+        // 5.25 MiB weight tensors) already saturate Apple Silicon NVMe via direct 4-pread-shards
+        // without duplicating >200 GiB on disk. Nano-95B (3.19 MiB/expert) keeps the 1-blob cache.
+        let force_blob = std::env::var("MIST_FORCE_BLOB").as_deref() == Ok("1");
+        let blob_path = if expert_size_bytes >= 8 * 1024 * 1024 && !force_blob {
+            None
+        } else {
+            ExpertBlobFile::default_path(&store)
+        };
         let blob_file = if let Some(ref p) = blob_path {
             Some(ExpertBlobFile::open_or_build(
                 p,
@@ -243,6 +296,9 @@ pub(super) fn run_engine_worker(
             return;
         }
     };
+    // Return temporary staging arenas from parallel trunk weight loading (e.g. fused GDP
+    // projections) back to macOS so `phys_footprint` matches live allocations before serving.
+    MemoryManager::release_free_pages();
 
     let max_context = derive_max_context(
         &model.params,

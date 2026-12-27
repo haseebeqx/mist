@@ -462,18 +462,23 @@ fn huggingface_hub_cache_dirs() -> Vec<PathBuf> {
 }
 
 pub fn default_model_dir() -> Option<PathBuf> {
-    for hub_dir in huggingface_hub_cache_dirs() {
-        let snapshots = hub_dir
-            .join("models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots");
-        let Ok(entries) = fs::read_dir(snapshots) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.join("params.json").exists()
-                && p.join("consolidated.safetensors.index.json").exists()
-            {
-                return Some(p);
+    let preferred_repos = [
+        "models--mistralai--NemoChonk-Nano-95B-A7B-Preview",
+        "models--mistralai--NemoChonk-Flash-422B-A24B-Preview",
+    ];
+    for repo in preferred_repos {
+        for hub_dir in huggingface_hub_cache_dirs() {
+            let snapshots = hub_dir.join(repo).join("snapshots");
+            let Ok(entries) = fs::read_dir(snapshots) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.join("params.json").exists()
+                    && p.join("consolidated.safetensors.index.json").exists()
+                {
+                    return Some(p);
+                }
             }
         }
     }

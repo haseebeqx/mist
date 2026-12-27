@@ -10,6 +10,11 @@ extern "C" {
 
     pub(super) fn mist_metal_init() -> i32;
     pub(super) fn mist_metal_init_ex(prefer_metal4: i32) -> i32;
+    pub(super) fn mist_metal_configure_model(
+        gdp_heads: u32,
+        dsa_q_heads: u32,
+        dsa_idx_heads: u32,
+    ) -> i32;
     pub(super) fn mist_metal_is_metal4() -> i32;
     pub(super) fn mist_metal_supports_metal4() -> i32;
     pub(super) fn mist_metal_device_name(buf: *mut std::os::raw::c_char, max_len: usize);

@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/haseeb)
 
-Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI-compatible HTTP server for official unmodified MXFP4 Mistral models (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) on Apple Silicon.
+Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI-compatible HTTP server for official unmodified MXFP4 Mistral models (**`mistralai/NemoChonk-Nano-95B-A7B-Preview`** and **`mistralai/NemoChonk-Flash-422B-A24B-Preview`**) on Apple Silicon.
 
 `mist` ships as a single self-contained ~5.2 MiB native binary with embedded Metal Shading Language (MSL) kernels, zero Python/runtime dependencies, zero weight conversion, and full **1,048,576-token (1M)** context support on 32–128+ GiB Macs.
 
@@ -17,10 +17,10 @@ Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI-co
 ## Key Capabilities
 
 - **Zero-Conversion Lossless Execution:** Loads official `params.json`, `tekken.json`, and BF16 + MXFP4 `safetensors` directly with strict IEEE-754 GPU math (`fastMathEnabled = NO`) and pure F32 Metal KV caches by default (with optional `--kv-bf16` for 2× deeper in-RAM KV).
-- **Direct Metal 3 GPU Stack:** `MTLResidencySet`, `MTLFunctionConstantValues`, Steel-style `64×64` BF16 & `32×64` MXFP4 GEMM tiling, single-launch pointer-table indirect MoE gather, on-GPU Metal Gated DeltaProduct (GDP) prefill, batched GPU exact radix Top-K, Split-Tiered Super-Slab PagedAttention KV (`256`-token pages), and fused FlashSampling LM-head.
-- **Automatic RAM + NVMe MoE Streaming:** Live 16 KiB compressor-aware auto-headroom calibrated to `MTLDevice.recommendedMaxWorkingSetSize`, 1-blob APFS-aligned expert cache (`~/.cache/mist/experts_<fp>.blob`, built once automatically), zero-alloc UMA slab recycling, `F_NOCACHE` pread, and a live macOS memory-pressure watchdog.
-- **Up to 1M Context Window (`NoPE`):** Keeps the 32 $O(1)$-state GDP layers (`30.2 MiB` fixed) and compact Lightning Indexer keys (`idx_k`, F32) in unified memory while tiering cold DSA `K+V` pages to APFS NVMe (`MIST_KV_RAM_BUDGET`).
-- **Native MTP-3 Speculative Decoding:** `FR-Spec` Top-32K draft head + per-step confidence-gated `Bayes-SVIP` (`L-Exact` deterministic greedy and `L-Dist` exact residual rejection sampling).
+- **Direct Metal 3 GPU Stack:** `MTLResidencySet`, compile-time `MTLFunctionConstantValues` head specialization (`FC_GDP_HEADS`, `FC_DSA_Q_HEADS`, `FC_DSA_IDX_HEADS` — zero runtime overhead across Nano-95B `24/16/4` and Flash-422B `40/32/8`), Steel-style `64×64` BF16 & `32×64` MXFP4 GEMM tiling, single-launch pointer-table indirect MoE gather, on-GPU Metal Gated DeltaProduct (GDP) prefill, batched GPU exact radix Top-K, Split-Tiered Super-Slab PagedAttention KV (`256`-token pages), and fused FlashSampling LM-head.
+- **Automatic RAM + NVMe MoE Streaming:** Live 16 KiB compressor-aware auto-headroom calibrated to `MTLDevice.recommendedMaxWorkingSetSize`, regime-driven expert I/O (1-blob APFS-aligned expert cache `~/.cache/mist/experts_<fp>.blob` for `< 8 MiB` experts like Nano-95B; direct 4-pread-shards for `>= 8 MiB` experts like Flash-422B to saturate NVMe without duplicating `200+ GiB` on disk), zero-alloc UMA slab recycling, `F_NOCACHE` pread, and a live macOS memory-pressure watchdog.
+- **Up to 1M Context Window (`NoPE`):** Keeps all $O(1)$-state GDP layers (`30.2 MiB` on Nano-95B / `62.9 MiB` on Flash-422B) and compact Lightning Indexer keys (`idx_k`, F32) in unified memory while tiering cold DSA `K+V` pages to APFS NVMe (`MIST_KV_RAM_BUDGET`).
+- **Native MTP-3 Speculative Decoding:** Supports both shortcut-MoE MTP-3 (Nano-95B) and post-attention MTP-3 (Flash-422B) with `FR-Spec` Top-32K draft head, per-step confidence-gated `Bayes-SVIP` (`L-Exact` deterministic greedy and `L-Dist` exact residual rejection sampling), optional bounded MTP expert LRU (`MIST_MTP_EXPERT_BUDGET`), and automatic Deep-NVMe-Streaming disable when `<15%` expert residency makes RAM better spent on the main expert cache (override via `MIST_FORCE_MTP=1`).
 - **BLAKE3 Paged Radix Prefix Cache (`HiState v3`):** Automatic exact and branching partial-prefix reuse across turns and HTTP requests with bit-exact `SplitZip` F32 KV compression and bounded LRU disk quota.
 - **Multimodal Vision & Structured I/O:** On-demand Pixtral ViT vision tower (`3.11 GiB`, loaded on demand and freed immediately after image encoding so zero RAM is taken from MoE experts), native tool calling (`tools`/`tool_calls`), `reasoning_content` & `reasoning_effort`, JSON Schema (`response_format`), and Fill-In-The-Middle (FIM).
 - **Pure CPU Fallback:** `--cpu` runs on Apple Silicon P-cores (`SpinPool` NEON + Apple AMX) when GPU execution is not desired.
@@ -32,10 +32,17 @@ Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI-co
 | Requirement | Minimum | Recommended |
 | :--- | :--- | :--- |
 | **Hardware** | Apple Silicon Mac (`arm64` — M1/M2/M3/M4; M5 experimental/unverified) | M1/M2/M3/M4 Max or Ultra |
-| **Unified Memory** | **32 GiB** (full 1M context via split-tiered KV + NVMe MoE streaming) | **64 GiB+** (~83% MoE experts resident in RAM; 96–128+ GiB holds 100% in RAM) |
+| **Unified Memory** | **32 GiB** (Nano-95B, 1M ctx) / **64 GiB** (Flash-422B, Deep-NVMe streaming) | **64–128 GiB** (Nano-95B) / **128–256+ GiB** (Flash-422B) |
 | **OS** | macOS on Apple Silicon (Metal 3+) | macOS 15+ |
-| **Disk Space (APFS SSD)** | ~110 GiB free | ~150 GiB free (~60 GiB HF checkpoint + 46.2 GiB expert blob + prefix cache) |
+| **Disk Space (APFS SSD)** | ~110 GiB (Nano-95B) / ~260 GiB (Flash-422B, no 1-blob duplication) | ~150 GiB (Nano-95B) / ~300 GiB (Flash-422B) |
 | **Build Tools** *(source builds only)* | Xcode Command Line Tools (`xcode-select --install`) + Rust stable | — |
+
+### Supported Official MXFP4 Mistral Models
+
+| Model | Total / Active | Checkpoint | Architecture (`GDP` / `DSA` / `MoE`) | Expert Size | Default Storage & MTP on 64 GiB |
+| :--- | :---: | :---: | :--- | :---: | :--- |
+| **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** | 95B / 7B | `58.9 GiB` (4 shards) | 40 blocks: `32 GDP×24h`, `8 DSA×16Q/4idx`, `28 MoE×512`, `4 Dense` | `3.19 MiB` | 1-blob APFS (`46.2 GiB`) + `MTP-3+Bayes-SVIP` |
+| **`mistralai/NemoChonk-Flash-422B-A24B-Preview`** | 422B / 24B | `240.5 GiB` (13 shards) | 52 blocks: `40 GDP×40h`, `12 DSA×32Q/8idx`, `36 MoE×512`, `4 Dense` | `11.16 MiB` | Direct `4-pread-shards` (no 206 GiB copy) + auto `mtp=off` *(auto ON on 128+ GiB)* |
 
 ---
 
@@ -86,17 +93,21 @@ rm -rf ~/.cache/mist
 
 ---
 
-## Downloading the Model
+## Downloading a Model
 
-`mist` loads official unmodified MXFP4 Mistral checkpoints directly without GGUF/MLX conversion. Download `mistralai/NemoChonk-Nano-95B-A7B-Preview` (~60 GiB across 4 safetensors shards) using the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli):
+`mist` loads official unmodified MXFP4 Mistral checkpoints directly without GGUF/MLX conversion. Download either model using the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli):
 
 ```bash
+# NemoChonk-Nano-95B-A7B-Preview (~60 GiB across 4 safetensors shards)
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview
+
+# NemoChonk-Flash-422B-A24B-Preview (~241 GiB across 13 safetensors shards)
+hf download mistralai/NemoChonk-Flash-422B-A24B-Preview
 ```
 
-`mist` automatically discovers the checkpoint by checking `HF_HUB_CACHE`, `HF_HOME/hub`, and `~/.cache/huggingface/hub`. You can also pass an explicit local directory with `--model /path/to/checkpoint`.
+`mist` automatically discovers cached checkpoints under `HF_HUB_CACHE`, `HF_HOME/hub`, and `~/.cache/huggingface/hub` (preferring Nano-95B if both are installed, falling back to Flash-422B). Pass `--model /path/to/snapshot` to select an explicit checkpoint explicitly.
 
-> **First-run note:** On your very first launch with a new checkpoint, `mist` builds a one-time 16 KiB APFS-aligned contiguous expert blob at `~/.cache/mist/experts_<fingerprint>.blob` (`46.2 GiB`) so subsequent startups take **< 1 second** and NVMe misses stream with single direct `pread` calls.
+> **First-run note:** For Nano-95B (`3.19 MiB`/expert), `mist` builds a one-time 16 KiB APFS-aligned expert blob at `~/.cache/mist/experts_<fingerprint>.blob` (`46.2 GiB`) so subsequent startups take **< 1 second**. For Flash-422B (`11.16 MiB`/expert), `mist` automatically streams directly from the official safetensors shards (`4-pread-shards`), saturating Apple Silicon NVMe without duplicating `206 GiB` on disk (`MIST_FORCE_BLOB=1` overrides).
 
 ---
 
@@ -259,6 +270,16 @@ Reusing a shared 3,072-token document prefix across requests (`3,796` total prom
 | **Cold Prefix** | `0 / 3,800` | 12.8 s | 1.0× | 24.0 tok/s | 80.5% |
 | **Warm `HiState v3` Hit** | **`3,072 / 3,796`** | **2.72 s** | **4.7× faster TTFT** | 23.1 tok/s | 99.2% |
 
+### `NemoChonk-Flash-422B-A24B-Preview` on M1 Max (64 GiB)
+
+`mist` runs the full unmodified `240.5 GiB` 422B-A24B checkpoint directly on a 64 GiB M1 Max (`27.93 GiB` trunk + `18.68 GiB` MoE expert cache = `9.3%` of `18,432` routed experts, direct `4-pread-shards`, zero 206 GiB blob copy) with **0% regression** on Nano-95B (`20.99 tok/s` `DEC-128`, `278.3 tok/s` `PF-4.65K`, `L-Exact`):
+
+| Workload / Mode | Config | Throughput | MTP-3 Accept | Expert RAM Hit | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Default Decode (`DEC-128`)** | Metal 3 · `temp=0.0` · auto `mtp=off` | **2.31–3.29 tok/s** | — | 93.4% | `3.29 tok/s` cool SSD; `2.31 tok/s` sustained warm SSD |
+| **Forced MTP-3 (`DEC-32`)** | `MIST_FORCE_MTP=1 MIST_MTP_EXPERT_BUDGET=1G` | **1.94–3.17 tok/s** | **84.7–100%** | 76.1–89.0% | Post-attention MTP-3 (`L-Exact`); auto-enabled on 128–256+ GiB Macs |
+| **Long Prefill (`PF-3K`, `3,008 tok`)** | Metal 3 · Multi-TG `32Q` DSA · `4-pread-shards` | **45.61 tok/s** | — | — | Sustains **`5.25 GiB/s`** direct NVMe (~96% M1 Max SSD peak) |
+
 ### Apple Silicon Memory Tier Scaling
 
 `mist` auto-calibrates headroom and split-tiered KV budgets (`idx_k` always in UMA RAM, cold `K+V` pages spilled to APFS NVMe on 32–64 GiB Macs) so the full **1,048,576-token** context window works across all Apple Silicon RAM tiers:
@@ -301,6 +322,9 @@ Reusing a shared 3,072-token document prefix across requests (`3,796` total prom
 | `MIST_PREFILL_CHUNK` | `auto` | Override prefill chunk size (default up to `8192` on Metal, `256` on CPU) |
 | `MIST_FULL_EMBEDDINGS` | Unset | Keep full uncompressed BF16 token embedding table in RAM instead of tiered hot embeddings |
 | `MIST_METAL_BUF_CACHE_MB` | `auto` | Cap for recycled Metal scratch buffers (MiB) |
+| `MIST_FORCE_MTP` / `MIST_NO_MTP` | `auto` | Force MTP-3 speculative decoding on (`MIST_FORCE_MTP=1`) or off (`MIST_NO_MTP=1`), overriding the `<15%` residency Deep-NVMe auto-policy |
+| `MIST_MTP_EXPERT_BUDGET` | Unset (all 512) | Cap resident MTP routed experts with an LRU budget (e.g. `1G`, `2G`), useful when forcing MTP-3 on 64 GiB Flash-422B |
+| `MIST_FORCE_BLOB` | Unset | Force building the 1-blob APFS expert cache even for `>= 8 MiB` experts (such as Flash-422B) |
 | `MIST_MEM_LOG` | Unset | Print detailed memory reservation & pressure watchdog logs to stderr when set |
 | `MIST_MEM_GUARD_MS` | `500` | Polling interval (ms) for background macOS memory-pressure watchdog |
 
@@ -331,7 +355,7 @@ Reusing a shared 3,072-token document prefix across requests (`3,796` total prom
 ## Development & Releases
 
 ```bash
-# Run the full unit and integration test suite (58 tests)
+# Run the full unit and integration test suite (59 tests)
 cargo test --release
 
 # Lint with zero warnings allowed

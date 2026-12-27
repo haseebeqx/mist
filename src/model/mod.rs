@@ -341,10 +341,15 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             + 2 * eh * dim)
             * bf16;
         let mtp_f32 = (7 * dim + 2 * id + ne + lat) * f32b;
-        let expert_bytes = crate::weights::routed_expert_byte_size(
+        let full_expert_bytes = crate::weights::routed_expert_byte_size(
             params.moe.expert_latent_dim,
             params.moe.expert_hidden_dim,
         ) * ne;
+        let expert_bytes = std::env::var("MIST_MTP_EXPERT_BUDGET")
+            .ok()
+            .and_then(|s| crate::weights::parse_byte_size(&s).ok())
+            .map(|cap| cap.min(full_expert_bytes))
+            .unwrap_or(full_expert_bytes);
 
         let metal_extra = if use_metal {
             let h = params.gdp.n_qk_heads as u64;

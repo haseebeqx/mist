@@ -629,9 +629,12 @@ impl<'a> LruExpertStore<'a> {
             };
             let mut mb = match recycled {
                 Some(b) => b,
-                None => MtlBuf::alloc(total_slab).with_context(|| {
-                    format!("expert Metal slab alloc failed ({total_slab} bytes)")
-                })?,
+                None => {
+                    let _transient = memory::reserve_transient(total_slab as u64, "expert read")?;
+                    MtlBuf::alloc(total_slab).with_context(|| {
+                        format!("expert Metal slab alloc failed ({total_slab} bytes)")
+                    })?
+                }
             };
             {
                 let dst = mb.as_bytes_mut();
@@ -705,13 +708,19 @@ impl<'a> LruExpertStore<'a> {
                 };
                 let mut mb = match recycled {
                     Some(b) => b,
-                    None => MtlBuf::alloc(total_w).with_context(|| {
-                        format!("expert Metal weight alloc failed ({total_w} bytes)")
-                    })?,
+                    None => {
+                        let _transient =
+                            memory::reserve_transient(total_w as u64, "expert weight read")?;
+                        MtlBuf::alloc(total_w).with_context(|| {
+                            format!("expert Metal weight alloc failed ({total_w} bytes)")
+                        })?
+                    }
                 };
                 mb.as_bytes_mut()[..total_w].copy_from_slice(&scratch[..total_w]);
                 WeightStorage::Metal(mb)
             } else {
+                let _transient =
+                    memory::reserve_transient(total_w as u64, "expert weight read")?;
                 let mut v = try_zeroed_bytes(total_w, "expert weight read")?;
                 v.copy_from_slice(&scratch[..total_w]);
                 WeightStorage::Cpu(v)
@@ -729,9 +738,13 @@ impl<'a> LruExpertStore<'a> {
                 };
                 let mut mb = match recycled {
                     Some(b) => b,
-                    None => MtlBuf::alloc(total_w).with_context(|| {
-                        format!("expert Metal weight alloc failed ({total_w} bytes)")
-                    })?,
+                    None => {
+                        let _transient =
+                            memory::reserve_transient(total_w as u64, "expert weight read")?;
+                        MtlBuf::alloc(total_w).with_context(|| {
+                            format!("expert Metal weight alloc failed ({total_w} bytes)")
+                        })?
+                    }
                 };
                 let dst = mb.as_bytes_mut();
                 self.store
@@ -743,6 +756,8 @@ impl<'a> LruExpertStore<'a> {
                 )?;
                 WeightStorage::Metal(mb)
             } else {
+                let _transient =
+                    memory::reserve_transient(total_w as u64, "expert weight read")?;
                 let mut v = try_zeroed_bytes(total_w, "expert weight read")?;
                 self.store
                     .read_range_into(loc.w1.w_shard, loc.w1.w_start, &mut v[..w1_w_len])?;
@@ -869,7 +884,7 @@ impl<'a> LruExpertStore<'a> {
                 break;
             }
         }
-        if lvl > 0 || m.resident_bytes <= m.budget_bytes {
+        if lvl > 0 {
             self.trim_slab_pool(8);
         }
         evicted
@@ -1122,7 +1137,6 @@ impl<'a> ExpertStore for LruExpertStore<'a> {
                             return Ok(Arc::clone(existing));
                         }
                     }
-                    let _transient = memory::reserve_transient(byte_len, "expert read")?;
                     let (blob, _) = self.read_expert_blob(key, loc)?;
                     self.ssd_reads.fetch_add(1, Ordering::Relaxed);
                     self.prefetches.fetch_add(1, Ordering::Relaxed);
@@ -1164,14 +1178,11 @@ impl<'a> ExpertStore for LruExpertStore<'a> {
             let key = moe_idx * self.num_experts + eid;
             let loc = &self.locs[key];
             if self.budget_bytes >= loc.weights_byte_len() {
-                if let Ok(_transient) = memory::reserve_transient(loc.byte_len(), "expert prefetch")
-                {
-                    if let Ok((blob, _)) = self.read_expert_blob(key, loc) {
-                        self.ssd_reads.fetch_add(1, Ordering::Relaxed);
-                        self.bytes_ssd_read
-                            .fetch_add(loc.byte_len(), Ordering::Relaxed);
-                        let _ = self.insert_into_cache(moe_idx, eid, blob);
-                    }
+                if let Ok((blob, _)) = self.read_expert_blob(key, loc) {
+                    self.ssd_reads.fetch_add(1, Ordering::Relaxed);
+                    self.bytes_ssd_read
+                        .fetch_add(loc.byte_len(), Ordering::Relaxed);
+                    let _ = self.insert_into_cache(moe_idx, eid, blob);
                 }
             }
             return;
@@ -1184,14 +1195,11 @@ impl<'a> ExpertStore for LruExpertStore<'a> {
                 if self.budget_bytes < loc.weights_byte_len() {
                     return;
                 }
-                if let Ok(_transient) = memory::reserve_transient(loc.byte_len(), "expert prefetch")
-                {
-                    if let Ok((blob, _)) = self.read_expert_blob(key, loc) {
-                        self.ssd_reads.fetch_add(1, Ordering::Relaxed);
-                        self.bytes_ssd_read
-                            .fetch_add(loc.byte_len(), Ordering::Relaxed);
-                        let _ = self.insert_into_cache(moe_idx, eid, blob);
-                    }
+                if let Ok((blob, _)) = self.read_expert_blob(key, loc) {
+                    self.ssd_reads.fetch_add(1, Ordering::Relaxed);
+                    self.bytes_ssd_read
+                        .fetch_add(loc.byte_len(), Ordering::Relaxed);
+                    let _ = self.insert_into_cache(moe_idx, eid, blob);
                 }
             });
         });
@@ -1226,7 +1234,6 @@ impl<'a> ExpertStore for LruExpertStore<'a> {
 
         // Zero-cache mode: stream directly from SSD without retaining.
         if self.budget_bytes < loc.weights_byte_len() {
-            let _transient = memory::reserve_transient(byte_len, "expert read")?;
             let (blob, miss_raw) = self.read_expert_blob(key, loc)?;
             self.ssd_reads.fetch_add(1, Ordering::Relaxed);
             self.bytes_ssd_read.fetch_add(byte_len, Ordering::Relaxed);
@@ -1239,7 +1246,6 @@ impl<'a> ExpertStore for LruExpertStore<'a> {
         }
 
         // Lock-free parallel SSD pread!
-        let _transient = memory::reserve_transient(byte_len, "expert read")?;
         let (blob, miss_raw) = self.read_expert_blob(key, loc)?;
         self.ssd_reads.fetch_add(1, Ordering::Relaxed);
         self.bytes_ssd_read.fetch_add(byte_len, Ordering::Relaxed);

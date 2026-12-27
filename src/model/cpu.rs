@@ -605,14 +605,15 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             };
             let chunk = n_act.div_ceil(n_splits);
             let q_ref = &sc.dsa_q;
-            let partials: Vec<(Vec<f32>, [f32; 16], [f32; 16])> = (0..n_splits)
+            let partials: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_splits)
                 .into_par_iter()
-                .map(|sp| -> Result<(Vec<f32>, [f32; 16], [f32; 16])> {
+                .map(|sp| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
                     let is = (sp * chunk).min(n_act);
                     let ie = (is + chunk).min(n_act);
                     let mut o = memory::try_vec(n_heads * head_dim, 0.0f32, "CPU DSA split out")?;
-                    let mut m = [f32::NEG_INFINITY; 16];
-                    let mut l = [0.0f32; 16];
+                    let mut m =
+                        memory::try_vec(n_heads, f32::NEG_INFINITY, "CPU DSA split max")?;
+                    let mut l = memory::try_vec(n_heads, 0.0f32, "CPU DSA split denom")?;
                     let mut kt_tmp = memory::try_vec(head_dim, 0.0f32, "CPU DSA split k temp")?;
                     let mut vt_tmp = memory::try_vec(head_dim, 0.0f32, "CPU DSA split v temp")?;
                     for i in is..ie {

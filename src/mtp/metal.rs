@@ -413,383 +413,756 @@ impl<'a> MtpHead<'a> {
                 tok_embeddings.lookup_f32(tok_in as usize, mtp_sc.emb.as_f32_mut())?;
             }
 
-            // 2. CB 1: RMSNorm+Concat -> mtp_linear -> shortcut_pre_norm -> router gate!
-            {
+            let (top_ids, topk, misses) = if self.shortcut_moe {
+                // 2. CB 1 (Shortcut MoE, e.g. Nano-95B): RMSNorm+Concat -> mtp_linear -> shortcut_pre_norm -> router gate!
+                {
+                    let mtp_sc = m.mtp.as_ref().unwrap();
+                    unsafe {
+                        mist_mtl_begin_batch();
+                        mist_mtl_enc_rms_norm_concat(
+                            mtp_sc.emb.raw(),
+                            mtp_sc.h_prev.raw(),
+                            self.m_norm_e.as_ref().unwrap().raw(),
+                            self.m_norm_h.as_ref().unwrap().raw(),
+                            mtp_sc.cat.raw(),
+                            eps,
+                            dim,
+                            e_first,
+                            1,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.mtp_linear.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.cat.raw(),
+                            0,
+                            mtp_sc.x.raw(),
+                            0,
+                            dim,
+                            2 * dim,
+                        );
+                        mist_mtl_enc_rms_norm(
+                            mtp_sc.x.raw(),
+                            self.m_shortcut_pre_norm.as_ref().unwrap().raw(),
+                            mtp_sc.shortcut.raw(),
+                            eps,
+                            dim,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.gate.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.shortcut.raw(),
+                            0,
+                            m.sc.router_logits.raw(),
+                            0,
+                            ne,
+                            dim,
+                        );
+                        mist_mtl_commit_and_wait();
+                    }
+                }
+
+                // 3. Top-10 router selection (512 floats, ~2 us) + detect cold MTP experts!
+                let (top_ids, weights, topk) =
+                    self.select_moe_topk(p, m.sc.router_logits.as_f32());
+                m.sc.exp_weights.as_f32_mut()[..topk].copy_from_slice(&weights[..topk]);
+                let misses: Vec<usize> = top_ids[..topk]
+                    .iter()
+                    .copied()
+                    .filter(|&eid| !self.experts.is_cached(eid))
+                    .collect();
+
+                // 4. CB 2: DSA attention + down_proj(shortcut) + shared expert
                 let mtp_sc = m.mtp.as_ref().unwrap();
+                let pos_idx = m.mtp_dsa.len;
+                let is_bf16 = m.mtp_dsa.kv_bf16;
+                let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos_idx);
                 unsafe {
                     mist_mtl_begin_batch();
-                    mist_mtl_enc_rms_norm_concat(
-                        mtp_sc.emb.raw(),
-                        mtp_sc.h_prev.raw(),
-                        self.m_norm_e.as_ref().unwrap().raw(),
-                        self.m_norm_h.as_ref().unwrap().raw(),
-                        mtp_sc.cat.raw(),
-                        eps,
-                        dim,
-                        e_first,
-                        1,
-                    );
-                    mist_mtl_enc_bf16_gemv(
-                        self.mtp_linear.mtl().unwrap().raw(),
-                        0,
-                        mtp_sc.cat.raw(),
-                        0,
-                        mtp_sc.x.raw(),
-                        0,
-                        dim,
-                        2 * dim,
-                    );
                     mist_mtl_enc_rms_norm(
                         mtp_sc.x.raw(),
-                        self.m_shortcut_pre_norm.as_ref().unwrap().raw(),
-                        mtp_sc.shortcut.raw(),
+                        self.m_attn_norm.as_ref().unwrap().raw(),
+                        mtp_sc.attn_in.raw(),
                         eps,
                         dim,
                     );
                     mist_mtl_enc_bf16_gemv(
-                        self.gate.mtl().unwrap().raw(),
-                        0,
-                        mtp_sc.shortcut.raw(),
-                        0,
-                        m.sc.router_logits.raw(),
-                        0,
-                        ne,
-                        dim,
-                    );
-                    mist_mtl_commit_and_wait();
-                }
-            }
-
-            // 3. Top-10 router selection (512 floats, ~2 us) + detect cold MTP experts!
-            let (top_ids, weights, topk) = self.select_moe_topk(p, m.sc.router_logits.as_f32());
-            m.sc.exp_weights.as_f32_mut()[..topk].copy_from_slice(&weights[..topk]);
-            let misses: Vec<usize> = top_ids[..topk]
-                .iter()
-                .copied()
-                .filter(|&eid| !self.experts.is_cached(eid))
-                .collect();
-
-            // 4. CB 2: DSA attention + down_proj + shared expert -> async flush if misses ->
-            //    concurrent 10x MXFP4 experts -> MoE merge -> mtp_norm -> FlashSampling LM-head!
-            let mtp_sc = m.mtp.as_ref().unwrap();
-            let pos_idx = m.mtp_dsa.len;
-            let is_bf16 = m.mtp_dsa.kv_bf16;
-            let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos_idx);
-            unsafe {
-                mist_mtl_begin_batch();
-                mist_mtl_enc_rms_norm(
-                    mtp_sc.x.raw(),
-                    self.m_attn_norm.as_ref().unwrap().raw(),
-                    mtp_sc.attn_in.raw(),
-                    eps,
-                    dim,
-                );
-                mist_mtl_enc_bf16_gemv(
-                    self.wq.mtl().unwrap().raw(),
-                    0,
-                    mtp_sc.attn_in.raw(),
-                    0,
-                    m.sc.dsa_q.raw(),
-                    0,
-                    (p.n_heads * hd) as u32,
-                    dim,
-                );
-                if is_bf16 {
-                    mist_mtl_enc_bf16_gemv(
-                        self.wk.mtl().unwrap().raw(),
+                        self.wq.mtl().unwrap().raw(),
                         0,
                         mtp_sc.attn_in.raw(),
                         0,
-                        m.sc.dsa_k.raw(),
+                        m.sc.dsa_q.raw(),
                         0,
-                        hd as u32,
+                        (p.n_heads * hd) as u32,
                         dim,
                     );
-                    mist_mtl_enc_cast_f32_to_bf16(
-                        m.sc.dsa_k.raw(),
-                        0,
-                        kv_raw,
-                        k_off,
-                        hd as u32,
-                    );
+                    if is_bf16 {
+                        mist_mtl_enc_bf16_gemv(
+                            self.wk.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            m.sc.dsa_k.raw(),
+                            0,
+                            hd as u32,
+                            dim,
+                        );
+                        mist_mtl_enc_cast_f32_to_bf16(
+                            m.sc.dsa_k.raw(),
+                            0,
+                            kv_raw,
+                            k_off,
+                            hd as u32,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.wv.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            m.sc.dsa_v.raw(),
+                            0,
+                            hd as u32,
+                            dim,
+                        );
+                        mist_mtl_enc_cast_f32_to_bf16(
+                            m.sc.dsa_v.raw(),
+                            0,
+                            kv_raw,
+                            v_off,
+                            hd as u32,
+                        );
+                    } else {
+                        mist_mtl_enc_bf16_gemv(
+                            self.wk.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            kv_raw,
+                            k_off,
+                            hd as u32,
+                            dim,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.wv.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            kv_raw,
+                            v_off,
+                            hd as u32,
+                            dim,
+                        );
+                    }
                     mist_mtl_enc_bf16_gemv(
-                        self.wv.mtl().unwrap().raw(),
+                        self.idx_wk.mtl().unwrap().raw(),
                         0,
                         mtp_sc.attn_in.raw(),
                         0,
-                        m.sc.dsa_v.raw(),
+                        m.sc.dsa_idx_k_raw.raw(),
                         0,
-                        hd as u32,
+                        id as u32,
                         dim,
                     );
-                    mist_mtl_enc_cast_f32_to_bf16(
-                        m.sc.dsa_v.raw(),
-                        0,
-                        kv_raw,
-                        v_off,
-                        hd as u32,
-                    );
-                } else {
-                    mist_mtl_enc_bf16_gemv(
-                        self.wk.mtl().unwrap().raw(),
-                        0,
-                        mtp_sc.attn_in.raw(),
-                        0,
-                        kv_raw,
-                        k_off,
-                        hd as u32,
-                        dim,
-                    );
-                    mist_mtl_enc_bf16_gemv(
-                        self.wv.mtl().unwrap().raw(),
-                        0,
-                        mtp_sc.attn_in.raw(),
-                        0,
-                        kv_raw,
-                        v_off,
-                        hd as u32,
-                        dim,
+                    mist_mtl_enc_layer_norm(
+                        m.sc.dsa_idx_k_raw.raw(),
+                        self.m_idx_k_norm_w.as_ref().unwrap().raw(),
+                        self.m_idx_k_norm_b.as_ref().unwrap().raw(),
+                        ik_raw,
+                        ik_off,
+                        ieps,
+                        id as u32,
                     );
                 }
-                mist_mtl_enc_bf16_gemv(
-                    self.idx_wk.mtl().unwrap().raw(),
-                    0,
-                    mtp_sc.attn_in.raw(),
-                    0,
-                    m.sc.dsa_idx_k_raw.raw(),
-                    0,
-                    id as u32,
-                    dim,
-                );
-                mist_mtl_enc_layer_norm(
-                    m.sc.dsa_idx_k_raw.raw(),
-                    self.m_idx_k_norm_w.as_ref().unwrap().raw(),
-                    self.m_idx_k_norm_b.as_ref().unwrap().raw(),
-                    ik_raw,
-                    ik_off,
-                    ieps,
-                    id as u32,
-                );
-            }
-            m.mtp_dsa.len += 1;
-            let n_kv = m.mtp_dsa.len;
+                m.mtp_dsa.len += 1;
+                let n_kv = m.mtp_dsa.len;
 
-            if n_kv <= topk_dsa {
-                unsafe {
-                    if n_kv >= 256 {
-                        if is_bf16 {
-                            mist_mtl_enc_dsa_mqa_split_bf16(
+                if n_kv <= topk_dsa {
+                    unsafe {
+                        if n_kv >= 256 {
+                            if is_bf16 {
+                                mist_mtl_enc_dsa_mqa_split_bf16(
+                                    m.sc.dsa_q.raw(),
+                                    m.mtp_dsa.kv_page_table_raw(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    m.sc.dsa_part_o.raw(),
+                                    m.sc.dsa_part_m.raw(),
+                                    m.sc.dsa_part_l.raw(),
+                                    m.sc.dsa_attn_out.raw(),
+                                    n_kv as u32,
+                                    0,
+                                    8,
+                                );
+                            } else {
+                                mist_mtl_enc_dsa_mqa_split(
+                                    m.sc.dsa_q.raw(),
+                                    m.mtp_dsa.kv_page_table_raw(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    m.sc.dsa_part_o.raw(),
+                                    m.sc.dsa_part_m.raw(),
+                                    m.sc.dsa_part_l.raw(),
+                                    m.sc.dsa_attn_out.raw(),
+                                    n_kv as u32,
+                                    0,
+                                    8,
+                                );
+                            }
+                        } else if is_bf16 {
+                            mist_mtl_enc_dsa_mqa_bf16(
                                 m.sc.dsa_q.raw(),
                                 m.mtp_dsa.kv_page_table_raw(),
                                 std::ptr::null_mut(),
                                 std::ptr::null_mut(),
+                                m.sc.dsa_attn_out.raw(),
+                                n_kv as u32,
+                                0,
+                            );
+                        } else {
+                            mist_mtl_enc_dsa_mqa(
+                                m.sc.dsa_q.raw(),
+                                m.mtp_dsa.kv_page_table_raw(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                m.sc.dsa_attn_out.raw(),
+                                n_kv as u32,
+                                0,
+                            );
+                        }
+                        mist_mtl_enc_bf16_gemv(
+                            self.wo.mtl().unwrap().raw(),
+                            0,
+                            m.sc.dsa_attn_out.raw(),
+                            0,
+                            mtp_sc.dsa_out.raw(),
+                            0,
+                            dim,
+                            (p.n_heads * hd) as u32,
+                        );
+                    }
+                } else {
+                    if m.sc.dsa_scores.byte_len() < n_kv * 4 {
+                        let step_sz = 4096usize;
+                        let n_alloc = n_kv.div_ceil(step_sz) * step_sz;
+                        m.ensure_dsa_scores(n_alloc * 4)?;
+                    }
+                    let mtp_sc = m.mtp.as_ref().unwrap();
+                    unsafe {
+                        mist_mtl_enc_layer_norm(
+                            mtp_sc.attn_in.raw(),
+                            self.m_idx_q_norm_w.as_ref().unwrap().raw(),
+                            self.m_idx_q_norm_b.as_ref().unwrap().raw(),
+                            m.sc.dsa_idx_q_in.raw(),
+                            0,
+                            ieps,
+                            dim,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.idx_wq_b.mtl().unwrap().raw(),
+                            0,
+                            m.sc.dsa_idx_q_in.raw(),
+                            0,
+                            m.sc.dsa_idx_q.raw(),
+                            0,
+                            (ih * id) as u32,
+                            dim,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.idx_weights_proj.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            m.sc.dsa_idx_w.raw(),
+                            0,
+                            ih as u32,
+                            dim,
+                        );
+                        mist_mtl_enc_dsa_indexer(
+                            m.sc.dsa_idx_q.raw(),
+                            m.sc.dsa_idx_w.raw(),
+                            m.mtp_dsa.ik_page_table_raw(),
+                            m.sc.dsa_scores.raw(),
+                            n_kv as u32,
+                        );
+                        mist_mtl_enc_dsa_topk(
+                            m.sc.dsa_scores.raw(),
+                            0,
+                            m.sc.dsa_topk_scratch.raw(),
+                            m.sc.dsa_sel_idx.raw(),
+                            0,
+                            n_kv as u32,
+                            topk_dsa as u32,
+                        );
+                        let cold_kv = if m.mtp_dsa.has_spilled() {
+                            mist_mtl_commit_and_wait();
+                            let ptr = m
+                                .mtp_dsa
+                                .prepare_cold_kv_gather(
+                                    &mut m.sc.dsa_sel_idx.as_u32_mut()[..topk_dsa],
+                                    None,
+                                )?
+                                .unwrap_or(std::ptr::null_mut());
+                            mist_mtl_begin_batch();
+                            ptr
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        if is_bf16 {
+                            mist_mtl_enc_dsa_mqa_split_bf16(
+                                m.sc.dsa_q.raw(),
+                                m.mtp_dsa.kv_page_table_raw(),
+                                m.sc.dsa_sel_idx.raw(),
+                                cold_kv,
                                 m.sc.dsa_part_o.raw(),
                                 m.sc.dsa_part_m.raw(),
                                 m.sc.dsa_part_l.raw(),
                                 m.sc.dsa_attn_out.raw(),
-                                n_kv as u32,
-                                0,
+                                topk_dsa as u32,
+                                1,
                                 8,
                             );
                         } else {
                             mist_mtl_enc_dsa_mqa_split(
                                 m.sc.dsa_q.raw(),
                                 m.mtp_dsa.kv_page_table_raw(),
-                                std::ptr::null_mut(),
-                                std::ptr::null_mut(),
+                                m.sc.dsa_sel_idx.raw(),
+                                cold_kv,
                                 m.sc.dsa_part_o.raw(),
                                 m.sc.dsa_part_m.raw(),
                                 m.sc.dsa_part_l.raw(),
                                 m.sc.dsa_attn_out.raw(),
-                                n_kv as u32,
-                                0,
+                                topk_dsa as u32,
+                                1,
                                 8,
                             );
                         }
-                    } else if is_bf16 {
-                        mist_mtl_enc_dsa_mqa_bf16(
-                            m.sc.dsa_q.raw(),
-                            m.mtp_dsa.kv_page_table_raw(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            m.sc.dsa_attn_out.raw(),
-                            n_kv as u32,
+                        mist_mtl_enc_bf16_gemv(
+                            self.wo.mtl().unwrap().raw(),
                             0,
-                        );
-                    } else {
-                        mist_mtl_enc_dsa_mqa(
-                            m.sc.dsa_q.raw(),
-                            m.mtp_dsa.kv_page_table_raw(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
                             m.sc.dsa_attn_out.raw(),
-                            n_kv as u32,
                             0,
+                            mtp_sc.dsa_out.raw(),
+                            0,
+                            dim,
+                            (p.n_heads * hd) as u32,
                         );
                     }
-                    mist_mtl_enc_bf16_gemv(
-                        self.wo.mtl().unwrap().raw(),
-                        0,
-                        m.sc.dsa_attn_out.raw(),
-                        0,
-                        mtp_sc.dsa_out.raw(),
-                        0,
-                        dim,
-                        (p.n_heads * hd) as u32,
-                    );
                 }
-            } else {
-                if m.sc.dsa_scores.byte_len() < n_kv * 4 {
-                    let step_sz = 4096usize;
-                    let n_alloc = n_kv.div_ceil(step_sz) * step_sz;
-                    m.ensure_dsa_scores(n_alloc * 4)?;
-                }
+
                 let mtp_sc = m.mtp.as_ref().unwrap();
                 unsafe {
-                    mist_mtl_enc_layer_norm(
-                        mtp_sc.attn_in.raw(),
-                        self.m_idx_q_norm_w.as_ref().unwrap().raw(),
-                        self.m_idx_q_norm_b.as_ref().unwrap().raw(),
-                        m.sc.dsa_idx_q_in.raw(),
-                        0,
-                        ieps,
+                    // Residual x += dsa_out, FFN norm, down_proj(shortcut), and shared expert!
+                    mist_mtl_enc_vec_add(mtp_sc.x.raw(), mtp_sc.dsa_out.raw(), mtp_sc.x.raw(), dim);
+                    mist_mtl_enc_rms_norm(
+                        mtp_sc.x.raw(),
+                        self.m_ffn_norm.as_ref().unwrap().raw(),
+                        mtp_sc.ffn_in.raw(),
+                        eps,
                         dim,
                     );
                     mist_mtl_enc_bf16_gemv(
-                        self.idx_wq_b.mtl().unwrap().raw(),
+                        self.down_proj.mtl().unwrap().raw(),
                         0,
-                        m.sc.dsa_idx_q_in.raw(),
+                        mtp_sc.shortcut.raw(),
                         0,
-                        m.sc.dsa_idx_q.raw(),
+                        m.sc.latent_in.raw(),
                         0,
-                        (ih * id) as u32,
+                        lat,
                         dim,
                     );
                     mist_mtl_enc_bf16_gemv(
-                        self.idx_weights_proj.mtl().unwrap().raw(),
+                        self.shared_w1.mtl().unwrap().raw(),
                         0,
-                        mtp_sc.attn_in.raw(),
+                        mtp_sc.ffn_in.raw(),
                         0,
-                        m.sc.dsa_idx_w.raw(),
+                        m.sc.shared_hidden.raw(),
                         0,
-                        ih as u32,
+                        eh,
                         dim,
                     );
-                    mist_mtl_enc_dsa_indexer(
-                        m.sc.dsa_idx_q.raw(),
-                        m.sc.dsa_idx_w.raw(),
-                        m.mtp_dsa.ik_page_table_raw(),
-                        m.sc.dsa_scores.raw(),
-                        n_kv as u32,
-                    );
-                    mist_mtl_enc_dsa_topk(
-                        m.sc.dsa_scores.raw(),
-                        0,
-                        m.sc.dsa_topk_scratch.raw(),
-                        m.sc.dsa_sel_idx.raw(),
-                        0,
-                        n_kv as u32,
-                        topk_dsa as u32,
-                    );
-                    let cold_kv = if m.mtp_dsa.has_spilled() {
-                        mist_mtl_commit_and_wait();
-                        let ptr = m
-                            .mtp_dsa
-                            .prepare_cold_kv_gather(
-                                &mut m.sc.dsa_sel_idx.as_u32_mut()[..topk_dsa],
-                                None,
-                            )?
-                            .unwrap_or(std::ptr::null_mut());
-                        mist_mtl_begin_batch();
-                        ptr
-                    } else {
-                        std::ptr::null_mut()
-                    };
-                    if is_bf16 {
-                        mist_mtl_enc_dsa_mqa_split_bf16(
-                            m.sc.dsa_q.raw(),
-                            m.mtp_dsa.kv_page_table_raw(),
-                            m.sc.dsa_sel_idx.raw(),
-                            cold_kv,
-                            m.sc.dsa_part_o.raw(),
-                            m.sc.dsa_part_m.raw(),
-                            m.sc.dsa_part_l.raw(),
-                            m.sc.dsa_attn_out.raw(),
-                            topk_dsa as u32,
-                            1,
-                            8,
-                        );
-                    } else {
-                        mist_mtl_enc_dsa_mqa_split(
-                            m.sc.dsa_q.raw(),
-                            m.mtp_dsa.kv_page_table_raw(),
-                            m.sc.dsa_sel_idx.raw(),
-                            cold_kv,
-                            m.sc.dsa_part_o.raw(),
-                            m.sc.dsa_part_m.raw(),
-                            m.sc.dsa_part_l.raw(),
-                            m.sc.dsa_attn_out.raw(),
-                            topk_dsa as u32,
-                            1,
-                            8,
-                        );
-                    }
+                    mist_mtl_enc_clamped_sq_relu(m.sc.shared_hidden.raw(), 0, eh, clamp);
                     mist_mtl_enc_bf16_gemv(
-                        self.wo.mtl().unwrap().raw(),
+                        self.shared_w2.mtl().unwrap().raw(),
                         0,
-                        m.sc.dsa_attn_out.raw(),
+                        m.sc.shared_hidden.raw(),
                         0,
-                        mtp_sc.dsa_out.raw(),
+                        m.sc.shared_out.raw(),
                         0,
                         dim,
-                        (p.n_heads * hd) as u32,
+                        eh,
                     );
                 }
-            }
+                (top_ids, topk, misses)
+            } else {
+                // Standard post-attention MTP MoE (e.g. Flash-422B: no shortcut_moe_pre_norm):
+                // CB 1: RMSNorm+Concat -> mtp_linear -> DSA attention -> x += dsa_out -> ffn_norm -> gate + down_proj + shared!
+                let pos_idx = m.mtp_dsa.len;
+                let is_bf16 = m.mtp_dsa.kv_bf16;
+                let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos_idx);
+                {
+                    let mtp_sc = m.mtp.as_ref().unwrap();
+                    unsafe {
+                        mist_mtl_begin_batch();
+                        mist_mtl_enc_rms_norm_concat(
+                            mtp_sc.emb.raw(),
+                            mtp_sc.h_prev.raw(),
+                            self.m_norm_e.as_ref().unwrap().raw(),
+                            self.m_norm_h.as_ref().unwrap().raw(),
+                            mtp_sc.cat.raw(),
+                            eps,
+                            dim,
+                            e_first,
+                            1,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.mtp_linear.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.cat.raw(),
+                            0,
+                            mtp_sc.x.raw(),
+                            0,
+                            dim,
+                            2 * dim,
+                        );
+                        mist_mtl_enc_rms_norm(
+                            mtp_sc.x.raw(),
+                            self.m_attn_norm.as_ref().unwrap().raw(),
+                            mtp_sc.attn_in.raw(),
+                            eps,
+                            dim,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.wq.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            m.sc.dsa_q.raw(),
+                            0,
+                            (p.n_heads * hd) as u32,
+                            dim,
+                        );
+                        if is_bf16 {
+                            mist_mtl_enc_bf16_gemv(
+                                self.wk.mtl().unwrap().raw(),
+                                0,
+                                mtp_sc.attn_in.raw(),
+                                0,
+                                m.sc.dsa_k.raw(),
+                                0,
+                                hd as u32,
+                                dim,
+                            );
+                            mist_mtl_enc_cast_f32_to_bf16(
+                                m.sc.dsa_k.raw(),
+                                0,
+                                kv_raw,
+                                k_off,
+                                hd as u32,
+                            );
+                            mist_mtl_enc_bf16_gemv(
+                                self.wv.mtl().unwrap().raw(),
+                                0,
+                                mtp_sc.attn_in.raw(),
+                                0,
+                                m.sc.dsa_v.raw(),
+                                0,
+                                hd as u32,
+                                dim,
+                            );
+                            mist_mtl_enc_cast_f32_to_bf16(
+                                m.sc.dsa_v.raw(),
+                                0,
+                                kv_raw,
+                                v_off,
+                                hd as u32,
+                            );
+                        } else {
+                            mist_mtl_enc_bf16_gemv(
+                                self.wk.mtl().unwrap().raw(),
+                                0,
+                                mtp_sc.attn_in.raw(),
+                                0,
+                                kv_raw,
+                                k_off,
+                                hd as u32,
+                                dim,
+                            );
+                            mist_mtl_enc_bf16_gemv(
+                                self.wv.mtl().unwrap().raw(),
+                                0,
+                                mtp_sc.attn_in.raw(),
+                                0,
+                                kv_raw,
+                                v_off,
+                                hd as u32,
+                                dim,
+                            );
+                        }
+                        mist_mtl_enc_bf16_gemv(
+                            self.idx_wk.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            m.sc.dsa_idx_k_raw.raw(),
+                            0,
+                            id as u32,
+                            dim,
+                        );
+                        mist_mtl_enc_layer_norm(
+                            m.sc.dsa_idx_k_raw.raw(),
+                            self.m_idx_k_norm_w.as_ref().unwrap().raw(),
+                            self.m_idx_k_norm_b.as_ref().unwrap().raw(),
+                            ik_raw,
+                            ik_off,
+                            ieps,
+                            id as u32,
+                        );
+                    }
+                }
+                m.mtp_dsa.len += 1;
+                let n_kv = m.mtp_dsa.len;
 
+                if n_kv <= topk_dsa {
+                    let mtp_sc = m.mtp.as_ref().unwrap();
+                    unsafe {
+                        if n_kv >= 256 {
+                            if is_bf16 {
+                                mist_mtl_enc_dsa_mqa_split_bf16(
+                                    m.sc.dsa_q.raw(),
+                                    m.mtp_dsa.kv_page_table_raw(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    m.sc.dsa_part_o.raw(),
+                                    m.sc.dsa_part_m.raw(),
+                                    m.sc.dsa_part_l.raw(),
+                                    m.sc.dsa_attn_out.raw(),
+                                    n_kv as u32,
+                                    0,
+                                    8,
+                                );
+                            } else {
+                                mist_mtl_enc_dsa_mqa_split(
+                                    m.sc.dsa_q.raw(),
+                                    m.mtp_dsa.kv_page_table_raw(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    m.sc.dsa_part_o.raw(),
+                                    m.sc.dsa_part_m.raw(),
+                                    m.sc.dsa_part_l.raw(),
+                                    m.sc.dsa_attn_out.raw(),
+                                    n_kv as u32,
+                                    0,
+                                    8,
+                                );
+                            }
+                        } else if is_bf16 {
+                            mist_mtl_enc_dsa_mqa_bf16(
+                                m.sc.dsa_q.raw(),
+                                m.mtp_dsa.kv_page_table_raw(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                m.sc.dsa_attn_out.raw(),
+                                n_kv as u32,
+                                0,
+                            );
+                        } else {
+                            mist_mtl_enc_dsa_mqa(
+                                m.sc.dsa_q.raw(),
+                                m.mtp_dsa.kv_page_table_raw(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                m.sc.dsa_attn_out.raw(),
+                                n_kv as u32,
+                                0,
+                            );
+                        }
+                        mist_mtl_enc_bf16_gemv(
+                            self.wo.mtl().unwrap().raw(),
+                            0,
+                            m.sc.dsa_attn_out.raw(),
+                            0,
+                            mtp_sc.dsa_out.raw(),
+                            0,
+                            dim,
+                            (p.n_heads * hd) as u32,
+                        );
+                    }
+                } else {
+                    if m.sc.dsa_scores.byte_len() < n_kv * 4 {
+                        let step_sz = 4096usize;
+                        let n_alloc = n_kv.div_ceil(step_sz) * step_sz;
+                        m.ensure_dsa_scores(n_alloc * 4)?;
+                    }
+                    let mtp_sc = m.mtp.as_ref().unwrap();
+                    unsafe {
+                        mist_mtl_enc_layer_norm(
+                            mtp_sc.attn_in.raw(),
+                            self.m_idx_q_norm_w.as_ref().unwrap().raw(),
+                            self.m_idx_q_norm_b.as_ref().unwrap().raw(),
+                            m.sc.dsa_idx_q_in.raw(),
+                            0,
+                            ieps,
+                            dim,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.idx_wq_b.mtl().unwrap().raw(),
+                            0,
+                            m.sc.dsa_idx_q_in.raw(),
+                            0,
+                            m.sc.dsa_idx_q.raw(),
+                            0,
+                            (ih * id) as u32,
+                            dim,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.idx_weights_proj.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            m.sc.dsa_idx_w.raw(),
+                            0,
+                            ih as u32,
+                            dim,
+                        );
+                        mist_mtl_enc_dsa_indexer(
+                            m.sc.dsa_idx_q.raw(),
+                            m.sc.dsa_idx_w.raw(),
+                            m.mtp_dsa.ik_page_table_raw(),
+                            m.sc.dsa_scores.raw(),
+                            n_kv as u32,
+                        );
+                        mist_mtl_enc_dsa_topk(
+                            m.sc.dsa_scores.raw(),
+                            0,
+                            m.sc.dsa_topk_scratch.raw(),
+                            m.sc.dsa_sel_idx.raw(),
+                            0,
+                            n_kv as u32,
+                            topk_dsa as u32,
+                        );
+                        let cold_kv = if m.mtp_dsa.has_spilled() {
+                            mist_mtl_commit_and_wait();
+                            let ptr = m
+                                .mtp_dsa
+                                .prepare_cold_kv_gather(
+                                    &mut m.sc.dsa_sel_idx.as_u32_mut()[..topk_dsa],
+                                    None,
+                                )?
+                                .unwrap_or(std::ptr::null_mut());
+                            mist_mtl_begin_batch();
+                            ptr
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        if is_bf16 {
+                            mist_mtl_enc_dsa_mqa_split_bf16(
+                                m.sc.dsa_q.raw(),
+                                m.mtp_dsa.kv_page_table_raw(),
+                                m.sc.dsa_sel_idx.raw(),
+                                cold_kv,
+                                m.sc.dsa_part_o.raw(),
+                                m.sc.dsa_part_m.raw(),
+                                m.sc.dsa_part_l.raw(),
+                                m.sc.dsa_attn_out.raw(),
+                                topk_dsa as u32,
+                                1,
+                                8,
+                            );
+                        } else {
+                            mist_mtl_enc_dsa_mqa_split(
+                                m.sc.dsa_q.raw(),
+                                m.mtp_dsa.kv_page_table_raw(),
+                                m.sc.dsa_sel_idx.raw(),
+                                cold_kv,
+                                m.sc.dsa_part_o.raw(),
+                                m.sc.dsa_part_m.raw(),
+                                m.sc.dsa_part_l.raw(),
+                                m.sc.dsa_attn_out.raw(),
+                                topk_dsa as u32,
+                                1,
+                                8,
+                            );
+                        }
+                        mist_mtl_enc_bf16_gemv(
+                            self.wo.mtl().unwrap().raw(),
+                            0,
+                            m.sc.dsa_attn_out.raw(),
+                            0,
+                            mtp_sc.dsa_out.raw(),
+                            0,
+                            dim,
+                            (p.n_heads * hd) as u32,
+                        );
+                    }
+                }
+
+                let mtp_sc = m.mtp.as_ref().unwrap();
+                unsafe {
+                    mist_mtl_enc_vec_add(mtp_sc.x.raw(), mtp_sc.dsa_out.raw(), mtp_sc.x.raw(), dim);
+                    mist_mtl_enc_rms_norm(
+                        mtp_sc.x.raw(),
+                        self.m_ffn_norm.as_ref().unwrap().raw(),
+                        mtp_sc.ffn_in.raw(),
+                        eps,
+                        dim,
+                    );
+                    mist_mtl_enc_bf16_gemv(
+                        self.gate.mtl().unwrap().raw(),
+                        0,
+                        mtp_sc.ffn_in.raw(),
+                        0,
+                        m.sc.router_logits.raw(),
+                        0,
+                        ne,
+                        dim,
+                    );
+                    mist_mtl_enc_bf16_gemv(
+                        self.down_proj.mtl().unwrap().raw(),
+                        0,
+                        mtp_sc.ffn_in.raw(),
+                        0,
+                        m.sc.latent_in.raw(),
+                        0,
+                        lat,
+                        dim,
+                    );
+                    mist_mtl_enc_bf16_gemv(
+                        self.shared_w1.mtl().unwrap().raw(),
+                        0,
+                        mtp_sc.ffn_in.raw(),
+                        0,
+                        m.sc.shared_hidden.raw(),
+                        0,
+                        eh,
+                        dim,
+                    );
+                    mist_mtl_enc_clamped_sq_relu(m.sc.shared_hidden.raw(), 0, eh, clamp);
+                    mist_mtl_enc_bf16_gemv(
+                        self.shared_w2.mtl().unwrap().raw(),
+                        0,
+                        m.sc.shared_hidden.raw(),
+                        0,
+                        m.sc.shared_out.raw(),
+                        0,
+                        dim,
+                        eh,
+                    );
+                    mist_mtl_commit_and_wait();
+                }
+
+                let (top_ids, weights, topk) =
+                    self.select_moe_topk(p, m.sc.router_logits.as_f32());
+                m.sc.exp_weights.as_f32_mut()[..topk].copy_from_slice(&weights[..topk]);
+                let misses: Vec<usize> = top_ids[..topk]
+                    .iter()
+                    .copied()
+                    .filter(|&eid| !self.experts.is_cached(eid))
+                    .collect();
+                unsafe {
+                    mist_mtl_begin_batch();
+                }
+                (top_ids, topk, misses)
+            };
             let mtp_sc = m.mtp.as_ref().unwrap();
-            unsafe {
-                // Residual x += dsa_out, FFN norm, down_proj, and shared expert!
-                mist_mtl_enc_vec_add(mtp_sc.x.raw(), mtp_sc.dsa_out.raw(), mtp_sc.x.raw(), dim);
-                mist_mtl_enc_rms_norm(
-                    mtp_sc.x.raw(),
-                    self.m_ffn_norm.as_ref().unwrap().raw(),
-                    mtp_sc.ffn_in.raw(),
-                    eps,
-                    dim,
-                );
-                mist_mtl_enc_bf16_gemv(
-                    self.down_proj.mtl().unwrap().raw(),
-                    0,
-                    mtp_sc.shortcut.raw(),
-                    0,
-                    m.sc.latent_in.raw(),
-                    0,
-                    lat,
-                    dim,
-                );
-                mist_mtl_enc_bf16_gemv(
-                    self.shared_w1.mtl().unwrap().raw(),
-                    0,
-                    mtp_sc.ffn_in.raw(),
-                    0,
-                    m.sc.shared_hidden.raw(),
-                    0,
-                    eh,
-                    dim,
-                );
-                mist_mtl_enc_clamped_sq_relu(m.sc.shared_hidden.raw(), 0, eh, clamp);
-                mist_mtl_enc_bf16_gemv(
-                    self.shared_w2.mtl().unwrap().raw(),
-                    0,
-                    m.sc.shared_hidden.raw(),
-                    0,
-                    m.sc.shared_out.raw(),
-                    0,
-                    dim,
-                    eh,
-                );
-            }
 
             // Overlap cold MTP expert NVMe reads concurrently with GPU DSA + shared expert + HIT experts!
             let mut hit_blobs = memory::try_vec_with_capacity(topk, "MTP draft hit blobs")?;

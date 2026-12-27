@@ -36,6 +36,9 @@ pub struct MtpHead<'a> {
     pub concat_e_first: bool,
     /// Whether to chain pre-`mtp_norm` `x` (`true`) or post-`mtp_norm` `h_normed` (`false`) to next depth.
     pub chain_pre_norm: bool,
+    /// Whether MTP uses shortcut MoE (`mtp_layers.0.shortcut_moe_pre_norm.weight` present, e.g. Nano-95B)
+    /// or standard post-attention MoE on `ffn_norm` (e.g. Flash-422B).
+    pub shortcut_moe: bool,
 
     norm_e: Vec<f32>,
     norm_h: Vec<f32>,
@@ -56,9 +59,9 @@ pub struct MtpHead<'a> {
     idx_wk: Bf16Matrix<'a>,
     idx_weights_proj: Bf16Matrix<'a>,
 
-    // Shortcut MoE
+    // MoE (shortcut or post-attention)
     ffn_norm: Vec<f32>,
-    shortcut_pre_norm: Vec<f32>,
+    shortcut_pre_norm: Option<Vec<f32>>,
     gate: Bf16Matrix<'a>,
     router_biases: Vec<f32>,
     down_proj: Bf16Matrix<'a>,
@@ -140,8 +143,13 @@ impl<'a> MtpHead<'a> {
         let idx_k_norm_b =
             store.load_f32_vec(&format!("{pre}.attention.indexer.k_norm.bias"), &[id])?;
         let ffn_norm = store.load_f32_vec(&format!("{pre}.ffn_norm.weight"), &[dim])?;
-        let shortcut_pre_norm =
-            store.load_f32_vec(&format!("{pre}.shortcut_moe_pre_norm.weight"), &[dim])?;
+        let shortcut_tensor = format!("{pre}.shortcut_moe_pre_norm.weight");
+        let shortcut_moe = store.has_tensor(&shortcut_tensor);
+        let shortcut_pre_norm = if shortcut_moe {
+            Some(store.load_f32_vec(&shortcut_tensor, &[dim])?)
+        } else {
+            None
+        };
         let routed_norm =
             store.load_f32_vec(&format!("{pre}.routed_expert_norm.weight"), &[lat])?;
 
@@ -191,7 +199,10 @@ impl<'a> MtpHead<'a> {
             None
         };
         let m_shortcut_pre_norm = if to_mtl {
-            Some(MtlBuf::from_f32(&shortcut_pre_norm).context("alloc Metal MTP buffer")?)
+            match shortcut_pre_norm.as_deref() {
+                Some(v) => Some(MtlBuf::from_f32(v).context("alloc Metal MTP buffer")?),
+                None => None,
+            }
         } else {
             None
         };
@@ -212,6 +223,7 @@ impl<'a> MtpHead<'a> {
             depth: 3,
             concat_e_first,
             chain_pre_norm,
+            shortcut_moe,
             norm_e,
             norm_h,
             mtp_linear: store.bf16_matrix("mtp_linear.weight", dim, dim * 2, to_mtl)?,
@@ -573,8 +585,13 @@ impl<'a> MtpHead<'a> {
         let mut x = memory::try_vec(dim, 0.0f32, "MTP draft x")?;
         matvec_bf16(self.mtp_linear.as_view(), &cat, &mut x);
 
-        let mut shortcut = memory::try_vec(dim, 0.0f32, "MTP draft shortcut")?;
-        rms_norm(&x, &self.shortcut_pre_norm, eps, &mut shortcut);
+        let shortcut_opt = if let Some(ref spn) = self.shortcut_pre_norm {
+            let mut s = memory::try_vec(dim, 0.0f32, "MTP draft shortcut")?;
+            rms_norm(&x, spn, eps, &mut s);
+            Some(s)
+        } else {
+            None
+        };
 
         let mut attn_in = memory::try_vec(dim, 0.0f32, "MTP draft attn_in")?;
         rms_norm(&x, &self.attn_norm, eps, &mut attn_in);
@@ -585,7 +602,8 @@ impl<'a> MtpHead<'a> {
 
         let mut ffn_in = memory::try_vec(dim, 0.0f32, "MTP draft ffn_in")?;
         rms_norm(&x, &self.ffn_norm, eps, &mut ffn_in);
-        let moe_out = self.run_moe_cpu(p, &shortcut, &ffn_in, clamp)?;
+        let routed_in = shortcut_opt.as_deref().unwrap_or(&ffn_in);
+        let moe_out = self.run_moe_cpu(p, routed_in, &ffn_in, clamp)?;
         for d in 0..dim {
             x[d] += moe_out[d];
         }
