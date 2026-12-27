@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
 #
 # Optional environment variables:
-#   MIST_VERSION      Release tag to install (default: latest, e.g. v0.1.0)
+#   MIST_VERSION      Release tag to install (default: latest, e.g. v0.2.0)
 #   MIST_INSTALL_DIR  Destination directory for the `mist` binary (default: ~/.local/bin)
 #   MIST_FROM_SOURCE  Set to 1 to force building from source with cargo (default: 0)
 #   MIST_REPO         GitHub repository in owner/name format (default: haseebeqx/mist)
@@ -42,7 +42,7 @@ check_platform() {
   arch=$(uname -m)
 
   if [ "$os" != "Darwin" ]; then
-    err "unsupported OS '$os': mist currently targets macOS on Apple Silicon (Direct Metal 3 + UMA)"
+    err "unsupported OS '$os': mist currently targets macOS on Apple Silicon (Direct Metal 3/4 + UMA)"
   fi
 
   if [ "$arch" != "arm64" ]; then
@@ -206,8 +206,10 @@ main() {
   esac
 
   printf '\nNext steps:\n'
-  printf '  1. Download the official MXFP4 Mistral checkpoint (if not already cached):\n'
+  printf '  1. Download an official MXFP4 Mistral checkpoint (if not already cached):\n'
   printf '     hf download mistralai/NemoChonk-Nano-95B-A7B-Preview\n'
+  printf '     # or for 96-256+ GiB Macs:\n'
+  printf '     hf download mistralai/NemoChonk-Flash-422B-A24B-Preview\n'
   printf '  2. Start the OpenAI-compatible server or interactive chat:\n'
   printf '     mist serve\n'
   printf '     mist chat\n'

@@ -1,13 +1,13 @@
 //! NemoChonk (Mistral 5) model weights, loading, and forward-pass dispatchers.
 //!
 //! The implementation is split across focused submodules:
-//! - [`load`]: checkpoint weight loading and layout assembly
-//! - [`cpu`]: single-token CPU (NEON/AMX) forward pass
-//! - [`batch`]: batched CPU prefill / verification kernels
-//! - [`metal_decode`]: single-token Metal GPU forward pass
-//! - [`metal_verify`]: speculative-draft Metal verification pass
-//! - [`metal_batch`]: batched Metal prefill engine
-//! - [`helpers`]: shared numerical and convolution helpers
+//! - `load`: checkpoint weight loading and layout assembly
+//! - `cpu`: single-token CPU (NEON/AMX) forward pass
+//! - `batch`: batched CPU prefill / verification kernels
+//! - `metal_decode`: single-token Metal GPU forward pass
+//! - `metal_verify`: speculative-draft Metal verification pass
+//! - `metal_batch`: batched Metal prefill engine
+//! - `helpers`: shared numerical and convolution helpers
 
 mod batch;
 mod cpu;

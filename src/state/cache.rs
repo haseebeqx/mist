@@ -245,8 +245,10 @@ impl HiStatePrefixCache {
         let tag = hex16(&key);
         let kv_path = dir.join(format!("page_{tag}_kv.bin"));
         let gdp_path = dir.join(format!("page_{tag}_gdp.bin"));
-        let prior_missing =
-            start_tok > 0 && !dir.join(format!("page_{}_kv.bin", hex16(prev_key))).exists();
+        let prior_missing = start_tok > 0
+            && !dir
+                .join(format!("page_{}_kv.bin", hex16(prev_key)))
+                .exists();
         if kv_path.exists() && gdp_path.exists() && !prior_missing {
             return Ok(key);
         }
@@ -355,8 +357,10 @@ impl HiStatePrefixCache {
         let _transient = memory::reserve_transient(scratch_bytes, "radix chunk range save")?;
 
         // Backfill missing earlier KV pages if restored from a non-radix snapshot.
-        let prior_missing =
-            prev_pos > 0 && !dir.join(format!("page_{}_kv.bin", hex16(prev_key))).exists();
+        let prior_missing = prev_pos > 0
+            && !dir
+                .join(format!("page_{}_kv.bin", hex16(prev_key)))
+                .exists();
         if prior_missing {
             let mut chain = [0u8; 32];
             for p in 0..(prev_pos / pt) {

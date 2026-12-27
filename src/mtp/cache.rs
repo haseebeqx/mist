@@ -198,7 +198,8 @@ impl MtpExpertCache {
                     return 0;
                 };
                 let mut freed = 0u64;
-                for slot in &sh.slots {
+                let mut evicted_ids = Vec::new();
+                for (eid, slot) in sh.slots.iter().enumerate() {
                     if freed >= want {
                         break;
                     }
@@ -206,10 +207,22 @@ impl MtpExpertCache {
                         if let Some(b) = g.take() {
                             let bytes = b.byte_len();
                             freed = freed.saturating_add(bytes);
-                            let cur = sh.resident_bytes.load(Ordering::Relaxed);
-                            sh.resident_bytes
-                                .store(cur.saturating_sub(bytes), Ordering::Relaxed);
+                            let mut cur = sh.resident_bytes.load(Ordering::Relaxed);
+                            while let Err(actual) = sh.resident_bytes.compare_exchange_weak(
+                                cur,
+                                cur.saturating_sub(bytes),
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                cur = actual;
+                            }
+                            evicted_ids.push(eid);
                         }
+                    }
+                }
+                if !evicted_ids.is_empty() {
+                    if let Ok(mut lru) = sh.lru.lock() {
+                        lru.resident.retain(|id| !evicted_ids.contains(id));
                     }
                 }
                 freed

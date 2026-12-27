@@ -22,7 +22,7 @@ pub struct ExpertBlob {
     /// Atomic current stored byte count (updated when async background zstd-3 finishes!).
     pub(super) stored_bytes_atomic: AtomicU64,
     pub(super) scale_stored_atomic: AtomicU64,
-    /// Zero-allocation Metal slab recycler: when the last Arc<ExpertBlob> drops (strictly AFTER
+    /// Zero-allocation Metal slab recycler: when the last `Arc<ExpertBlob>` drops (strictly AFTER
     /// any in-flight Metal command buffer completes!), return its MtlBuf to the free-list instead
     /// of tearing down GPU MMU mappings and re-zeroing 3.2 MiB pages!
     pub(super) slab_return: Option<Arc<Mutex<Vec<MtlBuf>>>>,

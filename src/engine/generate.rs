@@ -108,8 +108,8 @@ fn flush_mtp_prefill_hidden<E: ExpertStore>(
             let avail = prompt_ids.len().saturating_sub(*mtp_next_tok_idx);
             let n = h_new.len().min(avail);
             if n > 0 {
-                let mtp_emb = emb_overrides
-                    .map(|o| o.slice(*mtp_next_tok_idx, *mtp_next_tok_idx + n));
+                let mtp_emb =
+                    emb_overrides.map(|o| o.slice(*mtp_next_tok_idx, *mtp_next_tok_idx + n));
                 mtp.prefill_batch_kv_with_emb(
                     &model.params,
                     &h_new[..n],
@@ -156,10 +156,9 @@ fn maybe_save_radix_boundary(
             }
             Err(e) => {
                 for s in (*radix_saved_pos..aligned_end).step_by(pt) {
-                    if let Ok(next_key) = HiStatePrefixCache::chain_page_key(
-                        radix_prev_key,
-                        &prompt_ids[s..s + pt],
-                    ) {
+                    if let Ok(next_key) =
+                        HiStatePrefixCache::chain_page_key(radix_prev_key, &prompt_ids[s..s + pt])
+                    {
                         *radix_prev_key = next_key;
                     }
                 }

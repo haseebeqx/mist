@@ -191,9 +191,7 @@ impl<'a> MtpHead<'a> {
             let tmp_bytes = (chunk_cap * (dim * 6 + id)) as u64 * 4;
             match memory::reserve_transient(tmp_bytes, "MTP prefill scratch") {
                 Ok(g) => break g,
-                Err(e)
-                    if memory::is_allocation_error(&e) && chunk_cap > MIN_MTP_PREFILL_CHUNK =>
-                {
+                Err(e) if memory::is_allocation_error(&e) && chunk_cap > MIN_MTP_PREFILL_CHUNK => {
                     chunk_cap = (chunk_cap / 2).max(MIN_MTP_PREFILL_CHUNK);
                 }
                 Err(e) => return Err(e),
@@ -462,8 +460,7 @@ impl<'a> MtpHead<'a> {
                 }
 
                 // 3. Top-10 router selection (512 floats, ~2 us) + detect cold MTP experts!
-                let (top_ids, weights, topk) =
-                    self.select_moe_topk(p, m.sc.router_logits.as_f32());
+                let (top_ids, weights, topk) = self.select_moe_topk(p, m.sc.router_logits.as_f32());
                 m.sc.exp_weights.as_f32_mut()[..topk].copy_from_slice(&weights[..topk]);
                 let misses: Vec<usize> = top_ids[..topk]
                     .iter()
@@ -1149,8 +1146,7 @@ impl<'a> MtpHead<'a> {
                     mist_mtl_commit_and_wait();
                 }
 
-                let (top_ids, weights, topk) =
-                    self.select_moe_topk(p, m.sc.router_logits.as_f32());
+                let (top_ids, weights, topk) = self.select_moe_topk(p, m.sc.router_logits.as_f32());
                 m.sc.exp_weights.as_f32_mut()[..topk].copy_from_slice(&weights[..topk]);
                 let misses: Vec<usize> = top_ids[..topk]
                     .iter()

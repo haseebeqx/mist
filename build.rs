@@ -21,14 +21,38 @@ fn main() {
         fs::write(Path::new(&out_dir).join("mist_shaders.inc"), generated)
             .expect("failed to write generated shader include");
 
-        cc::Build::new()
+        let deployment_target =
+            env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "13.0".to_string());
+        println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+
+        let mut build = cc::Build::new();
+        build
             .file("csrc/mist_apple.m")
             .file("csrc/mist_metal.m")
             .include(&out_dir)
             .flag("-O3")
             .flag("-fobjc-arc")
-            .flag("-Wno-deprecated-declarations")
-            .compile("mist_apple");
+            .flag(format!("-mmacosx-version-min={deployment_target}"))
+            .flag("-Wno-deprecated-declarations");
+        let compiler = build.get_compiler();
+        build.compile("mist_apple");
+
+        // Objective-C `@available(...)` checks emit `___isPlatformVersionAtLeast` from
+        // Clang's Darwin runtime library, which `rustc` (`-nodefaultlibs`) does not link
+        // automatically when deployment target < checked OS versions (e.g. 13.0 vs 15.0/26.0).
+        if let Ok(out) = compiler.to_command().arg("--print-resource-dir").output() {
+            if out.status.success() {
+                let resource_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let darwin_lib_dir = Path::new(&resource_dir).join("lib/darwin");
+                if darwin_lib_dir.join("libclang_rt.osx.a").exists() {
+                    println!(
+                        "cargo:rustc-link-search=native={}",
+                        darwin_lib_dir.display()
+                    );
+                    println!("cargo:rustc-link-lib=static=clang_rt.osx");
+                }
+            }
+        }
 
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=MetalPerformanceShaders");

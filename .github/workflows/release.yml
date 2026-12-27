@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.0)"
+        description: "Release tag to build and publish (e.g. v0.2.0)"
         required: true
 
 permissions:
@@ -16,7 +16,9 @@ permissions:
 jobs:
   build-macos-arm64:
     name: Build & Publish (macOS arm64)
-    runs-on: macos-15
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,9 +36,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.toml') }}
+          key: macos-26-cargo-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            macos-26-cargo-
 
       - name: Run release test suite
         run: cargo test --release --target aarch64-apple-darwin
@@ -57,7 +59,7 @@ jobs:
           STAGE="dist/mist-${TAG}-aarch64-apple-darwin"
           mkdir -p "${STAGE}"
           cp target/aarch64-apple-darwin/release/mist "${STAGE}/mist"
-          cp README.md LICENSE "${STAGE}/"
+          cp README.md CHANGELOG.md LICENSE "${STAGE}/"
           chmod 755 "${STAGE}/mist"
           tar -C dist -czf "dist/${ASSET}" "mist-${TAG}-aarch64-apple-darwin"
           (cd dist && shasum -a 256 "${ASSET}" > "${ASSET}.sha256")
@@ -68,7 +70,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          target/aarch64-apple-darwin/release/mist --version
+          BIN="target/aarch64-apple-darwin/release/mist"
+          VERSION_OUT="$("${BIN}" --version)"
+          echo "${VERSION_OUT}"
+          EXPECTED_VER="${{ steps.pkg.outputs.tag }}"
+          EXPECTED_VER="${EXPECTED_VER#v}"
+          if [[ "${VERSION_OUT}" != "mist ${EXPECTED_VER}" ]]; then
+            echo "ERROR: binary version '${VERSION_OUT}' does not match release tag '${{ steps.pkg.outputs.tag }}'" >&2
+            exit 1
+          fi
+          otool -l "${BIN}" | grep -A 5 LC_BUILD_VERSION
+          nm -m "${BIN}" | grep -E "MTL4ArgumentTableDescriptor|MTLResidencySetDescriptor"
+          if nm -m "${BIN}" | grep -E "MTL4ArgumentTableDescriptor|MTLResidencySetDescriptor" | grep -qv "weak external"; then
+            echo "ERROR: macOS 15+/26+ Metal classes must be weak-linked for macOS 13+ compatibility" >&2
+            exit 1
+          fi
           (cd dist && shasum -a 256 -c "${{ steps.pkg.outputs.asset }}.sha256")
 
       - name: Create GitHub Release

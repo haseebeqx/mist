@@ -294,7 +294,8 @@ fn derive_max_context(
     let layers = n_dsa.saturating_add(usize::from(has_mtp)) as u64;
     let kv_elem = if kv_bf16 { 2u64 } else { 4u64 };
     let ik_per_token = layers.saturating_mul(params.dsa.head_dim as u64 * 4);
-    let kv_per_token = layers.saturating_mul((2usize.saturating_mul(params.head_dim)) as u64 * kv_elem);
+    let kv_per_token =
+        layers.saturating_mul((2usize.saturating_mul(params.head_dim)) as u64 * kv_elem);
     let per_token = ik_per_token.saturating_add(kv_per_token);
     if per_token == 0 {
         return model_max.min(usize::MAX as u64) as usize;
@@ -313,9 +314,13 @@ fn derive_max_context(
             2048u64.saturating_add(variable / per_token)
         } else {
             let kv_pg_bytes = (crate::state::MetalDsaState::KV_FLOATS_PER_PAGE as u64) * kv_elem;
-            let kv_cap_bytes = layers.saturating_mul((max_kv_pages as u64).saturating_mul(kv_pg_bytes));
-            let cap_tokens = (max_kv_pages as u64).saturating_mul(crate::state::MetalDsaState::PAGE_TOKENS as u64);
-            let ram_needed_at_cap = cap_tokens.saturating_mul(ik_per_token).saturating_add(kv_cap_bytes);
+            let kv_cap_bytes =
+                layers.saturating_mul((max_kv_pages as u64).saturating_mul(kv_pg_bytes));
+            let cap_tokens = (max_kv_pages as u64)
+                .saturating_mul(crate::state::MetalDsaState::PAGE_TOKENS as u64);
+            let ram_needed_at_cap = cap_tokens
+                .saturating_mul(ik_per_token)
+                .saturating_add(kv_cap_bytes);
             if variable >= ram_needed_at_cap && ik_per_token > 0 {
                 let extra_after_cap = (variable - ram_needed_at_cap) / ik_per_token;
                 cap_tokens.saturating_add(extra_after_cap)

@@ -385,7 +385,9 @@ fn try_restore_longest_prefers_longer_disk_radix_and_exact_over_shorter_ram() {
     //    `save_radix_page` must backfill missing page 1 KV from `state`.
     let k1 = HiStatePrefixCache::chain_page_key(&k0, &tokens[pt..2 * pt]).unwrap();
     populate_test_state_to(&mut state, 3 * pt);
-    let _k2 = cache.save_radix_page(&tokens[..3 * pt], &k1, &state).unwrap();
+    let _k2 = cache
+        .save_radix_page(&tokens[..3 * pt], &k1, &state)
+        .unwrap();
     let expected_last_hidden = state.scratch.last_hidden_pre_norm.clone();
     let expected_ssm = state.gdp[0].ssm.clone();
     let expected_k_page1 = state.dsa[0].k_cache[pt * 8..(pt + 1) * 8].to_vec();
@@ -442,7 +444,9 @@ fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
     let cache = HiStatePrefixCache::with_max_ram_bytes(Some(tmp.clone()), 0);
     let params = tiny_test_params();
     let total_prompt = 85_428usize;
-    let tokens: Vec<u32> = (0..total_prompt as u32).map(|i| i.wrapping_mul(31) ^ 7).collect();
+    let tokens: Vec<u32> = (0..total_prompt as u32)
+        .map(|i| i.wrapping_mul(31) ^ 7)
+        .collect();
 
     let mut state = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
 

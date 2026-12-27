@@ -152,3 +152,24 @@ fn metal_layer_norm_matches_cpu_for_small_and_large_dims() {
         }
     }
 }
+
+#[test]
+fn metal_configure_model_shapes_compiles_nano_and_flash_psos() {
+    use crate::memory;
+
+    let _lock = memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    if !init_metal() {
+        return;
+    }
+
+    // Flash-422B head shapes (40 GDP heads, 32 DSA Q heads, 8 DSA idx heads)
+    assert!(configure_model_shapes(40, 32, 8));
+    // Re-applying identical shapes is a zero-cost no-op
+    assert!(configure_model_shapes(40, 32, 8));
+    // Unsupported DSA Q head count (must be non-zero multiple of 16) is rejected
+    assert!(!configure_model_shapes(24, 10, 4));
+    assert!(!configure_model_shapes(0, 16, 4));
+    assert!(!configure_model_shapes(24, 16, 0));
+    // Restore default Nano-95B head shapes (24 GDP heads, 16 DSA Q heads, 4 DSA idx heads)
+    assert!(configure_model_shapes(24, 16, 4));
+}

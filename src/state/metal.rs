@@ -143,7 +143,11 @@ impl MetalDsaState {
 
     #[inline]
     pub fn kv_elem_bytes(&self) -> usize {
-        if self.kv_bf16 { 2 } else { 4 }
+        if self.kv_bf16 {
+            2
+        } else {
+            4
+        }
     }
 
     #[inline]
@@ -182,9 +186,9 @@ impl MetalDsaState {
             .max(1);
         let max_ram_kv_pages = max_ram_kv_pages.max(init_pages).max(8);
         let page_table_cap = 4096usize.max(init_pages);
-        let init_bytes =
-            (page_table_cap * 8 * 2 + init_pages * Self::IK_PAGE_BYTES + init_pages * kv_pg_bytes)
-                as u64;
+        let init_bytes = (page_table_cap * 8 * 2
+            + init_pages * Self::IK_PAGE_BYTES
+            + init_pages * kv_pg_bytes) as u64;
         memory::charge_global(MemoryAccount::State, init_bytes, "Metal KV initial slabs")?;
         let alloc_all = || -> Option<(MtlBuf, MtlBuf, MtlBuf, MtlBuf)> {
             Some((
@@ -474,12 +478,19 @@ impl MetalDsaState {
     pub fn write_targets(
         &self,
         pos: usize,
-    ) -> (*mut std::ffi::c_void, usize, usize, *mut std::ffi::c_void, usize) {
+    ) -> (
+        *mut std::ffi::c_void,
+        usize,
+        usize,
+        *mut std::ffi::c_void,
+        usize,
+    ) {
         let pg = pos >> Self::PAGE_SHIFT;
         let off = pos & Self::PAGE_MASK;
         let eb = self.kv_elem_bytes();
         let kv_pg_bytes = self.kv_page_bytes();
-        let (ksi, kpi) = self.kv_page_map[pg].expect("write target KV page must be resident in RAM");
+        let (ksi, kpi) =
+            self.kv_page_map[pg].expect("write target KV page must be resident in RAM");
         let k_base = kpi * kv_pg_bytes;
         let (isi, ipi) = self.ik_page_map[pg];
         let i_base = ipi * Self::IK_PAGE_BYTES;
@@ -531,7 +542,8 @@ impl MetalDsaState {
                         e.insert(slot);
                         unique_toks.push(raw);
                         let blk = (raw as usize) >> blk_shift;
-                        if !apfs_cache.contains_key(&blk) && seen_missing.insert(blk, ()).is_none() {
+                        if !apfs_cache.contains_key(&blk) && seen_missing.insert(blk, ()).is_none()
+                        {
                             missing_blks.push(blk);
                         }
                     }
@@ -684,9 +696,8 @@ impl MetalDsaState {
             let (isi, ipi) = self.ik_page_map[pg];
             let ibase = ipi * Self::IK_FLOATS_PER_PAGE;
             let idata = &self.ik_slabs[isi].buf.as_f32()[ibase..ibase + Self::IK_FLOATS_PER_PAGE];
-            ik_out[done * self.idx_dim..(done + take) * self.idx_dim].copy_from_slice(
-                &idata[off * self.idx_dim..(off + take) * self.idx_dim],
-            );
+            ik_out[done * self.idx_dim..(done + take) * self.idx_dim]
+                .copy_from_slice(&idata[off * self.idx_dim..(off + take) * self.idx_dim]);
 
             if let Some((ksi, kpi)) = self.kv_page_map[pg] {
                 let kbase = kpi * Self::KV_FLOATS_PER_PAGE;

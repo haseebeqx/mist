@@ -1,12 +1,12 @@
 //! Model weights, expert stores and memory planning.
 //!
 //! This module is split by responsibility:
-//! - [`scales`]: E8M0 scale compression codecs and representation modes
-//! - [`memory`]: host memory detection and the top-level RAM budget plan
-//! - [`matrix`]: BF16/MXFP4 matrix views and tiered token embeddings
-//! - [`expert`]: expert weight blobs and the `ExpertStore` trait
-//! - [`safetensors`]: safetensors shard indexing and tensor lookup
-//! - [`store`]: the on-disk expert blob pack and its LRU/mmap stores
+//! - `scales`: E8M0 scale compression codecs and representation modes
+//! - `memory`: host memory detection and the top-level RAM budget plan
+//! - `matrix`: BF16/MXFP4 matrix views and tiered token embeddings
+//! - `expert`: expert weight blobs and the `ExpertStore` trait
+//! - `safetensors`: safetensors shard indexing and tensor lookup
+//! - `store`: the on-disk expert blob pack and its LRU/mmap stores
 
 mod expert;
 mod matrix;

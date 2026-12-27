@@ -611,8 +611,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     let is = (sp * chunk).min(n_act);
                     let ie = (is + chunk).min(n_act);
                     let mut o = memory::try_vec(n_heads * head_dim, 0.0f32, "CPU DSA split out")?;
-                    let mut m =
-                        memory::try_vec(n_heads, f32::NEG_INFINITY, "CPU DSA split max")?;
+                    let mut m = memory::try_vec(n_heads, f32::NEG_INFINITY, "CPU DSA split max")?;
                     let mut l = memory::try_vec(n_heads, 0.0f32, "CPU DSA split denom")?;
                     let mut kt_tmp = memory::try_vec(head_dim, 0.0f32, "CPU DSA split k temp")?;
                     let mut vt_tmp = memory::try_vec(head_dim, 0.0f32, "CPU DSA split v temp")?;

@@ -98,8 +98,13 @@ fn final_radix_boundary_triggers_on_last_aligned_chunk_before_tail() {
 
         while chunk_offset < rem_len {
             let chunk_start = skipped + chunk_offset;
-            let take =
-                generate::next_prefill_chunk_len(chunk_start, rem_len - chunk_offset, chunk_sz, true, pt);
+            let take = generate::next_prefill_chunk_len(
+                chunk_start,
+                rem_len - chunk_offset,
+                chunk_sz,
+                true,
+                pt,
+            );
             chunk_offset += take;
             let pos = skipped + chunk_offset;
             let aligned_end = (pos / pt) * pt;

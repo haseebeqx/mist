@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to `mist` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-12-27
+
+### Added
+- **NemoChonk-Flash-422B-A24B support (`mistralai/NemoChonk-Flash-422B-A24B-Preview`):** Full unmodified 422B / 24B-active MXFP4+BF16 checkpoint execution (`52` blocks: `40 GDP×40h`, `12 DSA×32Q/8idx`, `36 MoE×512`, `4 Dense`) with zero regression on Nano-95B.
+- **Compile-time Metal head specialization:** `MTLFunctionConstantValues` specialization (`FC_GDP_HEADS`, `FC_DSA_Q_HEADS`, `FC_DSA_IDX_HEADS`) and multi-threadgroup `32Q` DSA kernels with zero runtime overhead across Nano-95B (`24/16/4`) and Flash-422B (`40/32/8`).
+- **Post-attention MTP-3 & bounded MTP LRU:** Support for post-attention MTP-3 checkpoints (`mtp.shortcut_moe = false`), bounded MTP expert LRU via `MIST_MTP_EXPERT_BUDGET`, and regime-driven Deep-NVMe-Streaming MTP auto-disable (`<15%` expert residency; override with `MIST_FORCE_MTP=1` / `MIST_NO_MTP=1`).
+- **Regime-driven expert storage:** Automatic direct `4-pread-shards` NVMe streaming for `>= 8 MiB` experts (avoiding 206 GiB blob duplication on Flash-422B; override with `MIST_FORCE_BLOB=1`) while preserving the 1-blob APFS cache for Nano-95B.
+- **Experimental Metal 4 (`MTL4`) & M5 support:** Experimental `MTL4` backend for Apple10 / M5 Macs on macOS 26+ with explicit cross-command-buffer dispatch barriers, long-prefill wait loop, and automatic fallback to Direct Metal 3.
+- **Checkpoint auto-discovery & memory hygiene:** Auto-discovery fallback to Flash-422B in Hugging Face cache, dynamic CPU DSA head count support, and post-load `MemoryManager::release_free_pages()` trimming.
+
+### Fixed
+- **Universal macOS 13+ release binary linking:** Built release binaries against macOS 26 SDK with `MACOSX_DEPLOYMENT_TARGET=13.0` and `libclang_rt.osx`, weak-linking `MTLResidencySetDescriptor` (macOS 15+) and `MTL4ArgumentTableDescriptor` (macOS 26+) so one binary runs cleanly on macOS 13–26+ while enabling Metal 4 on M5.
+- **MTP LRU reclaimer accounting:** Kept the bounded MTP LRU resident list synchronized and updated resident byte counters atomically when memory pressure reclaims MTP expert slots.
+- **Diagnostics & docs:** Reported active Metal 3 vs. Metal 4 backend accurately in vision encoder logs and resolved `cargo doc` warnings.
+
+## [0.1.0] - 2026-12-26
+
+### Added
+- Initial release of `mist`, a strictly lossless Rust + Direct Metal 3 inference engine and OpenAI-compatible HTTP server for `mistralai/NemoChonk-Nano-95B-A7B-Preview` on Apple Silicon.
+- 1,048,576-token (`NoPE`) context window with split-tiered paged Metal KV (`F32` default and `--kv-bf16`), APFS NVMe spilling, and `HiState v3` BLAKE3 paged radix prefix caching.
+- Native MTP-3 speculative decoding (`FR-Spec` Top-32K + `Bayes-SVIP` `L-Exact` / `L-Dist`), on-demand Pixtral ViT multimodal vision, native tool calling, `reasoning_content` / `reasoning_effort`, JSON Schema (`response_format`), FIM, and pure CPU (`--cpu` NEON + AMX) fallback.
+- OpenAI-compatible server (`mist serve`), one-shot CLI (`mist run`), interactive REPL (`mist chat`), one-line `curl | sh` installer (`install.sh`), and CI/release GitHub Actions workflows.

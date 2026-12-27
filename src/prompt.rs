@@ -253,7 +253,15 @@ pub fn encode_raw_messages(
                 enc.cfg.num_hidden_layers,
                 enc.cfg.estimate_bytes(params.dim) as f64 / GIB,
                 t_vload.elapsed().as_secs_f64(),
-                if use_metal { "Metal 3" } else { "CPU AMX" }
+                if use_metal {
+                    if crate::metal::is_metal4() {
+                        "Metal 4"
+                    } else {
+                        "Metal 3"
+                    }
+                } else {
+                    "CPU AMX"
+                }
             );
         }
         Some(enc)

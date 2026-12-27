@@ -719,8 +719,7 @@ impl<'a> LruExpertStore<'a> {
                 mb.as_bytes_mut()[..total_w].copy_from_slice(&scratch[..total_w]);
                 WeightStorage::Metal(mb)
             } else {
-                let _transient =
-                    memory::reserve_transient(total_w as u64, "expert weight read")?;
+                let _transient = memory::reserve_transient(total_w as u64, "expert weight read")?;
                 let mut v = try_zeroed_bytes(total_w, "expert weight read")?;
                 v.copy_from_slice(&scratch[..total_w]);
                 WeightStorage::Cpu(v)
@@ -756,8 +755,7 @@ impl<'a> LruExpertStore<'a> {
                 )?;
                 WeightStorage::Metal(mb)
             } else {
-                let _transient =
-                    memory::reserve_transient(total_w as u64, "expert weight read")?;
+                let _transient = memory::reserve_transient(total_w as u64, "expert weight read")?;
                 let mut v = try_zeroed_bytes(total_w, "expert weight read")?;
                 self.store
                     .read_range_into(loc.w1.w_shard, loc.w1.w_start, &mut v[..w1_w_len])?;

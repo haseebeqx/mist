@@ -1,14 +1,14 @@
 # mist
 
 [![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-black?logo=apple)](https://github.com/haseebeqx/mist)
-[![Metal](https://img.shields.io/badge/GPU-Direct%20Metal%203-blue)](https://github.com/haseebeqx/mist)
+[![Metal](https://img.shields.io/badge/GPU-Direct%20Metal%203%20%7C%204-blue)](https://github.com/haseebeqx/mist)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/haseeb)
 
 Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI-compatible HTTP server for official unmodified MXFP4 Mistral models (**`mistralai/NemoChonk-Nano-95B-A7B-Preview`** and **`mistralai/NemoChonk-Flash-422B-A24B-Preview`**) on Apple Silicon.
 
-`mist` ships as a single self-contained ~5.2 MiB native binary with embedded Metal Shading Language (MSL) kernels, zero Python/runtime dependencies, zero weight conversion, and full **1,048,576-token (1M)** context support on 32–128+ GiB Macs.
+`mist` ships as a single self-contained ~5.3 MiB native binary with embedded Metal Shading Language (MSL) kernels, zero Python/runtime dependencies, zero weight conversion, and full **1,048,576-token (1M)** context support on 32–128+ GiB Macs.
 
 > If you find `mist` useful and want to support the project, you can [buy me a coffee](https://buymeacoffee.com/haseeb).
 
@@ -17,7 +17,7 @@ Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI-co
 ## Key Capabilities
 
 - **Zero-Conversion Lossless Execution:** Loads official `params.json`, `tekken.json`, and BF16 + MXFP4 `safetensors` directly with strict IEEE-754 GPU math (`fastMathEnabled = NO`) and pure F32 Metal KV caches by default (with optional `--kv-bf16` for 2× deeper in-RAM KV).
-- **Direct Metal 3 GPU Stack:** `MTLResidencySet`, compile-time `MTLFunctionConstantValues` head specialization (`FC_GDP_HEADS`, `FC_DSA_Q_HEADS`, `FC_DSA_IDX_HEADS` — zero runtime overhead across Nano-95B `24/16/4` and Flash-422B `40/32/8`), Steel-style `64×64` BF16 & `32×64` MXFP4 GEMM tiling, single-launch pointer-table indirect MoE gather, on-GPU Metal Gated DeltaProduct (GDP) prefill, batched GPU exact radix Top-K, Split-Tiered Super-Slab PagedAttention KV (`256`-token pages), and fused FlashSampling LM-head.
+- **Direct Metal 3 GPU Stack (with Experimental Metal 4 on M5):** `MTLResidencySet`, compile-time `MTLFunctionConstantValues` head specialization (`FC_GDP_HEADS`, `FC_DSA_Q_HEADS`, `FC_DSA_IDX_HEADS` — zero runtime overhead across Nano-95B `24/16/4` and Flash-422B `40/32/8`), Steel-style `64×64` BF16 & `32×64` MXFP4 GEMM tiling, single-launch pointer-table indirect MoE gather, on-GPU Metal Gated DeltaProduct (GDP) prefill, batched GPU exact radix Top-K, Split-Tiered Super-Slab PagedAttention KV (`256`-token pages), fused FlashSampling LM-head, and experimental `MTL4` dispatch on Apple M5 / macOS 26+.
 - **Automatic RAM + NVMe MoE Streaming:** Live 16 KiB compressor-aware auto-headroom calibrated to `MTLDevice.recommendedMaxWorkingSetSize`, regime-driven expert I/O (1-blob APFS-aligned expert cache `~/.cache/mist/experts_<fp>.blob` for `< 8 MiB` experts like Nano-95B; direct 4-pread-shards for `>= 8 MiB` experts like Flash-422B to saturate NVMe without duplicating `200+ GiB` on disk), zero-alloc UMA slab recycling, `F_NOCACHE` pread, and a live macOS memory-pressure watchdog.
 - **Up to 1M Context Window (`NoPE`):** Keeps all $O(1)$-state GDP layers (`30.2 MiB` on Nano-95B / `62.9 MiB` on Flash-422B) and compact Lightning Indexer keys (`idx_k`, F32) in unified memory while tiering cold DSA `K+V` pages to APFS NVMe (`MIST_KV_RAM_BUDGET`).
 - **Native MTP-3 Speculative Decoding:** Supports both shortcut-MoE MTP-3 (Nano-95B) and post-attention MTP-3 (Flash-422B) with `FR-Spec` Top-32K draft head, per-step confidence-gated `Bayes-SVIP` (`L-Exact` deterministic greedy and `L-Dist` exact residual rejection sampling), optional bounded MTP expert LRU (`MIST_MTP_EXPERT_BUDGET`), and automatic Deep-NVMe-Streaming disable when `<15%` expert residency makes RAM better spent on the main expert cache (override via `MIST_FORCE_MTP=1`).
@@ -64,7 +64,7 @@ By default, `install.sh`:
 
 ```bash
 # Install a specific release tag
-MIST_VERSION=v0.1.0 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
+MIST_VERSION=v0.2.0 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
 
 # Install into a custom directory (e.g. /usr/local/bin)
 MIST_INSTALL_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
@@ -355,7 +355,7 @@ Reusing a shared 3,072-token document prefix across requests (`3,796` total prom
 ## Development & Releases
 
 ```bash
-# Run the full unit and integration test suite (59 tests)
+# Run the full unit and integration test suite (60 tests)
 cargo test --release
 
 # Lint with zero warnings allowed
@@ -365,7 +365,7 @@ cargo clippy --release --all-targets -- -D warnings
 sh -n install.sh
 ```
 
-Tagging a release (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers `.github/workflows/release.yml` on an Apple Silicon runner to run all tests, compile `aarch64-apple-darwin`, package `mist-<tag>-aarch64-apple-darwin.tar.gz` + `.sha256`, and publish a GitHub Release consumed automatically by `install.sh`.
+Tagging a release (e.g. `git tag v0.2.0 && git push origin v0.2.0`) triggers `.github/workflows/release.yml` on an Apple Silicon runner to run all tests, compile `aarch64-apple-darwin` (targeting macOS 13+ with weak-linked macOS 15/26 Metal APIs), package `mist-<tag>-aarch64-apple-darwin.tar.gz` + `.sha256`, and publish a GitHub Release consumed automatically by `install.sh`. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 

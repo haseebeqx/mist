@@ -1007,10 +1007,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             // asynchronously while a scoped helper thread fetches wave i+1!
                             miss_active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
                             const WAVE: usize = 64;
-                            let wave_vecs: Vec<Vec<(usize, usize, usize)>> = miss_active
-                                .chunks(WAVE)
-                                .map(|c| c.to_vec())
-                                .collect();
+                            let wave_vecs: Vec<Vec<(usize, usize, usize)>> =
+                                miss_active.chunks(WAVE).map(|c| c.to_vec()).collect();
                             let n_waves = wave_vecs.len();
                             let fetch_one =
                                 |wi: usize| -> Vec<std::sync::Arc<crate::weights::ExpertBlob>> {
