@@ -20,13 +20,13 @@ use crate::weights::{
 
 use super::generate::execute_generate;
 use super::{
-    derive_max_context, infer_model_id, EngineConfig, GenerateEvent, ModelInfo, WorkerCommand,
-    FR_SPEC_VOCAB,
+    derive_max_context, infer_model_id, EngineConfig, EngineReady, GenerateEvent, ModelInfo,
+    WorkerCommand, FR_SPEC_VOCAB,
 };
 
 pub(super) fn run_engine_worker(
     cfg: EngineConfig,
-    ready_tx: std_mpsc::SyncSender<Result<ModelInfo>>,
+    ready_tx: std_mpsc::SyncSender<Result<EngineReady>>,
     cmd_rx: std_mpsc::Receiver<WorkerCommand>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -158,7 +158,7 @@ pub(super) fn run_engine_worker(
             use_metal,
         );
 
-        let tokenizer = TekkenTokenizer::from_dir(&model_dir)?;
+        let tokenizer = Arc::new(TekkenTokenizer::from_dir(&model_dir)?);
         // Regime-driven 1-blob policy: experts >= 8 MiB (e.g. Flash-422B: 11.16 MiB/expert,
         // 5.25 MiB weight tensors) already saturate Apple Silicon NVMe via direct 4-pread-shards
         // without duplicating >200 GiB on disk. Nano-95B (3.19 MiB/expert) keeps the 1-blob cache.
@@ -337,7 +337,14 @@ pub(super) fn run_engine_worker(
     };
     let mut session_started = false;
     let mut next_request_id = 1u64;
-    if ready_tx.send(Ok(info)).is_err() {
+    if ready_tx
+        .send(Ok(EngineReady {
+            info,
+            tokenizer: Arc::clone(&tokenizer),
+            vision_cfg: model.params.vision_encoder.clone(),
+        }))
+        .is_err()
+    {
         return;
     }
 

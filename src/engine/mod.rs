@@ -18,11 +18,11 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use crate::config::MistralParams;
+use crate::config::{MistralParams, VisionEncoderConfig};
 use crate::output::OutputDelta;
 use crate::prompt::RawChatMessage;
 use crate::state::ModelState;
-use crate::tokenizer::ModelSettings;
+use crate::tokenizer::{ModelSettings, TekkenTokenizer};
 use crate::weights::MemoryPlan;
 
 const FR_SPEC_VOCAB: usize = 32_768;
@@ -164,6 +164,15 @@ impl FinishReason {
             Self::ToolCalls => "tool_calls",
         }
     }
+
+    pub fn as_anthropic_str(self, has_stop_sequence: bool) -> &'static str {
+        match self {
+            Self::ToolCalls => "tool_use",
+            Self::Length => "max_tokens",
+            Self::Stop if has_stop_sequence => "stop_sequence",
+            Self::Stop | Self::Cancelled => "end_turn",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -178,6 +187,7 @@ pub struct GenerateStats {
     pub cached_prompt_tokens: usize,
     pub completion_tokens: usize,
     pub finish_reason: FinishReason,
+    pub stop_sequence: Option<String>,
     pub prefill_secs: f64,
     pub prefill_eval_secs: f64,
     pub decode_secs: f64,
@@ -208,10 +218,18 @@ enum WorkerCommand {
     Shutdown,
 }
 
+pub(super) struct EngineReady {
+    pub(super) info: ModelInfo,
+    pub(super) tokenizer: Arc<TekkenTokenizer>,
+    pub(super) vision_cfg: Option<VisionEncoderConfig>,
+}
+
 /// Thread-safe, clonable handle to the loaded `mist` inference engine.
 #[derive(Clone)]
 pub struct EngineHandle {
     info: Arc<ModelInfo>,
+    tokenizer: Arc<TekkenTokenizer>,
+    vision_cfg: Option<VisionEncoderConfig>,
     tx: std_mpsc::Sender<WorkerCommand>,
     shutdown: Arc<AtomicBool>,
 }
@@ -219,7 +237,7 @@ pub struct EngineHandle {
 impl EngineHandle {
     /// Load the model on a dedicated high-QoS worker thread and return a ready handle.
     pub fn spawn(cfg: EngineConfig) -> Result<Self> {
-        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<ModelInfo>>(1);
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<EngineReady>>(1);
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
@@ -231,12 +249,14 @@ impl EngineHandle {
             })
             .context("failed to spawn mist engine worker thread")?;
 
-        let info = ready_rx
+        let ready = ready_rx
             .recv()
             .context("mist engine worker exited unexpectedly during startup")??;
 
         Ok(Self {
-            info: Arc::new(info),
+            info: Arc::new(ready.info),
+            tokenizer: ready.tokenizer,
+            vision_cfg: ready.vision_cfg,
             tx: cmd_tx,
             shutdown,
         })
@@ -244,6 +264,11 @@ impl EngineHandle {
 
     pub fn model_info(&self) -> &ModelInfo {
         &self.info
+    }
+
+    /// Count exact prompt tokens without running inference or loading the vision tower.
+    pub fn count_tokens(&self, input: &PromptInput) -> Result<usize> {
+        crate::prompt::count_prompt_tokens(&self.tokenizer, self.vision_cfg.as_ref(), input)
     }
 
     /// Enqueue a generation request and receive a live stream of structured events.

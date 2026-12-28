@@ -15,7 +15,7 @@ use super::format::RequestLogger;
 use super::types::{is_memory_error_message, UsagePayload};
 use super::wait_for_shutdown;
 
-fn cancellable_event_stream(
+pub(super) fn cancellable_event_stream(
     rx: mpsc::UnboundedReceiver<GenerateEvent>,
     shutdown: watch::Receiver<bool>,
 ) -> impl futures_util::Stream<Item = GenerateEvent> {

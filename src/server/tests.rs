@@ -22,6 +22,7 @@ use crate::tokenizer::ReasoningEffort;
 
 struct MockBackend {
     info: ModelInfo,
+    last_req: std::sync::Mutex<Option<GenerateRequest>>,
 }
 
 impl MockBackend {
@@ -44,13 +45,40 @@ impl MockBackend {
                 scale_mode: "scales-raw".into(),
                 load_secs: 0.5,
             },
+            last_req: std::sync::Mutex::new(None),
         }
+    }
+
+    fn take_last_req(&self) -> Option<GenerateRequest> {
+        self.last_req.lock().unwrap().take()
     }
 }
 
 impl InferenceBackend for MockBackend {
     fn model_info(&self) -> &ModelInfo {
         &self.info
+    }
+
+    fn count_tokens(&self, input: &PromptInput) -> Result<usize> {
+        match input {
+            PromptInput::Chat {
+                messages,
+                system,
+                tools_json,
+                ..
+            } => {
+                let mut total = 10usize;
+                total += messages.len() * 7;
+                if system.is_some() {
+                    total += 5;
+                }
+                if tools_json.is_some() {
+                    total += 12;
+                }
+                Ok(total)
+            }
+            _ => Ok(10),
+        }
     }
 
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
@@ -62,6 +90,8 @@ impl InferenceBackend for MockBackend {
                 ..
             }
         );
+        let first_stop = req.sampling.stop.first().cloned();
+        *self.last_req.lock().unwrap() = Some(req);
         if is_tools {
             let _ = tx.send(GenerateEvent::Started(GenerateStartInfo {
                 prompt_tokens: 40,
@@ -83,6 +113,7 @@ impl InferenceBackend for MockBackend {
                 cached_prompt_tokens: 20,
                 completion_tokens: 12,
                 finish_reason: FinishReason::ToolCalls,
+                stop_sequence: None,
                 prefill_secs: 0.05,
                 prefill_eval_secs: 0.04,
                 decode_secs: 0.1,
@@ -105,6 +136,7 @@ impl InferenceBackend for MockBackend {
                 cached_prompt_tokens: 0,
                 completion_tokens: 5,
                 finish_reason: FinishReason::Stop,
+                stop_sequence: first_stop,
                 prefill_secs: 0.02,
                 prefill_eval_secs: 0.02,
                 decode_secs: 0.05,
@@ -332,6 +364,7 @@ fn splash_style_speed_log_formatting() {
         cached_prompt_tokens: 0,
         completion_tokens: 142,
         finish_reason: FinishReason::Stop,
+        stop_sequence: None,
         prefill_secs: 1.85,
         prefill_eval_secs: 1.85,
         decode_secs: 5.73,
@@ -353,6 +386,7 @@ fn splash_style_speed_log_formatting() {
         cached_prompt_tokens: 27_052,
         completion_tokens: 1,
         finish_reason: FinishReason::Length,
+        stop_sequence: None,
         prefill_secs: 0.58,
         prefill_eval_secs: 0.05,
         decode_secs: 0.001,
@@ -421,6 +455,10 @@ impl HangingBackend {
 impl InferenceBackend for HangingBackend {
     fn model_info(&self) -> &ModelInfo {
         &self.info
+    }
+
+    fn count_tokens(&self, _input: &PromptInput) -> Result<usize> {
+        Ok(16)
     }
 
     fn generate(&self, _req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
@@ -671,4 +709,449 @@ async fn serve_exits_promptly_on_shutdown_during_active_sse_generation() {
         .expect("client stream did not close after server shutdown")
         .unwrap();
     assert!(response_text.contains("200 OK"));
+}
+
+#[tokio::test]
+async fn anthropic_messages_non_streaming_text_thinking_and_stop_sequence() {
+    let backend = Arc::new(MockBackend::new());
+    let app = build_router(backend.clone());
+
+    let req_json = serde_json::json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 512,
+        "system": [
+            {"type": "text", "text": "Be concise.", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "Always show math."}
+        ],
+        "thinking": {"type": "enabled", "budget_tokens": 8192},
+        "output_config": {
+            "format": {
+                "type": "json_schema",
+                "schema": {"type": "object", "properties": {"answer": {"type": "number"}}}
+            }
+        },
+        "stop_sequences": ["DONE"],
+        "messages": [{"role": "user", "content": "What is 2+2?"}]
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("anthropic-version", "2023-06-01")
+                .header("x-api-key", "mist")
+                .body(Body::from(req_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["type"], "message");
+    assert_eq!(v["role"], "assistant");
+    assert_eq!(v["model"], "claude-sonnet-4-5");
+    assert!(v["id"].as_str().unwrap().starts_with("msg_"));
+    assert_eq!(v["stop_reason"], "stop_sequence");
+    assert_eq!(v["stop_sequence"], "DONE");
+    assert_eq!(v["content"][0]["type"], "thinking");
+    assert_eq!(v["content"][0]["thinking"], "2+2=4");
+    assert_eq!(v["content"][0]["signature"], "");
+    assert_eq!(v["content"][1]["type"], "text");
+    assert_eq!(v["content"][1]["text"], "4");
+    assert_eq!(v["usage"]["input_tokens"], 18);
+    assert_eq!(v["usage"]["cache_read_input_tokens"], 0);
+    assert_eq!(v["usage"]["output_tokens"], 5);
+
+    let captured = backend.take_last_req().unwrap();
+    match captured.input {
+        PromptInput::Chat {
+            system, settings, ..
+        } => {
+            assert_eq!(system.as_deref(), Some("Be concise.\n\nAlways show math."));
+            assert_eq!(settings.reasoning_effort, ReasoningEffort::High);
+            assert!(settings.json_schema.is_some());
+        }
+        _ => panic!("expected Chat input"),
+    }
+    assert_eq!(captured.sampling.max_tokens, 512);
+    assert_eq!(captured.sampling.stop, vec!["DONE"]);
+}
+
+#[tokio::test]
+async fn anthropic_messages_non_streaming_tool_use_and_cache_usage() {
+    let backend = Arc::new(MockBackend::new());
+    let app = build_router(backend.clone());
+
+    let req_json = serde_json::json!({
+        "max_tokens": 1024,
+        "system": "Use tools when asked.",
+        "thinking": {"type": "disabled"},
+        "tools": [
+            {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            },
+            {
+                "name": "unused_tool",
+                "input_schema": {"type": "object"}
+            }
+        ],
+        "tool_choice": {"type": "tool", "name": "get_weather"},
+        "messages": [{"role": "user", "content": "Weather in Paris?"}]
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(req_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["stop_reason"], "tool_use");
+    assert_eq!(v["stop_sequence"], serde_json::Value::Null);
+    assert_eq!(v["content"][0]["type"], "thinking");
+    assert_eq!(v["content"][0]["thinking"], "Need weather");
+    assert_eq!(v["content"][1]["type"], "tool_use");
+    assert_eq!(v["content"][1]["id"], "call_0");
+    assert_eq!(v["content"][1]["name"], "get_weather");
+    assert_eq!(v["content"][1]["input"]["city"], "Paris");
+    // Total prompt tokens = 40, cached = 20 -> uncached input_tokens = 20, cache_read = 20.
+    assert_eq!(v["usage"]["input_tokens"], 20);
+    assert_eq!(v["usage"]["cache_read_input_tokens"], 20);
+    assert_eq!(v["usage"]["cache_creation_input_tokens"], 0);
+    assert_eq!(v["usage"]["output_tokens"], 12);
+
+    // Verify tool_choice filtered tools and converted input_schema -> OpenAI function parameters.
+    let captured = backend.take_last_req().unwrap();
+    match captured.input {
+        PromptInput::Chat {
+            tools_json,
+            settings,
+            ..
+        } => {
+            assert_eq!(settings.reasoning_effort, ReasoningEffort::None);
+            let parsed_tools: serde_json::Value =
+                serde_json::from_str(tools_json.as_deref().unwrap()).unwrap();
+            let arr = parsed_tools.as_array().unwrap();
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["type"], "function");
+            assert_eq!(arr[0]["function"]["name"], "get_weather");
+            assert_eq!(arr[0]["function"]["description"], "Fetch weather");
+            assert_eq!(
+                arr[0]["function"]["parameters"]["properties"]["city"]["type"],
+                "string"
+            );
+        }
+        _ => panic!("expected Chat input"),
+    }
+}
+
+fn parse_sse_events(body: &str) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    for frame in body.split("\n\n") {
+        let mut event_name = String::new();
+        let mut data_lines = Vec::new();
+        for line in frame.lines() {
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_name = ev.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.trim());
+            }
+        }
+        if !data_lines.is_empty() {
+            let joined = data_lines.join("\n");
+            let val: serde_json::Value = serde_json::from_str(&joined)
+                .unwrap_or_else(|e| panic!("invalid JSON in SSE frame `{joined}`: {e}"));
+            out.push((event_name, val));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn anthropic_messages_streaming_sse_text_and_tools() {
+    let app = build_router(Arc::new(MockBackend::new()));
+
+    // 1. Streaming thinking + text
+    let req_json = serde_json::json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 256,
+        "messages": [{"role": "user", "content": "What is 2+2?"}],
+        "stream": true
+    });
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(req_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(!text.contains("[DONE]"));
+
+    let events = parse_sse_events(&text);
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ]
+    );
+    assert_eq!(events[0].1["message"]["model"], "claude-sonnet-4-5");
+    assert_eq!(events[0].1["message"]["usage"]["input_tokens"], 18);
+    assert_eq!(events[1].1["index"], 0);
+    assert_eq!(events[1].1["content_block"]["type"], "thinking");
+    assert_eq!(events[2].1["delta"]["type"], "thinking_delta");
+    assert_eq!(events[2].1["delta"]["thinking"], "2+2=4");
+    assert_eq!(events[3].1["delta"]["type"], "signature_delta");
+    assert_eq!(events[3].1["delta"]["signature"], "");
+    assert_eq!(events[4].1["index"], 0);
+    assert_eq!(events[5].1["index"], 1);
+    assert_eq!(events[5].1["content_block"]["type"], "text");
+    assert_eq!(events[6].1["delta"]["type"], "text_delta");
+    assert_eq!(events[6].1["delta"]["text"], "4");
+    assert_eq!(events[7].1["index"], 1);
+    assert_eq!(events[8].1["delta"]["stop_reason"], "end_turn");
+    assert_eq!(events[8].1["usage"]["output_tokens"], 5);
+    assert_eq!(events[9].1["type"], "message_stop");
+
+    // 2. Streaming tool_use
+    let tool_req = serde_json::json!({
+        "max_tokens": 256,
+        "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "stream": true
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(tool_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    let events = parse_sse_events(&text);
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ]
+    );
+    assert_eq!(events[0].1["message"]["usage"]["input_tokens"], 20);
+    assert_eq!(
+        events[0].1["message"]["usage"]["cache_read_input_tokens"],
+        20
+    );
+    assert_eq!(events[5].1["index"], 1);
+    assert_eq!(events[5].1["content_block"]["type"], "tool_use");
+    assert_eq!(events[5].1["content_block"]["id"], "call_0");
+    assert_eq!(events[5].1["content_block"]["name"], "get_weather");
+    assert_eq!(events[6].1["delta"]["type"], "input_json_delta");
+    let partial: serde_json::Value =
+        serde_json::from_str(events[6].1["delta"]["partial_json"].as_str().unwrap()).unwrap();
+    assert_eq!(partial["city"], "Paris");
+    assert_eq!(events[8].1["delta"]["stop_reason"], "tool_use");
+    assert_eq!(events[8].1["usage"]["output_tokens"], 12);
+}
+
+#[tokio::test]
+async fn anthropic_count_tokens_and_error_envelopes() {
+    let app = build_router(Arc::new(MockBackend::new()));
+
+    // Valid /v1/messages/count_tokens
+    let count_req = serde_json::json!({
+        "model": "claude-sonnet-4-5",
+        "system": "Be helpful.",
+        "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
+        "messages": [{"role": "user", "content": "Hello"}]
+    });
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages/count_tokens")
+                .header("content-type", "application/json")
+                .body(Body::from(count_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // MockBackend: 10 base + 7 (1 msg) + 5 (system) + 12 (tools) = 34
+    assert_eq!(v["input_tokens"], 34);
+
+    // Invalid max_tokens=0 -> Anthropic JSON error envelope
+    let bad_req = serde_json::json!({
+        "max_tokens": 0,
+        "messages": [{"role": "user", "content": "Hi"}]
+    });
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(bad_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["type"], "error");
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+
+    // Malformed JSON -> still returns Anthropic JSON error envelope
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from("{not valid json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["type"], "error");
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn shutdown_cancels_active_anthropic_streaming_and_non_streaming() {
+    // 1. Streaming cancellation
+    let (backend, started_rx) = HangingBackend::new();
+    let backend = Arc::new(backend);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let app = build_router_with_shutdown(backend.clone(), shutdown_rx);
+
+    let req_json = serde_json::json!({
+        "max_tokens": 128,
+        "messages": [{"role": "user", "content": "Write a story"}],
+        "stream": true
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(req_json.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    started_rx.await.unwrap();
+
+    let mut body = res.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(1), body.frame())
+        .await
+        .expect("timed out waiting for first Anthropic SSE frame")
+        .expect("stream ended prematurely")
+        .unwrap();
+    let first_bytes = first.into_data().unwrap();
+    assert!(std::str::from_utf8(&first_bytes)
+        .unwrap()
+        .contains("message_start"));
+
+    shutdown_tx.send(true).unwrap();
+    let drain = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(frame) = body.frame().await {
+            let _ = frame.unwrap();
+        }
+    })
+    .await;
+    assert!(drain.is_ok(), "Anthropic SSE stream hung after shutdown");
+    assert!(backend.is_receiver_closed());
+
+    // 2. Non-streaming cancellation
+    let (backend2, started_rx2) = HangingBackend::new();
+    let backend2 = Arc::new(backend2);
+    let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+    let app2 = build_router_with_shutdown(backend2.clone(), shutdown_rx2);
+
+    let req_json2 = serde_json::json!({
+        "max_tokens": 128,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "stream": false
+    });
+    let req_task = tokio::spawn(async move {
+        app2.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(req_json2.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+    started_rx2.await.unwrap();
+    shutdown_tx2.send(true).unwrap();
+
+    let res2 = tokio::time::timeout(Duration::from_secs(1), req_task)
+        .await
+        .expect("Anthropic non-streaming handler hung after shutdown")
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body2 = res2.into_body().collect().await.unwrap().to_bytes();
+    let v2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(v2["type"], "error");
+    assert_eq!(v2["error"]["type"], "overloaded_error");
+    assert!(backend2.is_receiver_closed());
 }

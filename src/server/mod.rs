@@ -1,7 +1,8 @@
-//! Production OpenAI-compatible HTTP server (`axum` + `tokio`) with SSE streaming,
-//! multimodal vision (`image_url`), native tool calls, JSON Schema, reasoning, and
+//! Production OpenAI- and Anthropic-compatible HTTP server (`axum` + `tokio`) with SSE streaming,
+//! multimodal vision, native tool calls, JSON Schema, reasoning, token counting, and
 //! automatic client-disconnect cancellation.
 
+mod anthropic;
 mod format;
 mod handlers;
 mod sse;
@@ -22,7 +23,7 @@ use axum::Router;
 use tokio::sync::{mpsc, oneshot, watch};
 use tower_http::cors::CorsLayer;
 
-use crate::engine::{EngineHandle, GenerateEvent, GenerateRequest, ModelInfo};
+use crate::engine::{EngineHandle, GenerateEvent, GenerateRequest, ModelInfo, PromptInput};
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB for base64 multimodal images
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -31,6 +32,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 pub trait InferenceBackend: Send + Sync + 'static {
     fn model_info(&self) -> &ModelInfo;
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>>;
+    fn count_tokens(&self, input: &PromptInput) -> Result<usize>;
     fn shutdown(&self) {}
 }
 
@@ -41,6 +43,10 @@ impl InferenceBackend for EngineHandle {
 
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
         EngineHandle::generate(self, req)
+    }
+
+    fn count_tokens(&self, input: &PromptInput) -> Result<usize> {
+        EngineHandle::count_tokens(self, input)
     }
 
     fn shutdown(&self) {
@@ -82,7 +88,7 @@ pub(super) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Build the Axum router with all OpenAI-compatible + health endpoints.
+/// Build the Axum router with all OpenAI-compatible, Anthropic-compatible, and health endpoints.
 pub fn build_router(backend: Arc<dyn InferenceBackend>) -> Router {
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     build_router_with_shutdown(backend, shutdown_rx)
@@ -101,6 +107,11 @@ fn build_router_with_shutdown(
             post(handlers::chat_completions_handler),
         )
         .route("/v1/completions", post(handlers::completions_handler))
+        .route("/v1/messages", post(anthropic::messages_handler))
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic::count_tokens_handler),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -122,7 +133,7 @@ pub async fn serve(engine: EngineHandle, cfg: ServerConfig) -> Result<()> {
         info.id, info.backend
     );
     eprintln!(
-        "[mist] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions"
+        "[mist] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/messages, POST /v1/messages/count_tokens"
     );
 
     let (_signal_guard, first_rx, second_rx) = install_shutdown_signals();

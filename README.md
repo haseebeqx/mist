@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/haseeb)
 
-Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI-compatible HTTP server for official unmodified MXFP4 Mistral models (**`mistralai/NemoChonk-Nano-95B-A7B-Preview`** and **`mistralai/NemoChonk-Flash-422B-A24B-Preview`**) on Apple Silicon.
+Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI- & Anthropic-compatible HTTP server for official unmodified MXFP4 Mistral models (**`mistralai/NemoChonk-Nano-95B-A7B-Preview`** and **`mistralai/NemoChonk-Flash-422B-A24B-Preview`**) on Apple Silicon.
 
 `mist` ships as a single self-contained ~5.3 MiB native binary with embedded Metal Shading Language (MSL) kernels, zero Python/runtime dependencies, zero weight conversion, and full **1,048,576-token (1M)** context support on 32–128+ GiB Macs.
 
@@ -113,7 +113,7 @@ hf download mistralai/NemoChonk-Flash-422B-A24B-Preview
 
 ## Usage
 
-### 1. OpenAI-Compatible HTTP Server
+### 1. OpenAI- & Anthropic-Compatible HTTP Server
 
 ```bash
 mist serve
@@ -128,8 +128,29 @@ mist serve --kv-bf16
 | :--- | :--- |
 | `GET /health` | Liveness status, loaded model, backend, `max_context`, vision/MTP flags, and live memory telemetry |
 | `GET /v1/models` | OpenAI model list with `max_model_len` |
-| `POST /v1/chat/completions` | Streaming SSE & non-streaming JSON chat: `reasoning_effort` (`low`/`high`/`max`/`none`), `reasoning_content`, `tools`/`tool_calls`, `response_format` (`json_schema` / `json_object`), multimodal `image_url` (base64 data URI), `stream_options.include_usage`, `temperature`, `top_p`, `min_p`, `top_k`, `seed`, `stop` |
+| `POST /v1/chat/completions` | OpenAI streaming SSE & non-streaming JSON chat: `reasoning_effort` (`low`/`high`/`max`/`none`), `reasoning_content`, `tools`/`tool_calls`, `response_format` (`json_schema` / `json_object`), multimodal `image_url` (base64 data URI), `stream_options.include_usage`, `temperature`, `top_p`, `min_p`, `top_k`, `seed`, `stop` |
 | `POST /v1/completions` | Raw text completions and Fill-In-The-Middle (FIM) via `suffix` |
+| `POST /v1/messages` | Anthropic Messages API (streaming SSE & non-streaming JSON): `system` (string or text blocks), extended `thinking` (`enabled`/`adaptive`/`disabled`), `output_config` (`effort`, `format.json_schema`), `tools`/`tool_choice`/`tool_use`/`tool_result`, multimodal base64 `image` blocks, `stop_sequences`, and prefix-cache `cache_read_input_tokens` |
+| `POST /v1/messages/count_tokens` | Anthropic exact prompt token counting (`{"input_tokens": N}`) |
+
+**Anthropic Messages API & Claude Code:**
+
+```bash
+# Direct Anthropic Messages API request
+curl -N http://127.0.0.1:8080/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "max_tokens": 512,
+    "messages": [{"role": "user", "content": "Write a concise Rust binary search."}],
+    "stream": true
+  }'
+
+# Point Claude Code at local mist
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=mist \
+  claude --model mistralai/NemoChonk-Nano-95B-A7B-Preview
+```
 
 **Streaming chat (`curl`):**
 

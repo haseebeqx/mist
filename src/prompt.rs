@@ -4,12 +4,16 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::config::MistralParams;
+use crate::config::{MistralParams, VisionEncoderConfig};
+use crate::engine::PromptInput;
 use crate::tokenizer::{
     ChatMessage, ChatRole, ContentPart, FormattedPrompt, ModelSettings, TekkenTokenizer, ToolCall,
     TOK_BOS,
 };
-use crate::vision::{load_image_source, preprocess_image, VisionEncoder};
+use crate::vision::{
+    build_image_token_grid, compute_image_token_grid, load_image_source, preprocess_image,
+    VisionEncoder,
+};
 use crate::weights::SafetensorsStore;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -225,6 +229,419 @@ pub fn parse_openai_messages_value(val: &serde_json::Value) -> Result<Vec<RawCha
         });
     }
     Ok(out)
+}
+
+fn parse_anthropic_image_source(
+    block: &serde_json::Map<String, serde_json::Value>,
+    ctx: &str,
+) -> Result<String> {
+    let source = block
+        .get("source")
+        .and_then(|v| v.as_object())
+        .with_context(|| format!("{ctx} image block missing object field 'source'"))?;
+    let source_type = source
+        .get("type")
+        .and_then(|v| v.as_str())
+        .with_context(|| format!("{ctx} image.source missing string field 'type'"))?;
+    match source_type {
+        "base64" => {
+            let media_type = source
+                .get("media_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image/png");
+            let data = source
+                .get("data")
+                .and_then(|v| v.as_str())
+                .with_context(|| {
+                    format!("{ctx} base64 image.source missing string field 'data'")
+                })?;
+            Ok(format!("data:{media_type};base64,{data}"))
+        }
+        "url" => {
+            let url = source
+                .get("url")
+                .and_then(|v| v.as_str())
+                .with_context(|| format!("{ctx} url image.source missing string field 'url'"))?;
+            Ok(url.to_string())
+        }
+        other => bail!("{ctx} has unsupported image.source.type '{other}'"),
+    }
+}
+
+fn parse_anthropic_document_text(
+    block: &serde_json::Map<String, serde_json::Value>,
+    ctx: &str,
+) -> Result<Option<String>> {
+    let source = block
+        .get("source")
+        .and_then(|v| v.as_object())
+        .with_context(|| format!("{ctx} document block missing object field 'source'"))?;
+    let source_type = source
+        .get("type")
+        .and_then(|v| v.as_str())
+        .with_context(|| format!("{ctx} document.source missing string field 'type'"))?;
+    match source_type {
+        "text" => {
+            let data = source
+                .get("data")
+                .and_then(|v| v.as_str())
+                .with_context(|| {
+                    format!("{ctx} text document.source missing string field 'data'")
+                })?;
+            if data.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(data.to_string()))
+            }
+        }
+        other => bail!(
+            "{ctx} has unsupported document.source.type '{other}' (only plain 'text' documents are supported)"
+        ),
+    }
+}
+
+/// Parse an Anthropic Messages API `messages` JSON array into Mistral `RawChatMessage`s.
+///
+/// Supports string or content-block arrays for `user` (`text`, `image`, `tool_result`,
+/// `document`) and `assistant` (`text`, `thinking`, `redacted_thinking`, `tool_use`).
+/// `tool_result` blocks inside a `user` message are expanded into native `ChatRole::Tool`
+/// messages while preserving relative ordering with any sibling `text`/`image` blocks.
+pub fn parse_anthropic_messages_value(val: &serde_json::Value) -> Result<Vec<RawChatMessage>> {
+    let arr = val
+        .as_array()
+        .context("`messages` must be a JSON array of message objects")?;
+    let mut out = Vec::with_capacity(arr.len());
+
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .with_context(|| format!("messages[{idx}] must be a JSON object"))?;
+        let role_str = obj
+            .get("role")
+            .and_then(|v| v.as_str())
+            .with_context(|| format!("messages[{idx}] missing string field 'role'"))?;
+        let content = obj
+            .get("content")
+            .with_context(|| format!("messages[{idx}] missing field 'content'"))?;
+
+        match role_str {
+            "user" => match content {
+                serde_json::Value::String(s) => {
+                    let mut parts = Vec::new();
+                    if !s.is_empty() {
+                        parts.push(RawPart::Text(s.clone()));
+                    }
+                    out.push(RawChatMessage::user(parts));
+                }
+                serde_json::Value::Array(blocks) => {
+                    let mut user_parts: Vec<RawPart> = Vec::new();
+                    let mut emitted_any = false;
+
+                    for (bidx, block_val) in blocks.iter().enumerate() {
+                        let ctx = format!("messages[{idx}].content[{bidx}]");
+                        let bobj = block_val
+                            .as_object()
+                            .with_context(|| format!("{ctx} must be an object"))?;
+                        let btype = bobj
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .with_context(|| format!("{ctx} missing string field 'type'"))?;
+
+                        match btype {
+                            "text" => {
+                                let t = bobj
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .with_context(|| format!("{ctx} text block missing 'text'"))?;
+                                if !t.is_empty() {
+                                    user_parts.push(RawPart::Text(t.to_string()));
+                                }
+                            }
+                            "image" => {
+                                let src = parse_anthropic_image_source(bobj, &ctx)?;
+                                user_parts.push(RawPart::ImageSource(src));
+                            }
+                            "document" => {
+                                if let Some(text) = parse_anthropic_document_text(bobj, &ctx)? {
+                                    user_parts.push(RawPart::Text(text));
+                                }
+                            }
+                            "tool_result" => {
+                                if !user_parts.is_empty() {
+                                    out.push(RawChatMessage::user(std::mem::take(&mut user_parts)));
+                                }
+                                let tool_use_id = bobj
+                                    .get("tool_use_id")
+                                    .and_then(|v| v.as_str())
+                                    .with_context(|| {
+                                        format!("{ctx} tool_result missing string 'tool_use_id'")
+                                    })?
+                                    .to_string();
+                                let is_error = bobj
+                                    .get("is_error")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                let mut tool_parts: Vec<RawPart> = Vec::new();
+                                if is_error {
+                                    tool_parts.push(RawPart::Text("Error: ".to_string()));
+                                }
+                                if let Some(tr_content) = bobj.get("content") {
+                                    match tr_content {
+                                        serde_json::Value::Null => {}
+                                        serde_json::Value::String(s) => {
+                                            if !s.is_empty() {
+                                                tool_parts.push(RawPart::Text(s.clone()));
+                                            }
+                                        }
+                                        serde_json::Value::Array(sub_blocks) => {
+                                            for (sidx, sub) in sub_blocks.iter().enumerate() {
+                                                let sctx = format!("{ctx}.content[{sidx}]");
+                                                let sobj = sub.as_object().with_context(|| {
+                                                    format!("{sctx} must be an object")
+                                                })?;
+                                                let stype = sobj
+                                                    .get("type")
+                                                    .and_then(|v| v.as_str())
+                                                    .with_context(|| {
+                                                        format!("{sctx} missing 'type'")
+                                                    })?;
+                                                match stype {
+                                                    "text" => {
+                                                        let t = sobj
+                                                            .get("text")
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or("");
+                                                        if !t.is_empty() {
+                                                            tool_parts
+                                                                .push(RawPart::Text(t.to_string()));
+                                                        }
+                                                    }
+                                                    "image" => {
+                                                        let src = parse_anthropic_image_source(
+                                                            sobj, &sctx,
+                                                        )?;
+                                                        tool_parts.push(RawPart::ImageSource(src));
+                                                    }
+                                                    "document" => {
+                                                        if let Some(text) =
+                                                            parse_anthropic_document_text(
+                                                                sobj, &sctx,
+                                                            )?
+                                                        {
+                                                            tool_parts.push(RawPart::Text(text));
+                                                        }
+                                                    }
+                                                    other => bail!(
+                                                        "{sctx} has unsupported tool_result content type '{other}'"
+                                                    ),
+                                                }
+                                            }
+                                        }
+                                        other => {
+                                            tool_parts.push(RawPart::Text(other.to_string()));
+                                        }
+                                    }
+                                }
+                                out.push(RawChatMessage {
+                                    role: ChatRole::Tool,
+                                    parts: tool_parts,
+                                    reasoning: None,
+                                    tool_calls: Vec::new(),
+                                    tool_call_id: Some(tool_use_id),
+                                });
+                                emitted_any = true;
+                            }
+                            other => {
+                                bail!("{ctx} has unsupported user content block type '{other}'")
+                            }
+                        }
+                    }
+
+                    if !user_parts.is_empty() || !emitted_any {
+                        out.push(RawChatMessage::user(user_parts));
+                    }
+                }
+                _ => bail!("messages[{idx}].content must be a string or an array of blocks"),
+            },
+            "assistant" => {
+                let mut parts: Vec<RawPart> = Vec::new();
+                let mut reasoning_chunks: Vec<String> = Vec::new();
+                let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+                match content {
+                    serde_json::Value::String(s) => {
+                        if !s.is_empty() {
+                            parts.push(RawPart::Text(s.clone()));
+                        }
+                    }
+                    serde_json::Value::Array(blocks) => {
+                        for (bidx, block_val) in blocks.iter().enumerate() {
+                            let ctx = format!("messages[{idx}].content[{bidx}]");
+                            let bobj = block_val
+                                .as_object()
+                                .with_context(|| format!("{ctx} must be an object"))?;
+                            let btype = bobj
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .with_context(|| format!("{ctx} missing string field 'type'"))?;
+
+                            match btype {
+                                "text" => {
+                                    let t =
+                                        bobj.get("text").and_then(|v| v.as_str()).with_context(
+                                            || format!("{ctx} text block missing 'text'"),
+                                        )?;
+                                    if !t.is_empty() {
+                                        parts.push(RawPart::Text(t.to_string()));
+                                    }
+                                }
+                                "thinking" => {
+                                    let t =
+                                        bobj.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+                                    if !t.is_empty() {
+                                        reasoning_chunks.push(t.to_string());
+                                    }
+                                }
+                                "redacted_thinking" => {}
+                                "tool_use" => {
+                                    let id = bobj
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    let name = bobj
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .with_context(|| {
+                                            format!("{ctx} tool_use block missing string 'name'")
+                                        })?
+                                        .to_string();
+                                    let arguments = match bobj.get("input") {
+                                        Some(serde_json::Value::Null) | None => "{}".to_string(),
+                                        Some(serde_json::Value::String(s)) => s.clone(),
+                                        Some(v) => serde_json::to_string(v)?,
+                                    };
+                                    tool_calls.push(ToolCall {
+                                        id,
+                                        name,
+                                        arguments,
+                                    });
+                                }
+                                other => bail!(
+                                    "{ctx} has unsupported assistant content block type '{other}'"
+                                ),
+                            }
+                        }
+                    }
+                    _ => bail!("messages[{idx}].content must be a string or an array of blocks"),
+                }
+
+                let reasoning = if reasoning_chunks.is_empty() {
+                    None
+                } else {
+                    Some(reasoning_chunks.join("\n"))
+                };
+                out.push(RawChatMessage {
+                    role: ChatRole::Assistant,
+                    parts,
+                    reasoning,
+                    tool_calls,
+                    tool_call_id: None,
+                });
+            }
+            other => bail!(
+                "messages[{idx}] has unsupported role '{other}' (expected 'user' or 'assistant')"
+            ),
+        }
+    }
+
+    Ok(out)
+}
+
+/// Count exact prompt tokens without loading the vision tower or mutating model state.
+pub fn count_prompt_tokens(
+    tokenizer: &TekkenTokenizer,
+    vision_cfg: Option<&VisionEncoderConfig>,
+    input: &PromptInput,
+) -> Result<usize> {
+    let encode_parts_for_count = |raw_parts: &[RawPart]| -> Result<Vec<ContentPart>> {
+        let mut parts = Vec::with_capacity(raw_parts.len());
+        for rp in raw_parts {
+            match rp {
+                RawPart::Text(s) => parts.push(ContentPart::Text(s.clone())),
+                RawPart::ImageSource(src) => {
+                    let vcfg = vision_cfg.context("model does not support vision inputs")?;
+                    let rgb = load_image_source(src)?;
+                    let (tw, th) = compute_image_token_grid(rgb.width, rgb.height, vcfg);
+                    let token_ids = build_image_token_grid(tw, th, vcfg);
+                    parts.push(ContentPart::Image {
+                        token_ids,
+                        emb_start_row: 0,
+                        image_token_id: vcfg.image_token_id,
+                    });
+                }
+            }
+        }
+        Ok(parts)
+    };
+
+    match input {
+        PromptInput::Chat {
+            messages,
+            system,
+            tools_json,
+            settings,
+        } => {
+            let mut chat_msgs = Vec::with_capacity(messages.len());
+            for rm in messages {
+                chat_msgs.push(ChatMessage {
+                    role: rm.role,
+                    parts: encode_parts_for_count(&rm.parts)?,
+                    reasoning: rm.reasoning.clone(),
+                    tool_calls: rm.tool_calls.clone(),
+                    tool_call_id: rm.tool_call_id.clone(),
+                });
+            }
+            let formatted = tokenizer.format_chat_structured(
+                settings,
+                system.as_deref(),
+                tools_json.as_deref(),
+                &chat_msgs,
+            );
+            Ok(formatted.token_ids.len())
+        }
+        PromptInput::Completion {
+            prompt,
+            suffix,
+            images,
+        } => {
+            if let Some(suf) = suffix {
+                return Ok(tokenizer.format_fim(prompt, suf).token_ids.len());
+            }
+            let raw_parts = split_prompt_with_images(prompt, images)?;
+            let parts = encode_parts_for_count(&raw_parts)?;
+            let mut count = 1usize; // TOK_BOS
+            for part in &parts {
+                match part {
+                    ContentPart::Text(s) => count += tokenizer.encode_ordinary(s).len(),
+                    ContentPart::Image { token_ids, .. } => count += token_ids.len(),
+                }
+            }
+            Ok(count)
+        }
+        PromptInput::InteractiveTurn {
+            text,
+            images,
+            system,
+            settings,
+        } => {
+            let raw_parts = split_prompt_with_images(text, images)?;
+            let parts = encode_parts_for_count(&raw_parts)?;
+            let msg = ChatMessage::user_parts(parts);
+            let formatted =
+                tokenizer.format_chat_structured(settings, system.as_deref(), None, &[msg]);
+            Ok(formatted.token_ids.len())
+        }
+    }
 }
 
 /// Encode raw messages into `ChatMessage` + flattened image embedding table.
@@ -445,5 +862,77 @@ mod tests {
         assert_eq!(parsed[2].tool_calls.len(), 1);
         assert_eq!(parsed[2].tool_calls[0].name, "get_weather");
         assert_eq!(parsed[3].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn parse_anthropic_messages_handles_text_images_thinking_and_tools() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"[
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Inspect this"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                    {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "doc body"}}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Step 1", "signature": "sig"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "text", "text": "Checking now."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny 22C"},
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": true, "content": [
+                        {"type": "text", "text": "timeout"},
+                        {"type": "image", "source": {"type": "url", "url": "data:image/jpeg;base64,BBBB"}}
+                    ]},
+                    {"type": "text", "text": "Summarize."}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_3", "content": "only tool result"}
+                ]}
+            ]"#,
+        )
+        .unwrap();
+
+        let parsed = parse_anthropic_messages_value(&json).unwrap();
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0].role, ChatRole::User);
+        assert_eq!(parsed[0].parts.len(), 3);
+        assert!(
+            matches!(&parsed[0].parts[1], RawPart::ImageSource(s) if s == "data:image/png;base64,AAAA")
+        );
+        assert!(matches!(&parsed[0].parts[2], RawPart::Text(s) if s == "doc body"));
+
+        assert_eq!(parsed[1].role, ChatRole::Assistant);
+        assert_eq!(parsed[1].reasoning.as_deref(), Some("Step 1"));
+        assert!(matches!(&parsed[1].parts[0], RawPart::Text(s) if s == "Checking now."));
+        assert_eq!(parsed[1].tool_calls.len(), 1);
+        assert_eq!(parsed[1].tool_calls[0].id.as_deref(), Some("toolu_1"));
+        assert_eq!(parsed[1].tool_calls[0].name, "get_weather");
+        assert_eq!(parsed[1].tool_calls[0].arguments, r#"{"city":"Paris"}"#);
+
+        assert_eq!(parsed[2].role, ChatRole::Tool);
+        assert_eq!(parsed[2].tool_call_id.as_deref(), Some("toolu_1"));
+        assert!(matches!(&parsed[2].parts[0], RawPart::Text(s) if s == "Sunny 22C"));
+
+        assert_eq!(parsed[3].role, ChatRole::Tool);
+        assert_eq!(parsed[3].tool_call_id.as_deref(), Some("toolu_2"));
+        assert_eq!(parsed[3].parts.len(), 3);
+        assert!(matches!(&parsed[3].parts[0], RawPart::Text(s) if s == "Error: "));
+        assert!(matches!(&parsed[3].parts[1], RawPart::Text(s) if s == "timeout"));
+        assert!(
+            matches!(&parsed[3].parts[2], RawPart::ImageSource(s) if s == "data:image/jpeg;base64,BBBB")
+        );
+
+        assert_eq!(parsed[4].role, ChatRole::User);
+        assert!(matches!(&parsed[4].parts[0], RawPart::Text(s) if s == "Summarize."));
+
+        // User message with ONLY a tool_result emits only ChatRole::Tool (no empty user turn).
+        assert_eq!(parsed[5].role, ChatRole::Tool);
+        assert_eq!(parsed[5].tool_call_id.as_deref(), Some("toolu_3"));
+
+        // Unsupported role rejected.
+        let bad_role = serde_json::json!([{"role": "system", "content": "nope"}]);
+        assert!(parse_anthropic_messages_value(&bad_role).is_err());
     }
 }

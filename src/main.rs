@@ -90,7 +90,7 @@ impl EngineArgs {
 #[command(
     name = "mist",
     version,
-    about = "Lossless Apple Silicon inference engine & OpenAI-compatible HTTP server for MXFP4 Mistral"
+    about = "Lossless Apple Silicon inference engine & OpenAI/Anthropic-compatible HTTP server for MXFP4 Mistral"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -99,7 +99,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Start the OpenAI-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`).
+    /// Start the OpenAI/Anthropic-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health`).
     Serve {
         #[command(flatten)]
         engine: EngineArgs,

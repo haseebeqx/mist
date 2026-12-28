@@ -64,6 +64,7 @@ pub struct TokenOutputParser {
     max_stop_len: usize,
     pending_content: String,
     stop_hit: bool,
+    matched_stop_sequence: Option<String>,
 }
 
 impl TokenOutputParser {
@@ -84,11 +85,16 @@ impl TokenOutputParser {
             max_stop_len,
             pending_content: String::new(),
             stop_hit: false,
+            matched_stop_sequence: None,
         }
     }
 
     pub fn stop_hit(&self) -> bool {
         self.stop_hit
+    }
+
+    pub fn stop_sequence(&self) -> Option<&str> {
+        self.matched_stop_sequence.as_deref()
     }
 
     pub fn has_tool_calls(&self) -> bool {
@@ -172,20 +178,24 @@ impl TokenOutputParser {
         self.pending_content.push_str(piece);
 
         // Find the earliest occurrence of any stop sequence in `pending_content`.
-        let mut earliest: Option<usize> = None;
+        let mut earliest: Option<(usize, &str)> = None;
         for stop in &self.stop_sequences {
             if let Some(pos) = self.pending_content.find(stop.as_str()) {
-                earliest = Some(match earliest {
-                    Some(cur) => cur.min(pos),
-                    None => pos,
-                });
+                let replace = match earliest {
+                    Some((cur, _)) => pos < cur,
+                    None => true,
+                };
+                if replace {
+                    earliest = Some((pos, stop.as_str()));
+                }
             }
         }
-        if let Some(pos) = earliest {
+        if let Some((pos, matched)) = earliest {
             if pos > 0 {
                 let emit = self.pending_content[..pos].to_string();
                 out.push(OutputDelta::Content(emit));
             }
+            self.matched_stop_sequence = Some(matched.to_string());
             self.pending_content.clear();
             self.stop_hit = true;
             return;
@@ -318,6 +328,7 @@ mod tests {
             }
         }
         assert!(parser.stop_hit());
+        assert_eq!(parser.stop_sequence(), Some("END!"));
         for delta in parser.finish() {
             if let OutputDelta::Content(s) = delta {
                 emitted.push_str(&s);
