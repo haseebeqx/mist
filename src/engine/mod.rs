@@ -51,9 +51,6 @@ pub struct EngineConfig {
     pub prefix_cache_dir: Option<PathBuf>,
     /// Force pure CPU backend (`SpinPool` NEON + Apple AMX) instead of Direct Metal 3 GPU.
     pub force_cpu: bool,
-    /// Store DSA `K+V` in BF16 (`2x` smaller KV, `2x` deeper in-RAM context, `-46%` NVMe spill
-    /// traffic) while keeping Lightning Indexer `idx_k` strictly F32. Default `false` (`L-Exact` F32).
-    pub kv_bf16: bool,
     /// Maximum concurrent active sessions (`None` = auto-calibrated by RAM & expert residency:
     /// `4` on Deep-NVMe / `<=40 GiB`, `8` on `48–96 GiB`, `16` on `128+ GiB`).
     pub max_sessions: Option<usize>,
@@ -66,7 +63,6 @@ impl Default for EngineConfig {
             headroom_bytes: None,
             prefix_cache_dir: default_prefix_cache_dir(),
             force_cpu: false,
-            kv_bf16: false,
             max_sessions: None,
         }
     }
@@ -114,7 +110,7 @@ impl Default for SamplingParams {
             max_tokens: 2048,
             temperature: 0.0,
             top_p: 1.0,
-            min_p: 0.005,
+            min_p: 0.0,
             top_k: 0,
             seed: None,
             stop: Vec::new(),
@@ -357,12 +353,11 @@ fn derive_max_context(
     n_dsa: usize,
     has_mtp: bool,
     metal_enabled: bool,
-    kv_bf16: bool,
     plan: &MemoryPlan,
 ) -> usize {
     let model_max = params.max_position_embeddings.max(1) as u64;
     let layers = n_dsa.saturating_add(usize::from(has_mtp)) as u64;
-    let kv_elem = if kv_bf16 { 2u64 } else { 4u64 };
+    let kv_elem = 4u64;
     let ik_per_token = layers.saturating_mul(params.dsa.head_dim as u64 * 4);
     let kv_per_token =
         layers.saturating_mul((2usize.saturating_mul(params.head_dim)) as u64 * kv_elem);
@@ -378,8 +373,7 @@ fn derive_max_context(
     let variable = state_budget.saturating_sub(fixed_state);
 
     let tokens = if metal_enabled {
-        let max_kv_pages =
-            crate::state::resolve_kv_ram_pages_per_layer(layers.max(1) as usize, kv_bf16);
+        let max_kv_pages = crate::state::resolve_kv_ram_pages_per_layer(layers.max(1) as usize);
         if max_kv_pages == usize::MAX {
             2048u64.saturating_add(variable / per_token)
         } else {

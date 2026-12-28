@@ -117,3 +117,49 @@ fn screened_lm_head_is_bit_exact() {
     assert_eq!(best.0 as usize, want_id);
     assert!((best.1 - *want_val).abs() < 1e-4);
 }
+
+#[test]
+fn screened_lm_head_handles_large_i32_accumulators_and_exact_ties() {
+    use crate::sampler::{Sampler, SamplerConfig};
+
+    // K=4096 with constant rows -> acc_i32 = 127 * 127 * 4096 = 66,060,288 > 2^24!
+    let rows = 64usize;
+    let cols = 4096usize;
+    let mut bytes = Vec::with_capacity(rows * cols * 2);
+    for r in 0..rows {
+        let v = if r == 10 || r == 20 { 1.0f32 } else { 0.9921875f32 };
+        let bits = bf16::from_f32(v).to_bits().to_le_bytes();
+        for _ in 0..cols {
+            bytes.extend_from_slice(&bits);
+        }
+    }
+    let x = vec![1.0f32; cols];
+    let view = Bf16MatrixView {
+        data: &bytes,
+        rows,
+        cols,
+    };
+    let screen = ScreenedLmHead::build(view);
+    let cands = screen.screened_exact_candidates(view, &x, 0.0);
+    // Both tied max rows (10 and 20) must survive screening, and greedy sampling picks lowest ID (10).
+    assert!(cands.iter().any(|&(id, _)| id == 10));
+    assert!(cands.iter().any(|&(id, _)| id == 20));
+    let mut sampler = Sampler::new(SamplerConfig {
+        temperature: 0.0,
+        ..Default::default()
+    });
+    assert_eq!(sampler.sample_from_candidates(&cands), 10);
+}
+
+#[test]
+fn select_topk_exact_breaks_ties_by_lowest_index_and_normalizes_neg_zero() {
+    let mut scores = vec![-0.0f32; 20_000];
+    scores[500] = 0.0;
+    scores[10] = 1.0;
+    scores[19_999] = 1.0;
+    let mut out = Vec::new();
+    select_topk_exact(&scores, 5, &mut out).unwrap();
+    let ids: Vec<usize> = out.iter().map(|&(i, _)| i).collect();
+    // Strict top-2 are 10 and 19999; remaining 3 ties at +/-0.0 must pick lowest indices 0, 1, 2!
+    assert_eq!(ids, vec![0, 1, 2, 10, 19_999]);
+}

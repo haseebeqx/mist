@@ -10,11 +10,8 @@ fn histate_v2_roundtrips_mtp_dsa() {
         len: 2,
         head_dim: 4,
         idx_head_dim: 2,
-        kv_bf16: false,
         k_cache: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
         v_cache: vec![-1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0],
-        k_cache_bf16: Vec::new(),
-        v_cache_bf16: Vec::new(),
         idx_k_cache: vec![0.1, 0.2, 0.3, 0.4],
         charged_bytes: 0,
     };
@@ -69,11 +66,8 @@ fn histate_ram_cache_is_bounded() {
                 len: 0,
                 head_dim: 4,
                 idx_head_dim: 2,
-                kv_bf16: false,
                 k_cache: Vec::new(),
                 v_cache: Vec::new(),
-                k_cache_bf16: Vec::new(),
-                v_cache_bf16: Vec::new(),
                 idx_k_cache: Vec::new(),
                 charged_bytes: 0,
             },
@@ -108,11 +102,8 @@ fn dsa_kv_growth_reclaims_experts_and_fails_cleanly() {
         len: 0,
         head_dim: 1,
         idx_head_dim: 1,
-        kv_bf16: false,
         k_cache: Vec::new(),
         v_cache: Vec::new(),
-        k_cache_bf16: Vec::new(),
-        v_cache_bf16: Vec::new(),
         idx_k_cache: Vec::new(),
         charged_bytes: 0,
     };
@@ -136,11 +127,8 @@ fn dsa_kv_growth_reclaims_experts_and_fails_cleanly() {
         len: 0,
         head_dim: 1,
         idx_head_dim: 1,
-        kv_bf16: false,
         k_cache: Vec::new(),
         v_cache: Vec::new(),
-        k_cache_bf16: Vec::new(),
-        v_cache_bf16: Vec::new(),
         idx_k_cache: Vec::new(),
         charged_bytes: 0,
     };
@@ -168,11 +156,8 @@ fn dsa_estimate_growth_matches_capacity_rounding() {
         len: 0,
         head_dim: 4,
         idx_head_dim: 2,
-        kv_bf16: false,
         k_cache: Vec::new(),
         v_cache: Vec::new(),
-        k_cache_bf16: Vec::new(),
-        v_cache_bf16: Vec::new(),
         idx_k_cache: Vec::new(),
         charged_bytes: 0,
     };
@@ -183,21 +168,6 @@ fn dsa_estimate_growth_matches_capacity_rounding() {
     assert_eq!(d.memory_bytes(), 64 * 40);
     assert_eq!(d.estimate_growth_bytes(64), 0);
     assert_eq!(d.estimate_growth_bytes(128), 64 * 40);
-
-    let bf16 = DsaLayerState {
-        len: 0,
-        head_dim: 4,
-        idx_head_dim: 2,
-        kv_bf16: true,
-        k_cache: Vec::new(),
-        v_cache: Vec::new(),
-        k_cache_bf16: Vec::new(),
-        v_cache_bf16: Vec::new(),
-        idx_k_cache: Vec::new(),
-        charged_bytes: 0,
-    };
-    // BF16: K/V = 2 * 4 * 2 = 16 bytes/token + idx 2 * 4 = 8 => 24 bytes/token.
-    assert_eq!(bf16.estimate_growth_bytes(10), 240);
 }
 
 #[test]
@@ -243,7 +213,7 @@ fn model_state_scratch_and_kv_are_accounted_and_released() {
         "converted": { "PackMxfp4RoutedExperts": true }
     });
     let p: MistralParams = serde_json::from_value(json).unwrap();
-    let mut state = ModelState::new(&p, 1, 1, 64, false, false).unwrap();
+    let mut state = ModelState::new(&p, 1, 1, 64, false).unwrap();
     let accounted = mgr.account_current(MemoryAccount::State);
     assert!(accounted > 0);
     assert_eq!(accounted, state.state_memory_bytes() as u64);
@@ -359,7 +329,7 @@ fn try_restore_longest_prefers_longer_disk_radix_and_exact_over_shorter_ram() {
     let params = tiny_test_params();
     let tokens: Vec<u32> = (100..(100 + 3 * pt + 500) as u32).collect();
 
-    let mut state = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
 
     // 1. Save radix page 0 at 1,024 tokens.
     populate_test_state_to(&mut state, pt);
@@ -393,7 +363,7 @@ fn try_restore_longest_prefers_longer_disk_radix_and_exact_over_shorter_ram() {
     let expected_k_page1 = state.dsa[0].k_cache[pt * 8..(pt + 1) * 8].to_vec();
 
     // A) Prompt of length 3*pt + 200: must pick 3*pt disk radix over shorter 1,500-token RAM hit.
-    let mut restored = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut restored = ModelState::new(&params, 1, 1, 64, false).unwrap();
     let skipped = cache
         .try_restore_longest(&tokens[..3 * pt + 200], &mut restored)
         .unwrap();
@@ -409,7 +379,7 @@ fn try_restore_longest_prefers_longer_disk_radix_and_exact_over_shorter_ram() {
     );
 
     // B) Prompt of length exact_len + 1: must pick exact disk snapshot (1,600) over RAM (1,500).
-    let mut restored_exact = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut restored_exact = ModelState::new(&params, 1, 1, 64, false).unwrap();
     let skipped_exact = cache
         .try_restore_longest(&tokens[..exact_len + 1], &mut restored_exact)
         .unwrap();
@@ -418,7 +388,7 @@ fn try_restore_longest_prefers_longer_disk_radix_and_exact_over_shorter_ram() {
 
     // C) Prompt of length 1,800 (no exact disk match, only 1,024 radix page < 1,500 RAM):
     //    must pick the longer 1,500-token RAM entry.
-    let mut restored_ram = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut restored_ram = ModelState::new(&params, 1, 1, 64, false).unwrap();
     let skipped_ram = cache
         .try_restore_longest(&tokens[..pt + 776], &mut restored_ram)
         .unwrap();
@@ -448,7 +418,7 @@ fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
         .map(|i| i.wrapping_mul(31) ^ 7)
         .collect();
 
-    let mut state = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
 
     // Seed radix cache up to 61 * 1,024 = 62,464 (odd page count just under 64K).
     let base_pos = 61 * pt;
@@ -464,7 +434,7 @@ fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
         .save_radix_chunk_range(&tokens[..pos1], base_pos, &prev_key, &state, false)
         .unwrap();
 
-    let mut restored1 = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut restored1 = ModelState::new(&params, 1, 1, 64, false).unwrap();
     let skipped1 = cache.try_restore_longest(&tokens, &mut restored1).unwrap();
     assert_eq!(
         skipped1, pos1,
@@ -478,7 +448,7 @@ fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
         .save_radix_chunk_range(&tokens[..pos2], pos1, &prev_key, &state, false)
         .unwrap();
 
-    let mut restored2 = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut restored2 = ModelState::new(&params, 1, 1, 64, false).unwrap();
     let skipped2 = cache.try_restore_longest(&tokens, &mut restored2).unwrap();
     assert_eq!(skipped2, pos1);
 
@@ -489,7 +459,7 @@ fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
         .save_radix_chunk_range(&tokens[..pos3], pos2, &prev_key, &state, true)
         .unwrap();
 
-    let mut restored3 = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut restored3 = ModelState::new(&params, 1, 1, 64, false).unwrap();
     let skipped3 = cache.try_restore_longest(&tokens, &mut restored3).unwrap();
     assert_eq!(skipped3, pos3);
     assert_eq!(restored3.pos, pos3);
@@ -503,7 +473,7 @@ fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
     let _key4 = cache
         .save_radix_chunk_range(&tokens_long[..pos4], pos3, &key3, &state, true)
         .unwrap();
-    let mut restored4 = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut restored4 = ModelState::new(&params, 1, 1, 64, false).unwrap();
     let skipped4 = cache
         .try_restore_longest(&tokens_long, &mut restored4)
         .unwrap();
@@ -518,7 +488,7 @@ fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
 #[test]
 fn gdp_only_snapshot_and_truncate_roundtrips_frontier_rollback() {
     let params = tiny_test_params();
-    let mut state = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
     populate_test_state_to(&mut state, 16);
     state.gdp[0].q_head = 2;
     state.gdp[0].ssm[0] = 3.25;
@@ -547,4 +517,84 @@ fn gdp_only_snapshot_and_truncate_roundtrips_frontier_rollback() {
     assert_eq!(state.gdp[0].q_head, 2);
     assert_eq!(state.gdp[0].ssm[0], 3.25);
     assert_eq!(state.gdp[0].q_conv[0], -1.5);
+}
+
+#[test]
+fn histate_prefix_cache_isolates_different_model_fingerprints() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
+    let tmp = std::env::temp_dir().join(format!(
+        "mist_fp_isolation_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let params = tiny_test_params();
+    let tokens: Vec<u32> = (10..(10 + pt + 32) as u32).collect();
+    let fp_a = blake3_hash(b"model-a-checkpoint");
+    let fp_b = blake3_hash(b"model-b-checkpoint");
+
+    let mut cache_a =
+        HiStatePrefixCache::with_model_fingerprint(Some(tmp.clone()), 64 * 1024 * 1024, fp_a);
+    let cache_b =
+        HiStatePrefixCache::with_model_fingerprint(Some(tmp.clone()), 64 * 1024 * 1024, fp_b);
+
+    let mut state_a = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    populate_test_state_to(&mut state_a, pt);
+    cache_a
+        .save_radix_page(&tokens[..pt], cache_a.model_fingerprint(), &state_a)
+        .unwrap();
+    cache_a
+        .save_prefix(&tokens[..pt + 16], &mut state_a)
+        .unwrap();
+
+    // Same model fingerprint restores cleanly from disk.
+    let cache_a_cold = HiStatePrefixCache::with_model_fingerprint(Some(tmp.clone()), 0, fp_a);
+    let mut restored_a = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cache_a_cold
+            .try_restore_longest(&tokens, &mut restored_a)
+            .unwrap(),
+        pt
+    );
+
+    // Different model fingerprint sharing the same directory MUST NOT collide!
+    let mut restored_b = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cache_b
+            .try_restore_longest(&tokens, &mut restored_b)
+            .unwrap(),
+        0
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn histate_rejects_legacy_bf16_snapshots() {
+    let prefix = [1u32, 2, 3];
+    let dsa0 = DsaLayerState {
+        len: 1,
+        head_dim: 4,
+        idx_head_dim: 2,
+        k_cache: vec![1.0, 2.0, 3.0, 4.0],
+        v_cache: vec![-1.0, -2.0, -3.0, -4.0],
+        idx_k_cache: vec![0.1, 0.2],
+        charged_bytes: 0,
+    };
+    let snap = StateSnapshot {
+        pos: 1,
+        gdp: vec![],
+        dsa: vec![dsa0.clone()],
+        mtp_dsa: dsa0,
+        last_hidden_pre_norm: vec![0.5; 4],
+    };
+    let mut bytes = serialize_snapshot(&prefix, &snap);
+    // Flip the kv_bf16 flag byte in the first DSA layer header (magic 8 + plen 8 + 3*4 + pos 8 + n_gdp 8 + n_dsa 8 + len 8 + hd 4 + id 4 = offset 68).
+    bytes[68] = 1;
+    assert!(deserialize_snapshot(&bytes, &prefix).is_err());
 }

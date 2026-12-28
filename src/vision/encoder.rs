@@ -698,6 +698,8 @@ impl<'a> VisionEncoder<'a> {
             );
             if self.cfg.projector_gelu_tanh_approximate {
                 mist_mtl_enc_vision_gelu_tanh(m_h_ad.raw(), (n_merged * td) as u32);
+            } else {
+                mist_mtl_enc_vision_gelu_exact(m_h_ad.raw(), (n_merged * td) as u32);
             }
             mist_mtl_enc_bf16_gemm(
                 self.adapter_w_out.mtl().unwrap().raw(),

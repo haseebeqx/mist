@@ -719,22 +719,13 @@ impl<'a> MtpHead<'a> {
         };
 
         let n_act = sel_indices.as_ref().map(|v| v.len()).unwrap_or(n_kv);
-        let mut kt_tmp = memory::try_vec(hd, 0.0f32, "MTP DSA k temp")?;
-        let mut vt_tmp = memory::try_vec(hd, 0.0f32, "MTP DSA v temp")?;
         let mut scores = memory::try_vec(n_act, 0.0f32, "MTP DSA attn scores")?;
         for h in 0..nh {
             let qh = &q[h * hd..(h + 1) * hd];
             let mut max_s = f32::NEG_INFINITY;
             for i in 0..n_act {
                 let t = sel_indices.as_ref().map(|s| s[i]).unwrap_or(i);
-                let kt = if dst.kv_bf16 {
-                    for d in 0..hd {
-                        kt_tmp[d] = f32::from_bits((dst.k_cache_bf16[t * hd + d] as u32) << 16);
-                    }
-                    &kt_tmp[..]
-                } else {
-                    &dst.k_cache[t * hd..(t + 1) * hd]
-                };
+                let kt = &dst.k_cache[t * hd..(t + 1) * hd];
                 let s = dot_f32(qh, kt) * scale;
                 scores[i] = s;
                 if s > max_s {
@@ -750,14 +741,7 @@ impl<'a> MtpHead<'a> {
             let oh = &mut attn_out[h * hd..(h + 1) * hd];
             for i in 0..n_act {
                 let t = sel_indices.as_ref().map(|s| s[i]).unwrap_or(i);
-                let vt = if dst.kv_bf16 {
-                    for d in 0..hd {
-                        vt_tmp[d] = f32::from_bits((dst.v_cache_bf16[t * hd + d] as u32) << 16);
-                    }
-                    &vt_tmp[..]
-                } else {
-                    &dst.v_cache[t * hd..(t + 1) * hd]
-                };
+                let vt = &dst.v_cache[t * hd..(t + 1) * hd];
                 axpy_f32(oh, vt, scores[i] * inv);
             }
         }

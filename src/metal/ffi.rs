@@ -166,58 +166,6 @@ extern "C" {
         base_pos: u32,
         topk: u32,
     );
-    pub fn mist_mtl_enc_cast_f32_to_bf16(
-        src: *mut c_void,
-        src_off: usize,
-        dst: *mut c_void,
-        dst_off: usize,
-        n: u32,
-    );
-    pub fn mist_mtl_enc_dsa_mqa_bf16(
-        q: *mut c_void,
-        kv_pages: *mut c_void,
-        sel_idx: *mut c_void,
-        cold_kv: *mut c_void,
-        out: *mut c_void,
-        n_act: u32,
-        use_sel: u32,
-    );
-    pub fn mist_mtl_enc_dsa_mqa_split_bf16(
-        q: *mut c_void,
-        kv_pages: *mut c_void,
-        sel_idx: *mut c_void,
-        cold_kv: *mut c_void,
-        part_o: *mut c_void,
-        part_m: *mut c_void,
-        part_l: *mut c_void,
-        out: *mut c_void,
-        n_act: u32,
-        use_sel: u32,
-        n_splits: u32,
-    );
-    pub fn mist_mtl_enc_dsa_mqa_batch_bf16(
-        q: *mut c_void,
-        kv_pages: *mut c_void,
-        sel_idx: *mut c_void,
-        cold_kv: *mut c_void,
-        out: *mut c_void,
-        t: u32,
-        base_pos: u32,
-        topk: u32,
-    );
-    pub fn mist_mtl_enc_dsa_mqa_batch_bf16_off(
-        q: *mut c_void,
-        q_off: usize,
-        kv_pages: *mut c_void,
-        sel_idx: *mut c_void,
-        sel_off: usize,
-        cold_kv: *mut c_void,
-        out: *mut c_void,
-        out_off: usize,
-        t: u32,
-        base_pos: u32,
-        topk: u32,
-    );
     pub fn mist_mtl_enc_dsa_indexer(
         idx_q: *mut c_void,
         idx_w: *mut c_void,
@@ -300,6 +248,17 @@ extern "C" {
         topk: u32,
         scale: f32,
         flags: u32,
+    );
+    pub fn mist_mtl_enc_moe_router_topk_batch(
+        rlogits: *mut c_void,
+        biases: *mut c_void,
+        top_ids: *mut c_void,
+        top_wts: *mut c_void,
+        ne: u32,
+        topk: u32,
+        scale: f32,
+        flags: u32,
+        t: u32,
     );
     pub fn mist_mtl_enc_mxfp4_gather_indexed_gemv(
         table: *mut c_void,
@@ -388,6 +347,16 @@ extern "C" {
         seed: u32,
     );
     pub fn mist_mtl_enc_bf16_gemm_off(
+        w: *mut c_void,
+        x: *mut c_void,
+        x_off: usize,
+        out: *mut c_void,
+        out_off: usize,
+        m: u32,
+        k: u32,
+        t: u32,
+    );
+    pub fn mist_mtl_enc_bf16_gemm_decode_off(
         w: *mut c_void,
         x: *mut c_void,
         x_off: usize,
@@ -555,7 +524,6 @@ extern "C" {
         base_pos: u32,
         topk: u32,
         n_splits: u32,
-        is_bf16: u32,
     );
     pub fn mist_mtl_enc_flash_lm_batch(
         w: *mut c_void,
@@ -587,6 +555,7 @@ extern "C" {
     );
     pub fn mist_mtl_enc_vision_swiglu(gate: *mut c_void, up: *mut c_void, dst: *mut c_void, n: u32);
     pub fn mist_mtl_enc_vision_gelu_tanh(x: *mut c_void, n: u32);
+    pub fn mist_mtl_enc_vision_gelu_exact(x: *mut c_void, n: u32);
     pub fn mist_mtl_enc_gdp_recurrent_off(
         ssm: *mut c_void,
         q_conv: *mut c_void,
@@ -620,7 +589,6 @@ extern "C" {
         out_off: usize,
         n_act: u32,
         use_sel: u32,
-        is_bf16: u32,
     );
     pub fn mist_mtl_enc_dsa_mqa_split_off(
         q: *mut c_void,
@@ -640,7 +608,6 @@ extern "C" {
         n_act: u32,
         use_sel: u32,
         n_splits: u32,
-        is_bf16: u32,
     );
     pub fn mist_mtl_enc_dsa_indexer_off(
         idx_q: *mut c_void,

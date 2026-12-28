@@ -75,11 +75,12 @@ pub(super) fn is_final_radix_boundary(remaining_prefix: usize, radix_page_tokens
 /// Compute the BLAKE3 chain key for the `skipped / radix_page_tokens` full radix pages
 /// already covered by `prompt_ids[..skipped]`, regardless of whether `skipped` is page-aligned.
 pub(super) fn compute_radix_prev_key(
+    seed: &[u8; 32],
     prompt_ids: &[u32],
     skipped: usize,
     radix_page_tokens: usize,
 ) -> Result<[u8; 32]> {
-    let mut prev = [0u8; 32];
+    let mut prev = *seed;
     if radix_page_tokens == 0 || skipped < radix_page_tokens {
         return Ok(prev);
     }
@@ -411,9 +412,9 @@ fn run_prefill<'a, E: ExpertStore>(
         let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
         let mut radix_saved_pos = (skipped / pt) * pt;
         let mut radix_prev_key = if use_prefix_cache && !had_prior_state {
-            compute_radix_prev_key(prompt_ids, skipped, pt)?
+            compute_radix_prev_key(prefix_cache.model_fingerprint(), prompt_ids, skipped, pt)?
         } else {
-            [0u8; 32]
+            *prefix_cache.model_fingerprint()
         };
 
         if rem_prefix.len() >= 4 {
@@ -743,7 +744,24 @@ where
         if !ignore_eos && next_token == TOK_EOS {
             eos_emitted = true;
             if keep_session_eos {
+                let h_prev_for_mtp = if model.mtp.is_some() {
+                    Some(memory::try_clone_slice(
+                        &state.scratch.last_hidden_pre_norm,
+                        "MTP EOS previous hidden",
+                    )?)
+                } else {
+                    None
+                };
                 model.forward_token(TOK_EOS, state, false, None)?;
+                if let (Some(ref mtp), Some(h_prev)) = (&model.mtp, h_prev_for_mtp) {
+                    mtp.prefill_batch_kv(
+                        &model.params,
+                        &[h_prev],
+                        &[TOK_EOS],
+                        &model.tok_embeddings,
+                        state,
+                    )?;
+                }
             }
             break;
         }

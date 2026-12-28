@@ -405,10 +405,26 @@ pub use matmul::{
     matvec_mxfp4_serial_presplit, split_even_odd,
 };
 
-/// Stage 4: Adaptive Exact Top-K Selection (100% Bit-Exact):
+/// Stage 4: Adaptive Exact Top-K Selection (100% Deterministic, Lowest-Index Tie-Breaking):
 /// Uses Sample-Guided Exact Top-K (`arXiv:2609.08450`, 2.0-3.0x faster!) for `n >= 16384`,
-/// and direct `select_nth_unstable_by` for smaller arrays.
+/// and direct `select_nth_unstable_by` for smaller arrays. Returns selected `(idx, score)`
+/// sorted in strictly ascending `idx` order — bit-identical to GPU deterministic Radix Top-K.
 pub fn select_topk_exact(scores: &[f32], k: usize, out: &mut Vec<(usize, f32)>) -> Result<()> {
+    #[inline]
+    fn norm_zero(v: f32) -> f32 {
+        if v == 0.0 {
+            0.0
+        } else {
+            v
+        }
+    }
+    #[inline]
+    fn cmp_desc_idx_asc(a: &(usize, f32), b: &(usize, f32)) -> std::cmp::Ordering {
+        norm_zero(b.1)
+            .total_cmp(&norm_zero(a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    }
+
     let n = scores.len();
     out.clear();
     if n <= k {
@@ -427,8 +443,9 @@ pub fn select_topk_exact(scores: &[f32], k: usize, out: &mut Vec<(usize, f32)>) 
         for (i, &s) in scores.iter().enumerate() {
             out.push((i, s));
         }
-        out.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+        out.select_nth_unstable_by(k, cmp_desc_idx_asc);
         out.truncate(k);
+        out.sort_unstable_by_key(|&(idx, _)| idx);
         return Ok(());
     }
 
@@ -441,7 +458,7 @@ pub fn select_topk_exact(scores: &[f32], k: usize, out: &mut Vec<(usize, f32)>) 
         .map_err(|e| anyhow!("failed to allocate top-k sampling scratch: {e}"))?;
     let mut i = 0;
     while i < n {
-        sample.push(scores[i]);
+        sample.push(norm_zero(scores[i]));
         i += step;
     }
     let target = (((k as f64 / n as f64) * sample.len() as f64) * 1.35).ceil() as usize;
@@ -452,7 +469,7 @@ pub fn select_topk_exact(scores: &[f32], k: usize, out: &mut Vec<(usize, f32)>) 
     out.try_reserve(k.saturating_mul(2))
         .map_err(|e| anyhow!("failed to allocate top-k result buffer: {e}"))?;
     for (pos, &s) in scores.iter().enumerate() {
-        if s >= tau {
+        if norm_zero(s) >= tau {
             out.push((pos, s));
         }
     }
@@ -465,8 +482,9 @@ pub fn select_topk_exact(scores: &[f32], k: usize, out: &mut Vec<(usize, f32)>) 
         }
     }
     if out.len() > k {
-        out.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+        out.select_nth_unstable_by(k, cmp_desc_idx_asc);
         out.truncate(k);
     }
+    out.sort_unstable_by_key(|&(idx, _)| idx);
     Ok(())
 }

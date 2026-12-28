@@ -559,7 +559,7 @@ pub(super) async fn messages_handler(
         max_tokens: body.max_tokens.unwrap_or(4096),
         temperature: body.temperature.unwrap_or(0.0).max(0.0),
         top_p: body.top_p.unwrap_or(1.0).clamp(0.0, 1.0),
-        min_p: 0.005,
+        min_p: 0.0,
         top_k: body.top_k.unwrap_or(0),
         seed: None,
         stop: body.stop_sequences.unwrap_or_default(),

@@ -106,63 +106,26 @@ impl<'a> MtpHead<'a> {
                             - (pos & crate::state::MetalDsaState::PAGE_MASK),
                     );
                     let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos);
-                    if m.mtp_dsa.kv_bf16 {
-                        mist_mtl_enc_bf16_gemm_off(
-                            self.wk.mtl().unwrap().raw(),
-                            vsc.cur.raw(),
-                            done * dim * 4,
-                            vsc.dsa_attn.raw(),
-                            0,
-                            hd as u32,
-                            dim as u32,
-                            sub as u32,
-                        );
-                        mist_mtl_enc_cast_f32_to_bf16(
-                            vsc.dsa_attn.raw(),
-                            0,
-                            kv_raw,
-                            k_off,
-                            (sub * hd) as u32,
-                        );
-                        mist_mtl_enc_bf16_gemm_off(
-                            self.wv.mtl().unwrap().raw(),
-                            vsc.cur.raw(),
-                            done * dim * 4,
-                            vsc.dsa_attn.raw(),
-                            0,
-                            hd as u32,
-                            dim as u32,
-                            sub as u32,
-                        );
-                        mist_mtl_enc_cast_f32_to_bf16(
-                            vsc.dsa_attn.raw(),
-                            0,
-                            kv_raw,
-                            v_off,
-                            (sub * hd) as u32,
-                        );
-                    } else {
-                        mist_mtl_enc_bf16_gemm_off(
-                            self.wk.mtl().unwrap().raw(),
-                            vsc.cur.raw(),
-                            done * dim * 4,
-                            kv_raw,
-                            k_off,
-                            hd as u32,
-                            dim as u32,
-                            sub as u32,
-                        );
-                        mist_mtl_enc_bf16_gemm_off(
-                            self.wv.mtl().unwrap().raw(),
-                            vsc.cur.raw(),
-                            done * dim * 4,
-                            kv_raw,
-                            v_off,
-                            hd as u32,
-                            dim as u32,
-                            sub as u32,
-                        );
-                    }
+                    mist_mtl_enc_bf16_gemm_off(
+                        self.wk.mtl().unwrap().raw(),
+                        vsc.cur.raw(),
+                        done * dim * 4,
+                        kv_raw,
+                        k_off,
+                        hd as u32,
+                        dim as u32,
+                        sub as u32,
+                    );
+                    mist_mtl_enc_bf16_gemm_off(
+                        self.wv.mtl().unwrap().raw(),
+                        vsc.cur.raw(),
+                        done * dim * 4,
+                        kv_raw,
+                        v_off,
+                        hd as u32,
+                        dim as u32,
+                        sub as u32,
+                    );
                     mist_mtl_enc_layer_norm_batch(
                         vsc.dsa_ik_raw.raw(),
                         done * id * 4,
@@ -274,63 +237,26 @@ impl<'a> MtpHead<'a> {
                             - (pos & crate::state::MetalDsaState::PAGE_MASK),
                     );
                     let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos);
-                    if m.mtp_dsa.kv_bf16 {
-                        mist_mtl_enc_bf16_gemm_off(
-                            self.wk.mtl().unwrap().raw(),
-                            attn_m.raw(),
-                            done * dim * 4,
-                            x_m.raw(),
-                            0,
-                            hd as u32,
-                            dim as u32,
-                            sub as u32,
-                        );
-                        mist_mtl_enc_cast_f32_to_bf16(
-                            x_m.raw(),
-                            0,
-                            kv_raw,
-                            k_off,
-                            (sub * hd) as u32,
-                        );
-                        mist_mtl_enc_bf16_gemm_off(
-                            self.wv.mtl().unwrap().raw(),
-                            attn_m.raw(),
-                            done * dim * 4,
-                            x_m.raw(),
-                            0,
-                            hd as u32,
-                            dim as u32,
-                            sub as u32,
-                        );
-                        mist_mtl_enc_cast_f32_to_bf16(
-                            x_m.raw(),
-                            0,
-                            kv_raw,
-                            v_off,
-                            (sub * hd) as u32,
-                        );
-                    } else {
-                        mist_mtl_enc_bf16_gemm_off(
-                            self.wk.mtl().unwrap().raw(),
-                            attn_m.raw(),
-                            done * dim * 4,
-                            kv_raw,
-                            k_off,
-                            hd as u32,
-                            dim as u32,
-                            sub as u32,
-                        );
-                        mist_mtl_enc_bf16_gemm_off(
-                            self.wv.mtl().unwrap().raw(),
-                            attn_m.raw(),
-                            done * dim * 4,
-                            kv_raw,
-                            v_off,
-                            hd as u32,
-                            dim as u32,
-                            sub as u32,
-                        );
-                    }
+                    mist_mtl_enc_bf16_gemm_off(
+                        self.wk.mtl().unwrap().raw(),
+                        attn_m.raw(),
+                        done * dim * 4,
+                        kv_raw,
+                        k_off,
+                        hd as u32,
+                        dim as u32,
+                        sub as u32,
+                    );
+                    mist_mtl_enc_bf16_gemm_off(
+                        self.wv.mtl().unwrap().raw(),
+                        attn_m.raw(),
+                        done * dim * 4,
+                        kv_raw,
+                        v_off,
+                        hd as u32,
+                        dim as u32,
+                        sub as u32,
+                    );
                     mist_mtl_enc_layer_norm_batch(
                         ik_m.raw(),
                         done * id * 4,
@@ -471,7 +397,6 @@ impl<'a> MtpHead<'a> {
                 // 4. CB 2: DSA attention + down_proj(shortcut) + shared expert
                 let mtp_sc = m.mtp.as_ref().unwrap();
                 let pos_idx = m.mtp_dsa.len;
-                let is_bf16 = m.mtp_dsa.kv_bf16;
                 let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos_idx);
                 unsafe {
                     mist_mtl_begin_batch();
@@ -492,63 +417,26 @@ impl<'a> MtpHead<'a> {
                         (p.n_heads * hd) as u32,
                         dim,
                     );
-                    if is_bf16 {
-                        mist_mtl_enc_bf16_gemv(
-                            self.wk.mtl().unwrap().raw(),
-                            0,
-                            mtp_sc.attn_in.raw(),
-                            0,
-                            m.sc.dsa_k.raw(),
-                            0,
-                            hd as u32,
-                            dim,
-                        );
-                        mist_mtl_enc_cast_f32_to_bf16(
-                            m.sc.dsa_k.raw(),
-                            0,
-                            kv_raw,
-                            k_off,
-                            hd as u32,
-                        );
-                        mist_mtl_enc_bf16_gemv(
-                            self.wv.mtl().unwrap().raw(),
-                            0,
-                            mtp_sc.attn_in.raw(),
-                            0,
-                            m.sc.dsa_v.raw(),
-                            0,
-                            hd as u32,
-                            dim,
-                        );
-                        mist_mtl_enc_cast_f32_to_bf16(
-                            m.sc.dsa_v.raw(),
-                            0,
-                            kv_raw,
-                            v_off,
-                            hd as u32,
-                        );
-                    } else {
-                        mist_mtl_enc_bf16_gemv(
-                            self.wk.mtl().unwrap().raw(),
-                            0,
-                            mtp_sc.attn_in.raw(),
-                            0,
-                            kv_raw,
-                            k_off,
-                            hd as u32,
-                            dim,
-                        );
-                        mist_mtl_enc_bf16_gemv(
-                            self.wv.mtl().unwrap().raw(),
-                            0,
-                            mtp_sc.attn_in.raw(),
-                            0,
-                            kv_raw,
-                            v_off,
-                            hd as u32,
-                            dim,
-                        );
-                    }
+                    mist_mtl_enc_bf16_gemv(
+                        self.wk.mtl().unwrap().raw(),
+                        0,
+                        mtp_sc.attn_in.raw(),
+                        0,
+                        kv_raw,
+                        k_off,
+                        hd as u32,
+                        dim,
+                    );
+                    mist_mtl_enc_bf16_gemv(
+                        self.wv.mtl().unwrap().raw(),
+                        0,
+                        mtp_sc.attn_in.raw(),
+                        0,
+                        kv_raw,
+                        v_off,
+                        hd as u32,
+                        dim,
+                    );
                     mist_mtl_enc_bf16_gemv(
                         self.idx_wk.mtl().unwrap().raw(),
                         0,
@@ -575,44 +463,18 @@ impl<'a> MtpHead<'a> {
                 if n_kv <= topk_dsa {
                     unsafe {
                         if n_kv >= 256 {
-                            if is_bf16 {
-                                mist_mtl_enc_dsa_mqa_split_bf16(
-                                    m.sc.dsa_q.raw(),
-                                    m.mtp_dsa.kv_page_table_raw(),
-                                    std::ptr::null_mut(),
-                                    std::ptr::null_mut(),
-                                    m.sc.dsa_part_o.raw(),
-                                    m.sc.dsa_part_m.raw(),
-                                    m.sc.dsa_part_l.raw(),
-                                    m.sc.dsa_attn_out.raw(),
-                                    n_kv as u32,
-                                    0,
-                                    8,
-                                );
-                            } else {
-                                mist_mtl_enc_dsa_mqa_split(
-                                    m.sc.dsa_q.raw(),
-                                    m.mtp_dsa.kv_page_table_raw(),
-                                    std::ptr::null_mut(),
-                                    std::ptr::null_mut(),
-                                    m.sc.dsa_part_o.raw(),
-                                    m.sc.dsa_part_m.raw(),
-                                    m.sc.dsa_part_l.raw(),
-                                    m.sc.dsa_attn_out.raw(),
-                                    n_kv as u32,
-                                    0,
-                                    8,
-                                );
-                            }
-                        } else if is_bf16 {
-                            mist_mtl_enc_dsa_mqa_bf16(
+                            mist_mtl_enc_dsa_mqa_split(
                                 m.sc.dsa_q.raw(),
                                 m.mtp_dsa.kv_page_table_raw(),
                                 std::ptr::null_mut(),
                                 std::ptr::null_mut(),
+                                m.sc.dsa_part_o.raw(),
+                                m.sc.dsa_part_m.raw(),
+                                m.sc.dsa_part_l.raw(),
                                 m.sc.dsa_attn_out.raw(),
                                 n_kv as u32,
                                 0,
+                                8,
                             );
                         } else {
                             mist_mtl_enc_dsa_mqa(
@@ -703,35 +565,19 @@ impl<'a> MtpHead<'a> {
                         } else {
                             std::ptr::null_mut()
                         };
-                        if is_bf16 {
-                            mist_mtl_enc_dsa_mqa_split_bf16(
-                                m.sc.dsa_q.raw(),
-                                m.mtp_dsa.kv_page_table_raw(),
-                                m.sc.dsa_sel_idx.raw(),
-                                cold_kv,
-                                m.sc.dsa_part_o.raw(),
-                                m.sc.dsa_part_m.raw(),
-                                m.sc.dsa_part_l.raw(),
-                                m.sc.dsa_attn_out.raw(),
-                                topk_dsa as u32,
-                                1,
-                                8,
-                            );
-                        } else {
-                            mist_mtl_enc_dsa_mqa_split(
-                                m.sc.dsa_q.raw(),
-                                m.mtp_dsa.kv_page_table_raw(),
-                                m.sc.dsa_sel_idx.raw(),
-                                cold_kv,
-                                m.sc.dsa_part_o.raw(),
-                                m.sc.dsa_part_m.raw(),
-                                m.sc.dsa_part_l.raw(),
-                                m.sc.dsa_attn_out.raw(),
-                                topk_dsa as u32,
-                                1,
-                                8,
-                            );
-                        }
+                        mist_mtl_enc_dsa_mqa_split(
+                            m.sc.dsa_q.raw(),
+                            m.mtp_dsa.kv_page_table_raw(),
+                            m.sc.dsa_sel_idx.raw(),
+                            cold_kv,
+                            m.sc.dsa_part_o.raw(),
+                            m.sc.dsa_part_m.raw(),
+                            m.sc.dsa_part_l.raw(),
+                            m.sc.dsa_attn_out.raw(),
+                            topk_dsa as u32,
+                            1,
+                            8,
+                        );
                         mist_mtl_enc_bf16_gemv(
                             self.wo.mtl().unwrap().raw(),
                             0,
@@ -793,7 +639,6 @@ impl<'a> MtpHead<'a> {
                 // Standard post-attention MTP MoE (e.g. Flash-422B: no shortcut_moe_pre_norm):
                 // CB 1: RMSNorm+Concat -> mtp_linear -> DSA attention -> x += dsa_out -> ffn_norm -> gate + down_proj + shared!
                 let pos_idx = m.mtp_dsa.len;
-                let is_bf16 = m.mtp_dsa.kv_bf16;
                 let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos_idx);
                 {
                     let mtp_sc = m.mtp.as_ref().unwrap();
@@ -837,63 +682,26 @@ impl<'a> MtpHead<'a> {
                             (p.n_heads * hd) as u32,
                             dim,
                         );
-                        if is_bf16 {
-                            mist_mtl_enc_bf16_gemv(
-                                self.wk.mtl().unwrap().raw(),
-                                0,
-                                mtp_sc.attn_in.raw(),
-                                0,
-                                m.sc.dsa_k.raw(),
-                                0,
-                                hd as u32,
-                                dim,
-                            );
-                            mist_mtl_enc_cast_f32_to_bf16(
-                                m.sc.dsa_k.raw(),
-                                0,
-                                kv_raw,
-                                k_off,
-                                hd as u32,
-                            );
-                            mist_mtl_enc_bf16_gemv(
-                                self.wv.mtl().unwrap().raw(),
-                                0,
-                                mtp_sc.attn_in.raw(),
-                                0,
-                                m.sc.dsa_v.raw(),
-                                0,
-                                hd as u32,
-                                dim,
-                            );
-                            mist_mtl_enc_cast_f32_to_bf16(
-                                m.sc.dsa_v.raw(),
-                                0,
-                                kv_raw,
-                                v_off,
-                                hd as u32,
-                            );
-                        } else {
-                            mist_mtl_enc_bf16_gemv(
-                                self.wk.mtl().unwrap().raw(),
-                                0,
-                                mtp_sc.attn_in.raw(),
-                                0,
-                                kv_raw,
-                                k_off,
-                                hd as u32,
-                                dim,
-                            );
-                            mist_mtl_enc_bf16_gemv(
-                                self.wv.mtl().unwrap().raw(),
-                                0,
-                                mtp_sc.attn_in.raw(),
-                                0,
-                                kv_raw,
-                                v_off,
-                                hd as u32,
-                                dim,
-                            );
-                        }
+                        mist_mtl_enc_bf16_gemv(
+                            self.wk.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            kv_raw,
+                            k_off,
+                            hd as u32,
+                            dim,
+                        );
+                        mist_mtl_enc_bf16_gemv(
+                            self.wv.mtl().unwrap().raw(),
+                            0,
+                            mtp_sc.attn_in.raw(),
+                            0,
+                            kv_raw,
+                            v_off,
+                            hd as u32,
+                            dim,
+                        );
                         mist_mtl_enc_bf16_gemv(
                             self.idx_wk.mtl().unwrap().raw(),
                             0,
@@ -922,44 +730,18 @@ impl<'a> MtpHead<'a> {
                     let mtp_sc = m.mtp.as_ref().unwrap();
                     unsafe {
                         if n_kv >= 256 {
-                            if is_bf16 {
-                                mist_mtl_enc_dsa_mqa_split_bf16(
-                                    m.sc.dsa_q.raw(),
-                                    m.mtp_dsa.kv_page_table_raw(),
-                                    std::ptr::null_mut(),
-                                    std::ptr::null_mut(),
-                                    m.sc.dsa_part_o.raw(),
-                                    m.sc.dsa_part_m.raw(),
-                                    m.sc.dsa_part_l.raw(),
-                                    m.sc.dsa_attn_out.raw(),
-                                    n_kv as u32,
-                                    0,
-                                    8,
-                                );
-                            } else {
-                                mist_mtl_enc_dsa_mqa_split(
-                                    m.sc.dsa_q.raw(),
-                                    m.mtp_dsa.kv_page_table_raw(),
-                                    std::ptr::null_mut(),
-                                    std::ptr::null_mut(),
-                                    m.sc.dsa_part_o.raw(),
-                                    m.sc.dsa_part_m.raw(),
-                                    m.sc.dsa_part_l.raw(),
-                                    m.sc.dsa_attn_out.raw(),
-                                    n_kv as u32,
-                                    0,
-                                    8,
-                                );
-                            }
-                        } else if is_bf16 {
-                            mist_mtl_enc_dsa_mqa_bf16(
+                            mist_mtl_enc_dsa_mqa_split(
                                 m.sc.dsa_q.raw(),
                                 m.mtp_dsa.kv_page_table_raw(),
                                 std::ptr::null_mut(),
                                 std::ptr::null_mut(),
+                                m.sc.dsa_part_o.raw(),
+                                m.sc.dsa_part_m.raw(),
+                                m.sc.dsa_part_l.raw(),
                                 m.sc.dsa_attn_out.raw(),
                                 n_kv as u32,
                                 0,
+                                8,
                             );
                         } else {
                             mist_mtl_enc_dsa_mqa(
@@ -1050,35 +832,19 @@ impl<'a> MtpHead<'a> {
                         } else {
                             std::ptr::null_mut()
                         };
-                        if is_bf16 {
-                            mist_mtl_enc_dsa_mqa_split_bf16(
-                                m.sc.dsa_q.raw(),
-                                m.mtp_dsa.kv_page_table_raw(),
-                                m.sc.dsa_sel_idx.raw(),
-                                cold_kv,
-                                m.sc.dsa_part_o.raw(),
-                                m.sc.dsa_part_m.raw(),
-                                m.sc.dsa_part_l.raw(),
-                                m.sc.dsa_attn_out.raw(),
-                                topk_dsa as u32,
-                                1,
-                                8,
-                            );
-                        } else {
-                            mist_mtl_enc_dsa_mqa_split(
-                                m.sc.dsa_q.raw(),
-                                m.mtp_dsa.kv_page_table_raw(),
-                                m.sc.dsa_sel_idx.raw(),
-                                cold_kv,
-                                m.sc.dsa_part_o.raw(),
-                                m.sc.dsa_part_m.raw(),
-                                m.sc.dsa_part_l.raw(),
-                                m.sc.dsa_attn_out.raw(),
-                                topk_dsa as u32,
-                                1,
-                                8,
-                            );
-                        }
+                        mist_mtl_enc_dsa_mqa_split(
+                            m.sc.dsa_q.raw(),
+                            m.mtp_dsa.kv_page_table_raw(),
+                            m.sc.dsa_sel_idx.raw(),
+                            cold_kv,
+                            m.sc.dsa_part_o.raw(),
+                            m.sc.dsa_part_m.raw(),
+                            m.sc.dsa_part_l.raw(),
+                            m.sc.dsa_attn_out.raw(),
+                            topk_dsa as u32,
+                            1,
+                            8,
+                        );
                         mist_mtl_enc_bf16_gemv(
                             self.wo.mtl().unwrap().raw(),
                             0,

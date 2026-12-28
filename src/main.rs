@@ -67,10 +67,6 @@ struct BenchEngineArgs {
     /// Force pure CPU backend (NEON + AMX) instead of Direct Metal 3 GPU.
     #[arg(long)]
     cpu: bool,
-
-    /// Store DSA K+V in BF16 (2x smaller KV & 2x deeper in-RAM context; Lightning Indexer idx_k stays F32).
-    #[arg(long)]
-    kv_bf16: bool,
 }
 
 impl BenchEngineArgs {
@@ -89,7 +85,6 @@ impl BenchEngineArgs {
             // Never read from or pollute the user's prefix cache during benchmarking.
             prefix_cache_dir: None,
             force_cpu: self.cpu,
-            kv_bf16: self.kv_bf16,
             max_sessions: Some(1),
         })
     }
@@ -112,10 +107,6 @@ struct EngineArgs {
     /// Force pure CPU backend (NEON + AMX) instead of Direct Metal 3 GPU.
     #[arg(long)]
     cpu: bool,
-
-    /// Store DSA K+V in BF16 (2x smaller KV & 2x deeper in-RAM context; Lightning Indexer idx_k stays F32).
-    #[arg(long)]
-    kv_bf16: bool,
 }
 
 impl EngineArgs {
@@ -138,7 +129,6 @@ impl EngineArgs {
             headroom_bytes,
             prefix_cache_dir,
             force_cpu: self.cpu,
-            kv_bf16: self.kv_bf16,
             max_sessions: None,
         })
     }
@@ -849,7 +839,6 @@ mod tests {
             "0",
             "--reps",
             "3",
-            "--kv-bf16",
             "--format",
             "markdown",
             "--json-out",
@@ -860,7 +849,6 @@ mod tests {
         .unwrap();
         match cli.command {
             Command::Bench {
-                engine,
                 frontiers,
                 full_context,
                 pp,
@@ -872,7 +860,6 @@ mod tests {
                 compare,
                 ..
             } => {
-                assert!(engine.kv_bf16);
                 assert!(!full_context);
                 assert_eq!(
                     parse_frontiers(frontiers.as_deref().unwrap()).unwrap(),

@@ -18,7 +18,7 @@ impl Default for SamplerConfig {
         Self {
             temperature: 1.0,
             top_p: 1.0,
-            min_p: 0.005,
+            min_p: 0.0,
             top_k: 0,
             seed: 42,
         }
@@ -159,14 +159,14 @@ impl Sampler {
     }
 
     /// Logit margin below max_logit needed for exact screened sampling (`0.0` for greedy,
-    /// `-min_p.ln() * temp` for `min_p`, `21.0 * temp` otherwise).
+    /// `-min_p.ln() * temp` when `min_p in (0, 1)`, or `INFINITY` when no min_p truncation is active).
     pub fn exact_screen_margin(&self) -> f32 {
         if self.cfg.temperature <= 0.0 {
             0.0
         } else if self.cfg.min_p > 0.0 && self.cfg.min_p < 1.0 {
             -self.cfg.min_p.ln() * self.cfg.temperature
         } else {
-            21.0 * self.cfg.temperature
+            f32::INFINITY
         }
     }
 
@@ -177,7 +177,7 @@ impl Sampler {
             return exact_cands
                 .iter()
                 .copied()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
                 .unwrap()
                 .0;
         }
@@ -262,7 +262,8 @@ impl Sampler {
     }
 
     fn normalize_candidates(&mut self) {
-        self.candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        self.candidates
+            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         if self.cfg.top_k > 0 && self.candidates.len() > self.cfg.top_k {
             self.candidates.truncate(self.cfg.top_k);
         }
@@ -361,7 +362,7 @@ impl Sampler {
             let best = exact_cands
                 .iter()
                 .copied()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
                 .unwrap()
                 .0;
             return DraftProposal::greedy(best);
@@ -480,7 +481,8 @@ impl Sampler {
         if self.candidates.is_empty() {
             return fallback;
         }
-        self.candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        self.candidates
+            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         if self.cfg.top_k > 0 && self.candidates.len() > self.cfg.top_k {
             self.candidates.truncate(self.cfg.top_k);
         }

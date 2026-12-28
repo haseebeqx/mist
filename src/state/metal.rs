@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
-use half::bf16;
 use rayon::prelude::*;
 
 use crate::config::MistralParams;
@@ -56,14 +55,10 @@ fn open_temp_spill_file() -> Option<File> {
     Some(file)
 }
 
-/// Resolve per-layer Tier-1 RAM `K+V` page cap (`512 KiB/page` F32 or `256 KiB/page` BF16) from
+/// Resolve per-layer Tier-1 RAM `K+V` page cap (`512 KiB/page` F32) from
 /// `MIST_KV_RAM_BUDGET` or hardware RAM auto-calibration (unlocks 1M context on 32-64 GiB Macs!).
-pub fn resolve_kv_ram_pages_per_layer(n_layers_total: usize, kv_bf16: bool) -> usize {
-    let page_bytes = if kv_bf16 {
-        MetalDsaState::KV_PAGE_BYTES / 2
-    } else {
-        MetalDsaState::KV_PAGE_BYTES
-    } as u64;
+pub fn resolve_kv_ram_pages_per_layer(n_layers_total: usize) -> usize {
+    let page_bytes = MetalDsaState::KV_PAGE_BYTES as u64;
     if let Ok(raw) = std::env::var("MIST_KV_RAM_BUDGET") {
         let s = raw.trim().to_ascii_lowercase();
         if s == "0" || s == "off" || s == "unlimited" || s == "none" {
@@ -81,26 +76,25 @@ pub fn resolve_kv_ram_pages_per_layer(n_layers_total: usize, kv_bf16: bool) -> u
     let total_kv_ram = if total_ram >= 92 * gib {
         return usize::MAX; // 96-128+ GiB Macs hold 100% of 1M KV + 100% MoE in RAM!
     } else if total_ram >= 60 * gib {
-        6 * gib // 64 GiB Mac: 6 GiB hot K+V (~349K F32 / ~699K BF16 in RAM) + 4.5 GiB idx_k
+        6 * gib // 64 GiB Mac: 6 GiB hot F32 K+V (~349K in RAM) + 4.5 GiB idx_k
     } else if total_ram >= 44 * gib {
-        3 * gib // 48 GiB Mac: 3 GiB hot K+V (~174K F32 / ~349K BF16 in RAM)
+        3 * gib // 48 GiB Mac: 3 GiB hot F32 K+V (~174K in RAM)
     } else {
-        (3 * gib) / 2 // 32 GiB Mac: 1.5 GiB hot K+V (~87K F32 / ~174K BF16 in RAM)
+        (3 * gib) / 2 // 32 GiB Mac: 1.5 GiB hot F32 K+V (~87K in RAM)
     };
     let per_l = total_kv_ram / (n_layers_total.max(1) as u64);
     ((per_l / page_bytes) as usize).max(8)
 }
 
-/// Experiment 9 + 28 + 32 + 35: Split-Tiered Super-Slab PagedAttention Metal KV Cache (`PAGE_TOKENS = 256`).
+/// Split-Tiered Super-Slab PagedAttention Metal KV Cache (`PAGE_TOKENS = 256`, strictly F32).
 /// - **Arena A (`ik_slabs` + `ik_page_table`) — ALWAYS IN UMA RAM (Strictly F32!):** Contiguous
 ///   `128 KiB` `idx_k` pages (`4.0–4.5 GiB` @ 1M) in progressive Super-Slabs (`61x` fewer buffers!).
 /// - **Arena B (`kv_slabs` + `kv_page_table`) — TWO-TIER (Hot UMA RAM LRU + 16 KiB APFS NVMe Spill):**
-///   `512 KiB` F32 (`L-Exact` default) or `256 KiB` BF16 (`--kv-bf16`) pages, spilling cold pages in
-///   per-token interleaved `[K_t|V_t]` `16 KiB` APFS blocks with a per-layer block cache & bit-31 GPU gather.
+///   `512 KiB` lossless F32 pages, spilling cold pages in per-token interleaved `[K_t|V_t]` `16 KiB`
+///   APFS blocks with a per-layer block cache & bit-31 GPU gather.
 pub struct MetalDsaState {
     pub len: usize,
     pub cap: usize,
-    pub kv_bf16: bool,
     init_pages: usize,
     pub head_dim: usize,
     pub idx_dim: usize,
@@ -136,23 +130,14 @@ impl MetalDsaState {
     pub const IK_FLOATS_PER_PAGE: usize = Self::PAGE_TOKENS * 128;
     pub const V_FLOAT_OFF: usize = Self::K_FLOATS_PER_PAGE;
     pub const KV_FLOATS_PER_PAGE: usize = Self::K_FLOATS_PER_PAGE + Self::V_FLOATS_PER_PAGE;
-    pub const KV_PAGE_BYTES: usize = Self::KV_FLOATS_PER_PAGE * 4; // 512 KiB (F32); BF16 = 256 KiB
+    pub const KV_PAGE_BYTES: usize = Self::KV_FLOATS_PER_PAGE * 4; // 512 KiB (F32)
     pub const IK_PAGE_BYTES: usize = Self::IK_FLOATS_PER_PAGE * 4; // 128 KiB
     pub const PAGE_BYTES: usize = Self::KV_PAGE_BYTES + Self::IK_PAGE_BYTES;
     const APFS8_CACHE_CAP: usize = 1024; // 16 MiB/layer hot APFS block cache (allocated only if spilling)
 
     #[inline]
-    pub fn kv_elem_bytes(&self) -> usize {
-        if self.kv_bf16 {
-            2
-        } else {
-            4
-        }
-    }
-
-    #[inline]
     pub fn kv_page_bytes(&self) -> usize {
-        Self::KV_FLOATS_PER_PAGE * self.kv_elem_bytes()
+        Self::KV_PAGE_BYTES
     }
 
     fn charge_state(&mut self, bytes: u64, label: &str) -> Result<()> {
@@ -171,15 +156,10 @@ impl MetalDsaState {
         }
     }
 
-    pub fn new(
-        p: &MistralParams,
-        init_cap: usize,
-        max_ram_kv_pages: usize,
-        kv_bf16: bool,
-    ) -> Result<Self> {
+    pub fn new(p: &MistralParams, init_cap: usize, max_ram_kv_pages: usize) -> Result<Self> {
         debug_assert_eq!(p.head_dim, 256);
         debug_assert_eq!(p.dsa.head_dim, 128);
-        let kv_pg_bytes = Self::KV_FLOATS_PER_PAGE * if kv_bf16 { 2 } else { 4 };
+        let kv_pg_bytes = Self::KV_PAGE_BYTES;
         let init_pages = init_cap
             .max(Self::PAGE_TOKENS)
             .div_ceil(Self::PAGE_TOKENS)
@@ -223,7 +203,6 @@ impl MetalDsaState {
         Ok(Self {
             len: 0,
             cap: init_pages * Self::PAGE_TOKENS,
-            kv_bf16,
             init_pages,
             head_dim: p.head_dim,
             idx_dim: p.dsa.head_dim,
@@ -320,8 +299,8 @@ impl MetalDsaState {
             .context("failed to open NVMe KV spill file")?;
 
         let kv_pg_bytes = self.kv_page_bytes();
-        let row_bytes = 256 * self.kv_elem_bytes();
-        let v_byte_off = Self::V_FLOAT_OFF * self.kv_elem_bytes();
+        let row_bytes = 256 * 4;
+        let v_byte_off = Self::V_FLOAT_OFF * 4;
         let pbase = vpi * kv_pg_bytes;
         let src = &self.kv_slabs[vsi].buf.as_bytes()[pbase..pbase + kv_pg_bytes];
         let mut interleaved = vec![0u8; kv_pg_bytes];
@@ -493,7 +472,6 @@ impl MetalDsaState {
     ) {
         let pg = pos >> Self::PAGE_SHIFT;
         let off = pos & Self::PAGE_MASK;
-        let eb = self.kv_elem_bytes();
         let kv_pg_bytes = self.kv_page_bytes();
         let (ksi, kpi) =
             self.kv_page_map[pg].expect("write target KV page must be resident in RAM");
@@ -502,15 +480,15 @@ impl MetalDsaState {
         let i_base = ipi * Self::IK_PAGE_BYTES;
         (
             self.kv_slabs[ksi].buf.raw(),
-            k_base + off * self.head_dim * eb,
-            k_base + (Self::V_FLOAT_OFF + off * self.head_dim) * eb,
+            k_base + off * self.head_dim * 4,
+            k_base + (Self::V_FLOAT_OFF + off * self.head_dim) * 4,
             self.ik_slabs[isi].buf.raw(),
             i_base + off * self.idx_dim * 4,
         )
     }
 
     /// Gather any cold (NVMe-spilled) tokens referenced by `sel_idx` via the 16 KiB APFS block
-    /// LRU cache (`8 F32` or `16 BF16` tok/block) + parallel `F_NOCACHE` `pread`s into UMA
+    /// LRU cache (`8 F32` tok/block) + parallel `F_NOCACHE` `pread`s into UMA
     /// `cold_kv_buf`, and rewrite cold entries in `sel_idx` to `0x8000_0000 | gather_slot`.
     #[cfg(target_os = "macos")]
     pub fn prepare_cold_kv_gather(
@@ -521,9 +499,9 @@ impl MetalDsaState {
         if !self.has_spilled {
             return Ok(None);
         }
-        let blk_shift: usize = if self.kv_bf16 { 4 } else { 3 };
+        let blk_shift: usize = 3;
         let blk_mask: usize = (1usize << blk_shift) - 1;
-        let tok_bytes: usize = 512 * self.kv_elem_bytes();
+        let tok_bytes: usize = 512 * 4;
 
         let mut tok_to_slot: HashMap<u32, u32> = HashMap::new();
         let mut unique_toks: Vec<u32> = Vec::new();
@@ -691,7 +669,7 @@ impl MetalDsaState {
     ) {
         let mut done = 0usize;
         let kv_pg_bytes = self.kv_page_bytes();
-        let tok_bytes = 512 * self.kv_elem_bytes();
+        let tok_bytes = 512 * 4;
         let mut spill_buf: Vec<u8> = Vec::new();
         while done < count {
             let pos = start + done;
@@ -707,28 +685,14 @@ impl MetalDsaState {
 
             if let Some((ksi, kpi)) = self.kv_page_map[pg] {
                 let kbase = kpi * Self::KV_FLOATS_PER_PAGE;
-                if self.kv_bf16 {
-                    let kdata =
-                        &self.kv_slabs[ksi].buf.as_u16()[kbase..kbase + Self::KV_FLOATS_PER_PAGE];
-                    for t in 0..take {
-                        let d = (done + t) * self.head_dim;
-                        let s_k = (off + t) * self.head_dim;
-                        let s_v = Self::V_FLOAT_OFF + (off + t) * self.head_dim;
-                        for j in 0..self.head_dim {
-                            k_out[d + j] = f32::from_bits((kdata[s_k + j] as u32) << 16);
-                            v_out[d + j] = f32::from_bits((kdata[s_v + j] as u32) << 16);
-                        }
-                    }
-                } else {
-                    let kdata =
-                        &self.kv_slabs[ksi].buf.as_f32()[kbase..kbase + Self::KV_FLOATS_PER_PAGE];
-                    k_out[done * self.head_dim..(done + take) * self.head_dim]
-                        .copy_from_slice(&kdata[off * self.head_dim..(off + take) * self.head_dim]);
-                    v_out[done * self.head_dim..(done + take) * self.head_dim].copy_from_slice(
-                        &kdata[Self::V_FLOAT_OFF + off * self.head_dim
-                            ..Self::V_FLOAT_OFF + (off + take) * self.head_dim],
-                    );
-                }
+                let kdata =
+                    &self.kv_slabs[ksi].buf.as_f32()[kbase..kbase + Self::KV_FLOATS_PER_PAGE];
+                k_out[done * self.head_dim..(done + take) * self.head_dim]
+                    .copy_from_slice(&kdata[off * self.head_dim..(off + take) * self.head_dim]);
+                v_out[done * self.head_dim..(done + take) * self.head_dim].copy_from_slice(
+                    &kdata[Self::V_FLOAT_OFF + off * self.head_dim
+                        ..Self::V_FLOAT_OFF + (off + take) * self.head_dim],
+                );
             } else {
                 let file = self.spill_file.as_ref().expect("spill file missing");
                 if spill_buf.len() < take * tok_bytes {
@@ -739,28 +703,14 @@ impl MetalDsaState {
                 #[cfg(unix)]
                 file.read_exact_at(&mut spill_buf[..take * tok_bytes], byte_off)
                     .expect("NVMe KV copy_range_to_cpu pread failed");
-                if self.kv_bf16 {
-                    let u16s = unsafe {
-                        std::slice::from_raw_parts(spill_buf.as_ptr() as *const u16, take * 512)
-                    };
-                    for t in 0..take {
-                        let s = t * 512;
-                        let d = (done + t) * self.head_dim;
-                        for j in 0..self.head_dim {
-                            k_out[d + j] = f32::from_bits((u16s[s + j] as u32) << 16);
-                            v_out[d + j] = f32::from_bits((u16s[s + 256 + j] as u32) << 16);
-                        }
-                    }
-                } else {
-                    let f32s = unsafe {
-                        std::slice::from_raw_parts(spill_buf.as_ptr() as *const f32, take * 512)
-                    };
-                    for t in 0..take {
-                        let s = t * 512;
-                        let d = (done + t) * self.head_dim;
-                        k_out[d..d + self.head_dim].copy_from_slice(&f32s[s..s + 256]);
-                        v_out[d..d + self.head_dim].copy_from_slice(&f32s[s + 256..s + 512]);
-                    }
+                let f32s = unsafe {
+                    std::slice::from_raw_parts(spill_buf.as_ptr() as *const f32, take * 512)
+                };
+                for t in 0..take {
+                    let s = t * 512;
+                    let d = (done + t) * self.head_dim;
+                    k_out[d..d + self.head_dim].copy_from_slice(&f32s[s..s + 256]);
+                    v_out[d..d + self.head_dim].copy_from_slice(&f32s[s + 256..s + 512]);
                 }
             }
             done += take;
@@ -793,27 +743,13 @@ impl MetalDsaState {
 
             let (ksi, kpi) = self.kv_page_map[pg].expect("target KV page must be resident");
             let kbase = kpi * Self::KV_FLOATS_PER_PAGE;
-            if self.kv_bf16 {
-                let kdata = &mut self.kv_slabs[ksi].buf.as_u16_mut()
-                    [kbase..kbase + Self::KV_FLOATS_PER_PAGE];
-                for t in 0..take {
-                    let s = (done + t) * self.head_dim;
-                    let dk = (off + t) * self.head_dim;
-                    let dv = Self::V_FLOAT_OFF + (off + t) * self.head_dim;
-                    for j in 0..self.head_dim {
-                        kdata[dk + j] = bf16::from_f32(k_in[s + j]).to_bits();
-                        kdata[dv + j] = bf16::from_f32(v_in[s + j]).to_bits();
-                    }
-                }
-            } else {
-                let kdata = &mut self.kv_slabs[ksi].buf.as_f32_mut()
-                    [kbase..kbase + Self::KV_FLOATS_PER_PAGE];
-                kdata[off * self.head_dim..(off + take) * self.head_dim]
-                    .copy_from_slice(&k_in[done * self.head_dim..(done + take) * self.head_dim]);
-                kdata[Self::V_FLOAT_OFF + off * self.head_dim
-                    ..Self::V_FLOAT_OFF + (off + take) * self.head_dim]
-                    .copy_from_slice(&v_in[done * self.head_dim..(done + take) * self.head_dim]);
-            }
+            let kdata =
+                &mut self.kv_slabs[ksi].buf.as_f32_mut()[kbase..kbase + Self::KV_FLOATS_PER_PAGE];
+            kdata[off * self.head_dim..(off + take) * self.head_dim]
+                .copy_from_slice(&k_in[done * self.head_dim..(done + take) * self.head_dim]);
+            kdata[Self::V_FLOAT_OFF + off * self.head_dim
+                ..Self::V_FLOAT_OFF + (off + take) * self.head_dim]
+                .copy_from_slice(&v_in[done * self.head_dim..(done + take) * self.head_dim]);
             done += take;
         }
         Ok(())
@@ -1127,8 +1063,11 @@ pub struct MetalVerifyScratch {
     pub x_pack: MtlBuf,
     pub hid_pack: MtlBuf,
     pub out_pack: MtlBuf,
+    pub router_top_ids: MtlBuf,
+    pub router_top_wts: MtlBuf,
     pub slot_tok: MtlBuf,
-    pub slot_wt: MtlBuf,
+    pub tok_slots: MtlBuf,
+    pub tok_wts: MtlBuf,
     pub flash_blk_max: MtlBuf,
     pub flash_blk_idx: MtlBuf,
     pub logits_b: Option<MtlBuf>,
@@ -1170,10 +1109,10 @@ impl MetalVerifyScratch {
             dsa_iw: MtlBuf::alloc(t * p.dsa.n_heads * 4).context("MTL verify dsa_iw")?,
             dsa_scores_b: MtlBuf::alloc(t * 4096 * 4).context("MTL verify dsa_scores_b")?,
             dsa_sel: MtlBuf::alloc(t * p.dsa.topk * 4).context("MTL verify dsa_sel")?,
-            dsa_part_o: MtlBuf::alloc(t * 16 * p.n_heads * p.head_dim * 4)
+            dsa_part_o: MtlBuf::alloc(t * 8 * p.n_heads * p.head_dim * 4)
                 .context("MTL verify dsa_part_o")?,
-            dsa_part_m: MtlBuf::alloc(t * 16 * p.n_heads * 4).context("MTL verify dsa_part_m")?,
-            dsa_part_l: MtlBuf::alloc(t * 16 * p.n_heads * 4).context("MTL verify dsa_part_l")?,
+            dsa_part_m: MtlBuf::alloc(t * 8 * p.n_heads * 4).context("MTL verify dsa_part_m")?,
+            dsa_part_l: MtlBuf::alloc(t * 8 * p.n_heads * 4).context("MTL verify dsa_part_l")?,
             rlogits: MtlBuf::alloc(t * p.moe.num_experts * 4).context("MTL verify rlogits")?,
             lat_in: MtlBuf::alloc(t * p.moe.expert_latent_dim * 4).context("MTL verify lat_in")?,
             lat_acc: MtlBuf::alloc(t * p.moe.expert_latent_dim * 4)
@@ -1189,8 +1128,13 @@ impl MetalVerifyScratch {
                 .context("MTL verify hid_pack")?,
             out_pack: MtlBuf::alloc(total_routed * p.moe.expert_latent_dim * 4)
                 .context("MTL verify out_pack")?,
+            router_top_ids: MtlBuf::alloc(total_routed * 4)
+                .context("MTL verify router_top_ids")?,
+            router_top_wts: MtlBuf::alloc(total_routed * 4)
+                .context("MTL verify router_top_wts")?,
             slot_tok: MtlBuf::alloc(total_routed * 4).context("MTL verify slot_tok")?,
-            slot_wt: MtlBuf::alloc(total_routed * 4).context("MTL verify slot_wt")?,
+            tok_slots: MtlBuf::alloc(total_routed * 4).context("MTL verify tok_slots")?,
+            tok_wts: MtlBuf::alloc(total_routed * 4).context("MTL verify tok_wts")?,
             flash_blk_max: MtlBuf::alloc(t * n_flash_tg * 4).context("MTL verify flash_blk_max")?,
             flash_blk_idx: MtlBuf::alloc(t * n_flash_tg * 4).context("MTL verify flash_blk_idx")?,
             logits_b: None,
@@ -1230,8 +1174,11 @@ impl MetalVerifyScratch {
             + self.x_pack.byte_len()
             + self.hid_pack.byte_len()
             + self.out_pack.byte_len()
+            + self.router_top_ids.byte_len()
+            + self.router_top_wts.byte_len()
             + self.slot_tok.byte_len()
-            + self.slot_wt.byte_len()
+            + self.tok_slots.byte_len()
+            + self.tok_wts.byte_len()
             + self.flash_blk_max.byte_len()
             + self.flash_blk_idx.byte_len()
             + self.logits_b.as_ref().map_or(0, MtlBuf::byte_len)
@@ -1259,6 +1206,8 @@ pub struct MetalBatchDecodeScratch {
     pub x_pack: MtlBuf,
     pub hid_pack: MtlBuf,
     pub out_pack: MtlBuf,
+    pub router_top_ids: MtlBuf,
+    pub router_top_wts: MtlBuf,
     pub slot_tok: MtlBuf,
     pub tok_slots: MtlBuf,
     pub tok_wts: MtlBuf,
@@ -1282,8 +1231,7 @@ pub struct MetalBatchDecodeScratch {
     pub flash_blk_max: MtlBuf,
     pub flash_blk_idx: MtlBuf,
     pub logits_b: Option<MtlBuf>,
-    pub tok_k_cursor: Vec<usize>,
-    pub buckets: Vec<Vec<(usize, f32)>>,
+    pub buckets: Vec<Vec<(usize, usize, f32)>>,
     charged_bytes: u64,
 }
 
@@ -1318,7 +1266,7 @@ impl MetalBatchDecodeScratch {
             + max_batch * ne
             + max_batch * lat * 3
             + max_batch * eh
-            + total_routed * (lat * 2 + eh + 3)
+            + total_routed * (lat * 2 + eh + 5)
             + max_batch * (gdp_fused_rows + q_len + k_len + v_len + h * v)
             + max_batch * (nh * hd * 2 + id + ih * id + ih + topk_dsa)
             + 16384
@@ -1355,6 +1303,8 @@ impl MetalBatchDecodeScratch {
                 x_pack: alloc(total_routed * lat * 4, "x_pack")?,
                 hid_pack: alloc(total_routed * eh * 4, "hid_pack")?,
                 out_pack: alloc(total_routed * lat * 4, "out_pack")?,
+                router_top_ids: alloc(total_routed * 4, "router_top_ids")?,
+                router_top_wts: alloc(total_routed * 4, "router_top_wts")?,
                 slot_tok: alloc(total_routed * 4, "slot_tok")?,
                 tok_slots: alloc(total_routed * 4, "tok_slots")?,
                 tok_wts: alloc(total_routed * 4, "tok_wts")?,
@@ -1378,7 +1328,6 @@ impl MetalBatchDecodeScratch {
                 flash_blk_max: alloc(max_batch * n_flash_tg * 4, "flash_blk_max")?,
                 flash_blk_idx: alloc(max_batch * n_flash_tg * 4, "flash_blk_idx")?,
                 logits_b: None,
-                tok_k_cursor: memory::try_vec(max_batch, 0usize, "batch tok_k_cursor")?,
                 buckets: memory::try_vec(ne, Vec::new(), "batch MoE buckets")?,
                 charged_bytes: 0,
             };
@@ -1475,6 +1424,8 @@ impl MetalBatchDecodeScratch {
             + self.x_pack.byte_len()
             + self.hid_pack.byte_len()
             + self.out_pack.byte_len()
+            + self.router_top_ids.byte_len()
+            + self.router_top_wts.byte_len()
             + self.slot_tok.byte_len()
             + self.tok_slots.byte_len()
             + self.tok_wts.byte_len()
@@ -1528,9 +1479,8 @@ impl MetalModelState {
         n_gdp: usize,
         n_dsa: usize,
         reserve_tokens: usize,
-        kv_bf16: bool,
     ) -> Result<Self> {
-        Self::new_with_kv_cap(p, n_gdp, n_dsa, reserve_tokens, kv_bf16, None)
+        Self::new_with_kv_cap(p, n_gdp, n_dsa, reserve_tokens, None)
     }
 
     pub fn new_with_kv_cap(
@@ -1538,7 +1488,6 @@ impl MetalModelState {
         n_gdp: usize,
         n_dsa: usize,
         reserve_tokens: usize,
-        kv_bf16: bool,
         max_kv_pages_override: Option<usize>,
     ) -> Result<Self> {
         let dim = p.dim;
@@ -1572,15 +1521,14 @@ impl MetalModelState {
                 ssm,
             });
         }
-        let max_kv_pages = max_kv_pages_override
-            .unwrap_or_else(|| resolve_kv_ram_pages_per_layer(n_dsa + 1, kv_bf16));
+        let max_kv_pages =
+            max_kv_pages_override.unwrap_or_else(|| resolve_kv_ram_pages_per_layer(n_dsa + 1));
         let mut dsa = memory::try_vec_with_capacity(n_dsa, "Metal DSA layers")?;
         for _ in 0..n_dsa {
             dsa.push(MetalDsaState::new(
                 p,
                 reserve_tokens.min(2048),
                 max_kv_pages,
-                kv_bf16,
             )?);
         }
         let n_flash_tg = p.vocab_size.div_ceil(32);
@@ -1639,7 +1587,7 @@ impl MetalModelState {
             flash_blk_idx: MtlBuf::alloc(n_flash_tg * 4).context("MTL scratch flash_blk_idx")?,
             logits: MtlBuf::alloc(p.vocab_size * 4).context("MTL scratch logits")?,
         };
-        let mtp_dsa = MetalDsaState::new(p, reserve_tokens.min(512), max_kv_pages, kv_bf16)?;
+        let mtp_dsa = MetalDsaState::new(p, reserve_tokens.min(512), max_kv_pages)?;
         let mut metal = Self {
             gdp,
             dsa,
@@ -1844,88 +1792,44 @@ pub(super) fn fill_cpu_dsa_from_metal(cd: &mut DsaLayerState, md: &MetalDsaState
     if md.len == 0 {
         cd.k_cache.clear();
         cd.v_cache.clear();
-        cd.k_cache_bf16.clear();
-        cd.v_cache_bf16.clear();
         cd.idx_k_cache.clear();
         return Ok(());
     }
     cd.ensure_for_tokens(md.len, "CPU DSA cache sync")?;
     let kv_elems = md.len * cd.head_dim;
     let idx_elems = md.len * cd.idx_head_dim;
-    if cd.kv_bf16 {
-        let _temp = memory::reserve_transient((kv_elems * 8) as u64, "CPU DSA bf16 sync")?;
-        let mut kf = memory::try_vec(kv_elems, 0.0f32, "CPU DSA bf16 K temp")?;
-        let mut vf = memory::try_vec(kv_elems, 0.0f32, "CPU DSA bf16 V temp")?;
-        cd.idx_k_cache.resize(idx_elems, 0.0);
-        md.copy_range_to_cpu(0, md.len, &mut kf, &mut vf, &mut cd.idx_k_cache);
-        cd.k_cache_bf16.clear();
-        cd.k_cache_bf16
-            .extend(kf.iter().map(|&x| bf16::from_f32(x).to_bits()));
-        cd.v_cache_bf16.clear();
-        cd.v_cache_bf16
-            .extend(vf.iter().map(|&x| bf16::from_f32(x).to_bits()));
-    } else {
-        cd.k_cache.resize(kv_elems, 0.0);
-        cd.v_cache.resize(kv_elems, 0.0);
-        cd.idx_k_cache.resize(idx_elems, 0.0);
-        md.copy_range_to_cpu(
-            0,
-            md.len,
-            &mut cd.k_cache,
-            &mut cd.v_cache,
-            &mut cd.idx_k_cache,
-        );
-    }
+    cd.k_cache.resize(kv_elems, 0.0);
+    cd.v_cache.resize(kv_elems, 0.0);
+    cd.idx_k_cache.resize(idx_elems, 0.0);
+    md.copy_range_to_cpu(
+        0,
+        md.len,
+        &mut cd.k_cache,
+        &mut cd.v_cache,
+        &mut cd.idx_k_cache,
+    );
     Ok(())
 }
 
-pub(super) fn snapshot_dsa_from_metal(md: &MetalDsaState, kv_bf16: bool) -> Result<DsaLayerState> {
+pub(super) fn snapshot_dsa_from_metal(md: &MetalDsaState) -> Result<DsaLayerState> {
     let len = md.len;
     let kv_elems = len * md.head_dim;
     let idx_elems = len * md.idx_dim;
-    if kv_bf16 {
-        let mut kf = memory::try_vec(kv_elems, 0.0f32, "snapshot DSA K temp")?;
-        let mut vf = memory::try_vec(kv_elems, 0.0f32, "snapshot DSA V temp")?;
-        let mut idx = memory::try_vec(idx_elems, 0.0f32, "snapshot DSA idx K")?;
-        if len > 0 {
-            md.copy_range_to_cpu(0, len, &mut kf, &mut vf, &mut idx);
-        }
-        let mut k_bf16 = memory::try_vec_with_capacity(kv_elems, "snapshot DSA bf16 K")?;
-        k_bf16.extend(kf.iter().map(|&x| bf16::from_f32(x).to_bits()));
-        let mut v_bf16 = memory::try_vec_with_capacity(kv_elems, "snapshot DSA bf16 V")?;
-        v_bf16.extend(vf.iter().map(|&x| bf16::from_f32(x).to_bits()));
-        Ok(DsaLayerState {
-            len,
-            head_dim: md.head_dim,
-            idx_head_dim: md.idx_dim,
-            kv_bf16,
-            k_cache: Vec::new(),
-            v_cache: Vec::new(),
-            k_cache_bf16: k_bf16,
-            v_cache_bf16: v_bf16,
-            idx_k_cache: idx,
-            charged_bytes: 0,
-        })
-    } else {
-        let mut k = memory::try_vec(kv_elems, 0.0f32, "snapshot DSA K")?;
-        let mut v = memory::try_vec(kv_elems, 0.0f32, "snapshot DSA V")?;
-        let mut idx = memory::try_vec(idx_elems, 0.0f32, "snapshot DSA idx K")?;
-        if len > 0 {
-            md.copy_range_to_cpu(0, len, &mut k, &mut v, &mut idx);
-        }
-        Ok(DsaLayerState {
-            len,
-            head_dim: md.head_dim,
-            idx_head_dim: md.idx_dim,
-            kv_bf16,
-            k_cache: k,
-            v_cache: v,
-            k_cache_bf16: Vec::new(),
-            v_cache_bf16: Vec::new(),
-            idx_k_cache: idx,
-            charged_bytes: 0,
-        })
+    let mut k = memory::try_vec(kv_elems, 0.0f32, "snapshot DSA K")?;
+    let mut v = memory::try_vec(kv_elems, 0.0f32, "snapshot DSA V")?;
+    let mut idx = memory::try_vec(idx_elems, 0.0f32, "snapshot DSA idx K")?;
+    if len > 0 {
+        md.copy_range_to_cpu(0, len, &mut k, &mut v, &mut idx);
     }
+    Ok(DsaLayerState {
+        len,
+        head_dim: md.head_dim,
+        idx_head_dim: md.idx_dim,
+        k_cache: k,
+        v_cache: v,
+        idx_k_cache: idx,
+        charged_bytes: 0,
+    })
 }
 
 pub(super) fn copy_snapshot_dsa_to_metal(md: &mut MetalDsaState, sd: &DsaLayerState) -> Result<()> {
@@ -1936,35 +1840,18 @@ pub(super) fn copy_snapshot_dsa_to_metal(md: &mut MetalDsaState, sd: &DsaLayerSt
     }
     let kv_elems = sd.len * sd.head_dim;
     let idx_elems = sd.len * sd.idx_head_dim;
-    if sd.kv_bf16 && !sd.k_cache_bf16.is_empty() {
-        anyhow::ensure!(
-            sd.k_cache_bf16.len() >= kv_elems
-                && sd.v_cache_bf16.len() >= kv_elems
-                && sd.idx_k_cache.len() >= idx_elems,
-            "bf16 DSA snapshot shape mismatch"
-        );
-        let _temp = memory::reserve_transient((kv_elems * 8) as u64, "DSA bf16 restore temp")?;
-        let mut kf = memory::try_vec(kv_elems, 0.0f32, "DSA bf16 restore K temp")?;
-        let mut vf = memory::try_vec(kv_elems, 0.0f32, "DSA bf16 restore V temp")?;
-        for i in 0..kv_elems {
-            kf[i] = f32::from_bits((sd.k_cache_bf16[i] as u32) << 16);
-            vf[i] = f32::from_bits((sd.v_cache_bf16[i] as u32) << 16);
-        }
-        md.copy_range_from_cpu(0, sd.len, &kf, &vf, &sd.idx_k_cache[..idx_elems])?;
-    } else {
-        anyhow::ensure!(
-            sd.k_cache.len() >= kv_elems
-                && sd.v_cache.len() >= kv_elems
-                && sd.idx_k_cache.len() >= idx_elems,
-            "f32 DSA snapshot shape mismatch"
-        );
-        md.copy_range_from_cpu(
-            0,
-            sd.len,
-            &sd.k_cache[..kv_elems],
-            &sd.v_cache[..kv_elems],
-            &sd.idx_k_cache[..idx_elems],
-        )?;
-    }
+    anyhow::ensure!(
+        sd.k_cache.len() >= kv_elems
+            && sd.v_cache.len() >= kv_elems
+            && sd.idx_k_cache.len() >= idx_elems,
+        "f32 DSA snapshot shape mismatch"
+    );
+    md.copy_range_from_cpu(
+        0,
+        sd.len,
+        &sd.k_cache[..kv_elems],
+        &sd.v_cache[..kv_elems],
+        &sd.idx_k_cache[..idx_elems],
+    )?;
     Ok(())
 }

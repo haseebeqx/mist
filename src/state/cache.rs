@@ -34,6 +34,7 @@ struct PrefixRamState {
 pub struct HiStatePrefixCache {
     ram: Arc<Mutex<PrefixRamState>>,
     disk_dir: Option<PathBuf>,
+    model_fingerprint: [u8; 32],
 }
 
 impl Drop for HiStatePrefixCache {
@@ -63,6 +64,56 @@ impl HiStatePrefixCache {
 
     pub fn new(disk_dir: Option<PathBuf>) -> Self {
         Self::with_max_ram_bytes(disk_dir, Self::DEFAULT_MAX_RAM_BYTES)
+    }
+
+    pub fn with_model_fingerprint(
+        disk_dir: Option<PathBuf>,
+        max_ram_bytes: usize,
+        model_fingerprint: [u8; 32],
+    ) -> Self {
+        let mut cache = Self::with_max_ram_bytes(disk_dir, max_ram_bytes);
+        cache.model_fingerprint = model_fingerprint;
+        cache
+    }
+
+    pub fn model_fingerprint(&self) -> &[u8; 32] {
+        &self.model_fingerprint
+    }
+
+    /// Compute a stable 256-bit BLAKE3 fingerprint for a checkpoint directory (`params.json`
+    /// contents + `tekken.json` length + sorted `*.safetensors` names and byte lengths) so
+    /// different models/checkpoints sharing `~/.cache/mist/prefix-cache` can never collide.
+    pub fn compute_model_fingerprint(model_dir: &std::path::Path) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(4096);
+        buf.extend_from_slice(b"MIST_MODEL_FP_V1\0");
+        if let Ok(params_bytes) = fs::read(model_dir.join("params.json")) {
+            buf.extend_from_slice(&(params_bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&params_bytes);
+        }
+        if let Ok(md) = fs::metadata(model_dir.join("tekken.json")) {
+            buf.extend_from_slice(&md.len().to_le_bytes());
+        }
+        if let Ok(rd) = fs::read_dir(model_dir) {
+            let mut shards: Vec<(String, u64)> = Vec::new();
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                    if let (Some(name), Ok(md)) =
+                        (p.file_name().and_then(|n| n.to_str()), ent.metadata())
+                    {
+                        shards.push((name.to_string(), md.len()));
+                    }
+                }
+            }
+            shards.sort();
+            buf.extend_from_slice(&(shards.len() as u64).to_le_bytes());
+            for (name, len) in shards {
+                buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&len.to_le_bytes());
+            }
+        }
+        blake3_hash(&buf)
     }
 
     /// True when 1,024-token radix pages can be persisted to disk (requires 1,024-token
@@ -111,7 +162,11 @@ impl HiStatePrefixCache {
                 freed
             });
         }
-        Self { ram, disk_dir }
+        Self {
+            ram,
+            disk_dir,
+            model_fingerprint: [0u8; 32],
+        }
     }
 
     #[allow(dead_code)]
@@ -128,6 +183,18 @@ impl HiStatePrefixCache {
         let bytes =
             unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, tokens.len() * 4) };
         blake3_hash(bytes)
+    }
+
+    pub fn hash_tokens_with_seed(seed: &[u8; 32], tokens: &[u32]) -> [u8; 32] {
+        if *seed == [0u8; 32] {
+            return Self::hash_tokens_blake3(tokens);
+        }
+        let mut buf = Vec::with_capacity(32 + tokens.len() * 4);
+        buf.extend_from_slice(seed);
+        for &t in tokens {
+            buf.extend_from_slice(&t.to_le_bytes());
+        }
+        blake3_hash(&buf)
     }
 
     /// Hash-chain page `p`: `BLAKE3(prev_key || page_tokens_le)` (exact Radix Tree chain!).
@@ -203,7 +270,7 @@ impl HiStatePrefixCache {
                     write_blob(&mut w, &splitzip_f32_compress(v_sl)?)?;
                     write_blob(&mut w, &splitzip_f32_compress(ik_sl)?)?;
                 }
-                let has_mtp = state.mtp_dsa.len >= end_tok && !state.mtp_dsa.kv_bf16;
+                let has_mtp = state.mtp_dsa.len >= end_tok;
                 w.write_all(&[if has_mtp { 1 } else { 0 }])?;
                 if has_mtp {
                     let cd = &state.mtp_dsa;
@@ -260,7 +327,7 @@ impl HiStatePrefixCache {
 
         // Backfill any missing earlier KV pages from `state` so the chain is contiguous on disk.
         if prior_missing {
-            let mut chain = [0u8; 32];
+            let mut chain = self.model_fingerprint;
             for p in 0..(start_tok / pt) {
                 chain = Self::chain_page_key(&chain, &prefix_so_far[p * pt..(p + 1) * pt])?;
                 Self::write_radix_kv_page(dir, &chain, p * pt, state)?;
@@ -362,7 +429,7 @@ impl HiStatePrefixCache {
                 .join(format!("page_{}_kv.bin", hex16(prev_key)))
                 .exists();
         if prior_missing {
-            let mut chain = [0u8; 32];
+            let mut chain = self.model_fingerprint;
             for p in 0..(prev_pos / pt) {
                 chain = Self::chain_page_key(&chain, &prefix_so_far[p * pt..(p + 1) * pt])?;
                 Self::write_radix_kv_page(dir, &chain, p * pt, state)?;
@@ -432,7 +499,7 @@ impl HiStatePrefixCache {
         prefix: &[u32],
         state: &mut ModelState,
     ) -> Result<bool> {
-        let b3 = Self::hash_tokens_blake3(prefix);
+        let b3 = Self::hash_tokens_with_seed(&self.model_fingerprint, prefix);
         let b3_path = dir.join(format!("histate_b3_{}_{}.bin", hex16(&b3), prefix.len()));
         if let Ok(file) = File::open(&b3_path) {
             if let Ok(mmap) = unsafe { Mmap::map(&file) } {
@@ -446,17 +513,20 @@ impl HiStatePrefixCache {
                 }
             }
         }
-        let leg_h = Self::legacy_hash_tokens(prefix);
-        let leg_path = dir.join(format!("histate_{:016x}_{}.bin", leg_h, prefix.len()));
-        if let Ok(file) = File::open(&leg_path) {
-            if let Ok(mmap) = unsafe { Mmap::map(&file) } {
-                match self.try_restore_deserialized(&mmap, prefix, state) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
-                    Err(e) if memory::is_allocation_error(&e) => {
-                        state.reset();
+        // Only fall back to un-fingerprinted legacy snapshot filenames when no model fingerprint is set.
+        if self.model_fingerprint == [0u8; 32] {
+            let leg_h = Self::legacy_hash_tokens(prefix);
+            let leg_path = dir.join(format!("histate_{:016x}_{}.bin", leg_h, prefix.len()));
+            if let Ok(file) = File::open(&leg_path) {
+                if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+                    match self.try_restore_deserialized(&mmap, prefix, state) {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {}
+                        Err(e) if memory::is_allocation_error(&e) => {
+                            state.reset();
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
             }
         }
@@ -467,13 +537,14 @@ impl HiStatePrefixCache {
     /// KV file (`page_<tag>_kv.bin`); the terminal page must also have its GDP boundary snapshot
     /// (`page_<tag>_gdp.bin`).
     fn find_radix_page_keys(
+        &self,
         dir: &std::path::Path,
         prompt_ids: &[u32],
         max_pages: usize,
     ) -> Result<Vec<[u8; 32]>> {
         let pt = Self::RADIX_PAGE_TOKENS;
         let mut matched_keys = memory::try_vec_with_capacity(max_pages, "radix matched keys")?;
-        let mut prev_key = [0u8; 32];
+        let mut prev_key = self.model_fingerprint;
         let mut best_valid_len = 0usize;
         for p in 0..max_pages {
             let page_toks = &prompt_ids[p * pt..(p + 1) * pt];
@@ -541,7 +612,7 @@ impl HiStatePrefixCache {
             let max_pages = prefix.len() / pt;
             if max_pages * pt > best_ram_len {
                 tried_radix = true;
-                let matched_keys = Self::find_radix_page_keys(dir, prompt_ids, max_pages)?;
+                let matched_keys = self.find_radix_page_keys(dir, prompt_ids, max_pages)?;
                 let radix_len = matched_keys.len() * pt;
                 if radix_len > best_ram_len {
                     match self.hydrate_radix_pages(dir, &matched_keys, state) {
@@ -563,7 +634,7 @@ impl HiStatePrefixCache {
                     let pt = Self::RADIX_PAGE_TOKENS;
                     let max_pages = prefix.len() / pt;
                     if max_pages > 0 {
-                        let matched_keys = Self::find_radix_page_keys(dir, prompt_ids, max_pages)?;
+                        let matched_keys = self.find_radix_page_keys(dir, prompt_ids, max_pages)?;
                         if !matched_keys.is_empty() {
                             match self.hydrate_radix_pages(dir, &matched_keys, state) {
                                 Ok(()) => return Ok(matched_keys.len() * pt),
@@ -810,7 +881,7 @@ impl HiStatePrefixCache {
         if max_ram_bytes == 0 || est_entry > max_ram_bytes {
             return Ok(());
         }
-        let key = Self::hash_tokens_blake3(prefix_ids);
+        let key = Self::hash_tokens_with_seed(&self.model_fingerprint, prefix_ids);
         let snap = match state.snapshot() {
             Ok(s) => s,
             Err(e) if memory::is_allocation_error(&e) => return Ok(()),

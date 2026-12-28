@@ -541,8 +541,6 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             1
         };
         if n_splits == 1 {
-            let mut kt_tmp = memory::try_vec(head_dim, 0.0f32, "CPU DSA k temp")?;
-            let mut vt_tmp = memory::try_vec(head_dim, 0.0f32, "CPU DSA v temp")?;
             memory::try_resize(
                 &mut sc.dsa_scores,
                 n_act,
@@ -560,15 +558,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                 let mut max_s = f32::NEG_INFINITY;
                 for i in 0..n_act {
                     let t = sel_opt.map(|s| s[i].0).unwrap_or(i);
-                    let kt = if dst.kv_bf16 {
-                        for d in 0..head_dim {
-                            kt_tmp[d] =
-                                f32::from_bits((dst.k_cache_bf16[t * head_dim + d] as u32) << 16);
-                        }
-                        &kt_tmp[..]
-                    } else {
-                        &dst.k_cache[t * head_dim..(t + 1) * head_dim]
-                    };
+                    let kt = &dst.k_cache[t * head_dim..(t + 1) * head_dim];
                     let s = dot_f32(qh, kt) * scale;
                     sc.dsa_scores[i] = s;
                     if s > max_s {
@@ -585,15 +575,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                 oh.fill(0.0);
                 for i in 0..n_act {
                     let t = sel_opt.map(|s| s[i].0).unwrap_or(i);
-                    let vt = if dst.kv_bf16 {
-                        for d in 0..head_dim {
-                            vt_tmp[d] =
-                                f32::from_bits((dst.v_cache_bf16[t * head_dim + d] as u32) << 16);
-                        }
-                        &vt_tmp[..]
-                    } else {
-                        &dst.v_cache[t * head_dim..(t + 1) * head_dim]
-                    };
+                    let vt = &dst.v_cache[t * head_dim..(t + 1) * head_dim];
                     axpy_f32(oh, vt, sc.dsa_scores[i] * inv);
                 }
             }
@@ -613,30 +595,10 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     let mut o = memory::try_vec(n_heads * head_dim, 0.0f32, "CPU DSA split out")?;
                     let mut m = memory::try_vec(n_heads, f32::NEG_INFINITY, "CPU DSA split max")?;
                     let mut l = memory::try_vec(n_heads, 0.0f32, "CPU DSA split denom")?;
-                    let mut kt_tmp = memory::try_vec(head_dim, 0.0f32, "CPU DSA split k temp")?;
-                    let mut vt_tmp = memory::try_vec(head_dim, 0.0f32, "CPU DSA split v temp")?;
                     for i in is..ie {
                         let t = sel_opt.map(|s| s[i].0).unwrap_or(i);
-                        let kt = if dst.kv_bf16 {
-                            for d in 0..head_dim {
-                                kt_tmp[d] = f32::from_bits(
-                                    (dst.k_cache_bf16[t * head_dim + d] as u32) << 16,
-                                );
-                            }
-                            &kt_tmp[..]
-                        } else {
-                            &dst.k_cache[t * head_dim..(t + 1) * head_dim]
-                        };
-                        let vt = if dst.kv_bf16 {
-                            for d in 0..head_dim {
-                                vt_tmp[d] = f32::from_bits(
-                                    (dst.v_cache_bf16[t * head_dim + d] as u32) << 16,
-                                );
-                            }
-                            &vt_tmp[..]
-                        } else {
-                            &dst.v_cache[t * head_dim..(t + 1) * head_dim]
-                        };
+                        let kt = &dst.k_cache[t * head_dim..(t + 1) * head_dim];
+                        let vt = &dst.v_cache[t * head_dim..(t + 1) * head_dim];
                         for h in 0..n_heads {
                             let s = dot_f32(&q_ref[h * head_dim..(h + 1) * head_dim], kt) * scale;
                             let m_new = m[h].max(s);

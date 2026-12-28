@@ -435,25 +435,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         total
     }
 
-    pub fn new_state(&self, reserve_tokens: usize, kv_bf16: bool) -> Result<ModelState> {
+    pub fn new_state(&self, reserve_tokens: usize) -> Result<ModelState> {
         ModelState::new(
             &self.params,
             self.n_gdp,
             self.n_dsa,
             reserve_tokens,
-            kv_bf16,
             self.metal_enabled,
         )
     }
 
     /// Allocate a lean concurrent session slot (`256`-token initial DSA KV page, KV RAM budget
     /// divided across `kv_budget_divisor` concurrent sessions, zero MTP/verify scratch overhead).
-    pub fn new_concurrent_state(
-        &self,
-        kv_bf16: bool,
-        kv_budget_divisor: usize,
-    ) -> Result<ModelState> {
-        let base_cap = crate::state::resolve_kv_ram_pages_per_layer(self.n_dsa + 1, kv_bf16);
+    pub fn new_concurrent_state(&self, kv_budget_divisor: usize) -> Result<ModelState> {
+        let base_cap = crate::state::resolve_kv_ram_pages_per_layer(self.n_dsa + 1);
         let per_slot_cap = if base_cap == usize::MAX {
             usize::MAX
         } else {
@@ -464,7 +459,6 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             self.n_gdp,
             self.n_dsa,
             crate::state::MetalDsaState::PAGE_TOKENS,
-            kv_bf16,
             self.metal_enabled,
             Some(per_slot_cap),
         )

@@ -337,7 +337,7 @@ fn make_sampler(temp: f32, seed: u64) -> Sampler {
     Sampler::new(SamplerConfig {
         temperature: temp,
         top_p: 1.0,
-        min_p: 0.005,
+        min_p: 0.0,
         top_k: 0,
         seed,
     })
@@ -346,12 +346,11 @@ fn make_sampler(temp: f32, seed: u64) -> Sampler {
 fn build_system_info<E: ExpertStore>(
     model: &NemoChonkModel<'_, E>,
     info: &ModelInfo,
-    kv_bf16: bool,
 ) -> BenchSystemInfo {
     let hw = detect_host_hardware();
     let kv_ram_tier_tokens = if model.metal_enabled {
         let layers = model.n_dsa.saturating_add(usize::from(model.mtp.is_some()));
-        let pages = crate::state::resolve_kv_ram_pages_per_layer(layers.max(1), kv_bf16);
+        let pages = crate::state::resolve_kv_ram_pages_per_layer(layers.max(1));
         if pages == usize::MAX {
             None
         } else {
@@ -378,11 +377,7 @@ fn build_system_info<E: ExpertStore>(
         total_ram_bytes: info.total_ram_bytes,
         recommended_gpu_ws_bytes: hw.recommended_gpu_ws_bytes,
         backend: info.backend.clone(),
-        kv_dtype: if kv_bf16 {
-            "BF16".to_string()
-        } else {
-            "F32".to_string()
-        },
+        kv_dtype: "F32".to_string(),
         kv_ram_tier_tokens,
         has_mtp: info.has_mtp,
         model_id: info.id.clone(),
@@ -414,7 +409,6 @@ pub(super) fn execute_bench<E: ExpertStore>(
     model: &NemoChonkModel<'_, E>,
     tokenizer: &TekkenTokenizer,
     info: &ModelInfo,
-    kv_bf16: bool,
     state: &mut ModelState,
     cfg: &BenchConfig,
     mem_mgr: &Arc<MemoryManager>,
@@ -453,7 +447,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
             .max_context
             .saturating_sub(cfg.pp.saturating_add(cfg.tg).saturating_add(MAX_MTP_DEPTH));
         bail!(
-            "frontier {} + pp={} + tg={} ({} tokens) exceeds max_context={} (use --1m / --full-context, --kv-bf16, or frontiers <= {})",
+            "frontier {} + pp={} + tg={} ({} tokens) exceeds max_context={} (use --1m / --full-context or frontiers <= {})",
             max_frontier,
             cfg.pp,
             cfg.tg,
@@ -466,7 +460,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
     let mut effective_cfg = cfg.clone();
     effective_cfg.frontiers = sorted_frontiers;
 
-    let system = build_system_info(model, info, kv_bf16);
+    let system = build_system_info(model, info);
     let _ = tx.send(BenchEvent::Started {
         system: Box::new(system.clone()),
         config: effective_cfg.clone(),

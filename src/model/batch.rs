@@ -1021,22 +1021,12 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                 };
                 let n_act = sel.as_ref().map(|v| v.len()).unwrap_or(n_kv);
                 let mut scores = memory::try_vec(n_act, 0.0f32, "DSA batch attn scores")?;
-                let mut kt_tmp = memory::try_vec(hd, 0.0f32, "DSA batch attn k temp")?;
-                let mut vt_tmp = memory::try_vec(hd, 0.0f32, "DSA batch attn v temp")?;
                 for h in 0..nh {
                     let qh = &qt[h * hd..(h + 1) * hd];
                     let mut max_s = f32::NEG_INFINITY;
                     for i in 0..n_act {
                         let p = sel.as_ref().map(|s| s[i]).unwrap_or(i);
-                        let kt = if dst.kv_bf16 {
-                            for d in 0..hd {
-                                kt_tmp[d] =
-                                    f32::from_bits((dst.k_cache_bf16[p * hd + d] as u32) << 16);
-                            }
-                            &kt_tmp[..]
-                        } else {
-                            &dst.k_cache[p * hd..(p + 1) * hd]
-                        };
+                        let kt = &dst.k_cache[p * hd..(p + 1) * hd];
                         let s = dot_f32(qh, kt) * scale;
                         scores[i] = s;
                         if s > max_s {
@@ -1053,15 +1043,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     oh.fill(0.0);
                     for i in 0..n_act {
                         let p = sel.as_ref().map(|s| s[i]).unwrap_or(i);
-                        let vt = if dst.kv_bf16 {
-                            for d in 0..hd {
-                                vt_tmp[d] =
-                                    f32::from_bits((dst.v_cache_bf16[p * hd + d] as u32) << 16);
-                            }
-                            &vt_tmp[..]
-                        } else {
-                            &dst.v_cache[p * hd..(p + 1) * hd]
-                        };
+                        let vt = &dst.v_cache[p * hd..(p + 1) * hd];
                         axpy_f32(oh, vt, scores[i] * inv);
                     }
                 }

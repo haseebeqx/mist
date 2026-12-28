@@ -51,10 +51,9 @@ impl ModelState {
         n_gdp: usize,
         n_dsa: usize,
         reserve_tokens: usize,
-        kv_bf16: bool,
         use_metal: bool,
     ) -> Result<Self> {
-        Self::new_with_kv_cap(p, n_gdp, n_dsa, reserve_tokens, kv_bf16, use_metal, None)
+        Self::new_with_kv_cap(p, n_gdp, n_dsa, reserve_tokens, use_metal, None)
     }
 
     pub fn new_with_kv_cap(
@@ -62,7 +61,6 @@ impl ModelState {
         n_gdp: usize,
         n_dsa: usize,
         reserve_tokens: usize,
-        kv_bf16: bool,
         use_metal: bool,
         max_kv_pages_override: Option<usize>,
     ) -> Result<Self> {
@@ -72,7 +70,6 @@ impl ModelState {
                 n_gdp,
                 n_dsa,
                 reserve_tokens,
-                kv_bf16,
                 max_kv_pages_override,
             )?)
         } else {
@@ -93,9 +90,9 @@ impl ModelState {
                 })
                 .collect::<Result<Vec<_>>>()?,
             dsa: (0..n_dsa)
-                .map(|_| DsaLayerState::new(p, cpu_reserve, kv_bf16))
+                .map(|_| DsaLayerState::new(p, cpu_reserve))
                 .collect::<Result<Vec<_>>>()?,
-            mtp_dsa: DsaLayerState::new(p, cpu_reserve.min(512), kv_bf16)?,
+            mtp_dsa: DsaLayerState::new(p, cpu_reserve.min(512))?,
             scratch: ScratchBuffers::new(p)?,
             metal,
         })
@@ -135,27 +132,7 @@ impl ModelState {
                 md.ensure_cap(cd.len.max(1))?;
                 md.len = cd.len;
                 if cd.len > 0 {
-                    if cd.kv_bf16 {
-                        let k_f: Vec<f32> = cd
-                            .k_cache_bf16
-                            .iter()
-                            .map(|&b| f32::from_bits((b as u32) << 16))
-                            .collect();
-                        let v_f: Vec<f32> = cd
-                            .v_cache_bf16
-                            .iter()
-                            .map(|&b| f32::from_bits((b as u32) << 16))
-                            .collect();
-                        md.copy_range_from_cpu(0, cd.len, &k_f, &v_f, &cd.idx_k_cache)?;
-                    } else {
-                        md.copy_range_from_cpu(
-                            0,
-                            cd.len,
-                            &cd.k_cache,
-                            &cd.v_cache,
-                            &cd.idx_k_cache,
-                        )?;
-                    }
+                    md.copy_range_from_cpu(0, cd.len, &cd.k_cache, &cd.v_cache, &cd.idx_k_cache)?;
                 }
                 // Single-copy UMA KV: free duplicate CPU KV memory immediately!
                 cd.release_buffers();
@@ -166,21 +143,7 @@ impl ModelState {
             md.ensure_cap(cd.len.max(1))?;
             md.len = cd.len;
             if cd.len > 0 {
-                if cd.kv_bf16 {
-                    let k_f: Vec<f32> = cd
-                        .k_cache_bf16
-                        .iter()
-                        .map(|&b| f32::from_bits((b as u32) << 16))
-                        .collect();
-                    let v_f: Vec<f32> = cd
-                        .v_cache_bf16
-                        .iter()
-                        .map(|&b| f32::from_bits((b as u32) << 16))
-                        .collect();
-                    md.copy_range_from_cpu(0, cd.len, &k_f, &v_f, &cd.idx_k_cache)?;
-                } else {
-                    md.copy_range_from_cpu(0, cd.len, &cd.k_cache, &cd.v_cache, &cd.idx_k_cache)?;
-                }
+                md.copy_range_from_cpu(0, cd.len, &cd.k_cache, &cd.v_cache, &cd.idx_k_cache)?;
             }
             cd.release_buffers();
         }
@@ -221,10 +184,9 @@ impl ModelState {
                         + mg.ssm.byte_len()) as u64,
                 );
             }
-            for (di, md) in m.dsa.iter().enumerate() {
+            for md in &m.dsa {
                 let raw = (md.len.saturating_mul(2 * md.head_dim + md.idx_dim)) as u64 * 4;
-                let bf16 = self.dsa.get(di).map(|d| d.kv_bf16).unwrap_or(false);
-                est = est.saturating_add(if bf16 { raw + raw / 2 } else { raw });
+                est = est.saturating_add(raw);
             }
             let raw = (m
                 .mtp_dsa
@@ -232,11 +194,7 @@ impl ModelState {
                 .saturating_mul(2 * m.mtp_dsa.head_dim + m.mtp_dsa.idx_dim))
                 as u64
                 * 4;
-            est = est.saturating_add(if self.mtp_dsa.kv_bf16 {
-                raw + raw / 2
-            } else {
-                raw
-            });
+            est = est.saturating_add(raw);
         } else {
             for g in &self.gdp {
                 est = est.saturating_add(g.memory_bytes() as u64);
@@ -284,11 +242,10 @@ impl ModelState {
                 });
             }
             let mut dsa = memory::try_vec_with_capacity(m.dsa.len(), "snapshot DSA layers")?;
-            for (di, md) in m.dsa.iter().enumerate() {
-                let bf16 = self.dsa.get(di).map(|d| d.kv_bf16).unwrap_or(false);
-                dsa.push(snapshot_dsa_from_metal(md, bf16)?);
+            for md in &m.dsa {
+                dsa.push(snapshot_dsa_from_metal(md)?);
             }
-            let mtp_dsa = snapshot_dsa_from_metal(&m.mtp_dsa, self.mtp_dsa.kv_bf16)?;
+            let mtp_dsa = snapshot_dsa_from_metal(&m.mtp_dsa)?;
             let mut last_hidden_pre_norm = memory::try_vec(
                 self.scratch.last_hidden_pre_norm.len(),
                 0.0f32,
@@ -640,9 +597,9 @@ impl ModelState {
 
     /// Dynamically divide the Tier-1 RAM `K+V` page cap across `active_sessions` so concurrent
     /// long-context sessions share a single global `MIST_KV_RAM_BUDGET` instead of multiplying it.
-    pub fn set_kv_ram_budget_divisor(&mut self, active_sessions: usize, kv_bf16: bool) {
+    pub fn set_kv_ram_budget_divisor(&mut self, active_sessions: usize) {
         if let Some(ref mut m) = self.metal {
-            let base = resolve_kv_ram_pages_per_layer(m.dsa.len() + 1, kv_bf16);
+            let base = resolve_kv_ram_pages_per_layer(m.dsa.len() + 1);
             let cap = if base == usize::MAX {
                 usize::MAX
             } else {
@@ -657,19 +614,14 @@ impl ModelState {
 
     /// Estimated baseline bytes for allocating one lean concurrent session slot (`256`-tok initial
     /// DSA page + GDP state + minimal scratch) for upfront `MemoryManager` admission control.
-    pub fn estimated_concurrent_slot_bytes(
-        p: &MistralParams,
-        n_gdp: usize,
-        n_dsa: usize,
-        kv_bf16: bool,
-    ) -> u64 {
+    pub fn estimated_concurrent_slot_bytes(p: &MistralParams, n_gdp: usize, n_dsa: usize) -> u64 {
         let h = p.gdp.n_qk_heads;
         let d = p.gdp.qk_head_dim;
         let v = p.gdp.v_head_dim;
         let r = p.gdp.num_householder;
         let conv_len = p.gdp.conv_kernel_size - 1;
         let gdp_one = (conv_len * (h * d + h * r * d + h * r * v) + h * v * d) as u64 * 4;
-        let kv_pg_bytes = (MetalDsaState::KV_FLOATS_PER_PAGE * if kv_bf16 { 2 } else { 4 }) as u64;
+        let kv_pg_bytes = MetalDsaState::KV_PAGE_BYTES as u64;
         let dsa_init_one = (MetalDsaState::IK_PAGE_BYTES as u64) + kv_pg_bytes + 65536;
         // Include baseline scratch overhead (~6 MiB).
         gdp_one * (n_gdp as u64) + dsa_init_one * ((n_dsa + 1) as u64) + 8 * 1024 * 1024

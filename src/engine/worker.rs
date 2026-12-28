@@ -309,7 +309,6 @@ pub(super) fn run_engine_worker(
         model.n_dsa,
         model.mtp.is_some(),
         model.metal_enabled,
-        cfg.kv_bf16,
         &memory_plan,
     );
     let max_sessions = resolve_max_sessions(
@@ -338,8 +337,13 @@ pub(super) fn run_engine_worker(
     };
 
     let worker_info = info.clone();
-    let mut prefix_cache = HiStatePrefixCache::new(cfg.prefix_cache_dir);
-    let primary_state = match model.new_state(2048, cfg.kv_bf16) {
+    let model_fp = HiStatePrefixCache::compute_model_fingerprint(&model_dir);
+    let mut prefix_cache = HiStatePrefixCache::with_model_fingerprint(
+        cfg.prefix_cache_dir,
+        HiStatePrefixCache::DEFAULT_MAX_RAM_BYTES,
+        model_fp,
+    );
+    let primary_state = match model.new_state(2048) {
         Ok(s) => s,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -351,7 +355,6 @@ pub(super) fn run_engine_worker(
     let mut scheduler = ConcurrentScheduler::new(
         primary_state,
         max_sessions,
-        cfg.kv_bf16,
         use_metal,
         Arc::clone(&active_sessions),
         Arc::clone(&queued_sessions),
@@ -506,7 +509,6 @@ pub(super) fn run_engine_worker(
                     &model,
                     &tokenizer,
                     &worker_info,
-                    cfg.kv_bf16,
                     &mut state,
                     &bench_cfg,
                     &mem_mgr,

@@ -7,6 +7,7 @@ inline float bf16_to_f32(ushort b) {
 
 inline float e8m0_to_f32(uchar e) {
     if (e == 0) return as_type<float>(0x00400000u);
+    if (e == 255) return as_type<float>(0x7FC00000u);
     return as_type<float>(uint(e) << 23);
 }
 
@@ -446,16 +447,20 @@ kernel void dsa_mqa_attn_k(
         float4 k1 = *(threadgroup float4 *)(sh_k + simd_lane * 8 + 4);
         float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
 
-        float m_new = max(m, s);
-        float e_old = (l == 0.0f) ? 0.0f : exp(m - m_new);
-        float e_new = exp(s - m_new);
-        l = l * e_old + e_new;
-        m = m_new;
-
         float4 v0 = *(threadgroup float4 *)(sh_v + simd_lane * 8);
         float4 v1 = *(threadgroup float4 *)(sh_v + simd_lane * 8 + 4);
-        o0 = o0 * e_old + v0 * e_new;
-        o1 = o1 * e_old + v1 * e_new;
+        if (s > m) {
+            float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
+            l = l * e_old + 1.0f;
+            m = s;
+            o0 = o0 * e_old + v0;
+            o1 = o1 * e_old + v1;
+        } else {
+            float e_new = exp(s - m);
+            l += e_new;
+            o0 = o0 + v0 * e_new;
+            o1 = o1 + v1 * e_new;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -867,419 +872,6 @@ kernel void dsa_mqa_batch_cold_k(
     *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
 }
 
-// 10f. Experiment 35: Exact IEEE Round-to-Nearest-Even F32 -> BF16 cast kernel
-kernel void cast_f32_to_bf16_k(
-    device const float *src [[buffer(0)]],
-    device ushort      *dst [[buffer(1)]],
-    constant uint      &n   [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (gid >= n) return;
-    uint u = as_type<uint>(src[gid]);
-    uint r = u + 0x7FFFu + ((u >> 16) & 1u);
-    dst[gid] = ushort(r >> 16);
-}
-
-// 10g. Experiment 35: BF16 K+V Decode Paged MQA Attention
-kernel void dsa_mqa_attn_bf16_k(
-    device const float         *Q        [[buffer(0)]],
-    device const MistKvPagePtr *kv_pages [[buffer(1)]],
-    device const uint          *sel_idx  [[buffer(2)]],
-    device float               *out      [[buffer(3)]],
-    constant uint              &n_act    [[buffer(4)]],
-    constant uint              &use_sel  [[buffer(5)]],
-    device const ushort        *cold_kv  [[buffer(6)]],
-    uint2 tgid     [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id   [[simdgroup_index_in_threadgroup]]
-) {
-    uint h = (FC_DSA_Q_HEADS == 16u) ? simd_id : (tgid.y * 16u + simd_id);
-    uint tid = simd_id * 32u + simd_lane;
-    float scale = rsqrt(256.0f);
-
-    device const float *qh = Q + h * 256;
-    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
-    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
-    float4 o0 = float4(0.0f), o1 = float4(0.0f);
-    float m = -INFINITY, l = 0.0f;
-
-    threadgroup ushort sh_k[256];
-    threadgroup ushort sh_v[256];
-
-    for (uint i = 0; i < n_act; i++) {
-        uint raw_t = FC_USE_SEL ? sel_idx[i] : i;
-        if (FC_HAS_COLD && (raw_t & 0x80000000u)) {
-            uint slot = raw_t & 0x7FFFFFFFu;
-            device const ushort *cbase = cold_kv + (ulong)slot * 512u;
-            if (tid < 256) sh_k[tid] = cbase[tid];
-            else           sh_v[tid - 256] = cbase[256u + (tid - 256)];
-        } else {
-            device const ushort *pbase = (device const ushort *)kv_pages[raw_t >> 8].base;
-            uint tok = raw_t & 255u;
-            if (tid < 256) sh_k[tid] = pbase[tok * 256u + tid];
-            else           sh_v[tid - 256] = pbase[65536u + tok * 256u + (tid - 256)];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        ushort4 uk0 = *(threadgroup ushort4 *)(sh_k + simd_lane * 8);
-        ushort4 uk1 = *(threadgroup ushort4 *)(sh_k + simd_lane * 8 + 4);
-        float4 k0 = as_type<float4>(uint4(uk0) << 16u);
-        float4 k1 = as_type<float4>(uint4(uk1) << 16u);
-        float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
-
-        float m_new = max(m, s);
-        float e_old = (l == 0.0f) ? 0.0f : exp(m - m_new);
-        float e_new = exp(s - m_new);
-        l = l * e_old + e_new;
-        m = m_new;
-
-        ushort4 uv0 = *(threadgroup ushort4 *)(sh_v + simd_lane * 8);
-        ushort4 uv1 = *(threadgroup ushort4 *)(sh_v + simd_lane * 8 + 4);
-        float4 v0 = as_type<float4>(uint4(uv0) << 16u);
-        float4 v1 = as_type<float4>(uint4(uv1) << 16u);
-        o0 = o0 * e_old + v0 * e_new;
-        o1 = o1 * e_old + v1 * e_new;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    float inv_l = 1.0f / l;
-    device float *oh = out + h * 256;
-    *(device float4 *)(oh + simd_lane * 8)     = o0 * inv_l;
-    *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
-}
-
-// 10h. Experiment 35: BF16 K+V Split-KV FlashDecoding Paged MQA
-kernel void dsa_mqa_split_bf16_k(
-    device const float         *Q        [[buffer(0)]],
-    device const MistKvPagePtr *kv_pages [[buffer(1)]],
-    device const uint          *sel_idx  [[buffer(2)]],
-    device float               *part_o   [[buffer(3)]],
-    device float               *part_m   [[buffer(4)]],
-    device float               *part_l   [[buffer(5)]],
-    constant uint              &n_act    [[buffer(6)]],
-    constant uint              &use_sel  [[buffer(7)]],
-    constant uint              &n_splits [[buffer(8)]],
-    device const ushort        *cold_kv  [[buffer(9)]],
-    uint2 tgid     [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id   [[simdgroup_index_in_threadgroup]]
-) {
-    uint sp = tgid.x;
-    uint chunk = (n_act + n_splits - 1u) / n_splits;
-    uint is = min(sp * chunk, n_act);
-    uint ie = min(is + chunk, n_act);
-    uint h = (FC_DSA_Q_HEADS == 16u) ? simd_id : (tgid.y * 16u + simd_id);
-    uint tid = simd_id * 32u + simd_lane;
-    float scale = rsqrt(256.0f);
-
-    device const float *qh = Q + h * 256;
-    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
-    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
-    float4 o0 = float4(0.0f), o1 = float4(0.0f);
-    float m = -INFINITY, l = 0.0f;
-
-    threadgroup ushort4 sh_k[4][64];
-    threadgroup ushort4 sh_v[4][64];
-    uint lk = tid >> 7;
-    uint is_v = (tid >> 6) & 1u;
-    uint v4 = tid & 63u;
-
-    for (uint i0 = is; i0 < ie; i0 += 4u) {
-        uint cnt = min(4u, ie - i0);
-        if (lk < cnt) {
-            uint raw_t = FC_USE_SEL ? sel_idx[i0 + lk] : (i0 + lk);
-            device const ushort *src;
-            if (FC_HAS_COLD && (raw_t & 0x80000000u)) {
-                uint slot = raw_t & 0x7FFFFFFFu;
-                src = cold_kv + (ulong)slot * 512u + (is_v ? 256u : 0u);
-            } else {
-                device const ushort *pbase = (device const ushort *)kv_pages[raw_t >> 8].base;
-                uint tok = raw_t & 255u;
-                src = pbase + (is_v ? 65536u : 0u) + tok * 256u;
-            }
-            ushort4 val = *(device const ushort4 *)(src + v4 * 4u);
-            if (is_v == 0u) sh_k[lk][v4] = val; else sh_v[lk][v4] = val;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint j = 0; j < cnt; j++) {
-            float4 k0 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u]) << 16u);
-            float4 k1 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u + 1u]) << 16u);
-            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
-
-            float4 v0 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u]) << 16u);
-            float4 v1 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u + 1u]) << 16u);
-            if (s > m) {
-                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
-                l = l * e_old + 1.0f;
-                m = s;
-                o0 = o0 * e_old + v0;
-                o1 = o1 * e_old + v1;
-            } else {
-                float e_new = exp(s - m);
-                l += e_new;
-                o0 = o0 + v0 * e_new;
-                o1 = o1 + v1 * e_new;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    device float *oh = part_o + (sp * FC_DSA_Q_HEADS + h) * 256u;
-    *(device float4 *)(oh + simd_lane * 8)     = o0;
-    *(device float4 *)(oh + simd_lane * 8 + 4) = o1;
-    if (simd_lane == 0) {
-        part_m[sp * FC_DSA_Q_HEADS + h] = m;
-        part_l[sp * FC_DSA_Q_HEADS + h] = l;
-    }
-}
-
-// 10h-b. BF16 K+V Batched Split-KV FlashDecoding Paged MQA for MTP Verify (T=2..4)
-kernel void dsa_mqa_split_batch_bf16_k(
-    device const float         *Q        [[buffer(0)]],
-    device const MistKvPagePtr *kv_pages [[buffer(1)]],
-    device const uint          *sel_idx  [[buffer(2)]],
-    device float               *part_o   [[buffer(3)]],
-    device float               *part_m   [[buffer(4)]],
-    device float               *part_l   [[buffer(5)]],
-    constant uint              &base_pos [[buffer(6)]],
-    constant uint              &topk     [[buffer(7)]],
-    constant uint              &n_splits [[buffer(8)]],
-    device const ushort        *cold_kv  [[buffer(9)]],
-    uint3 tgid     [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id   [[simdgroup_index_in_threadgroup]]
-) {
-    uint sp = tgid.x;
-    uint ti = tgid.z;
-    uint n_kv = base_pos + ti + 1u;
-    bool use_sel = (n_kv > topk);
-    uint n_act = use_sel ? topk : n_kv;
-    uint chunk = (n_act + n_splits - 1u) / n_splits;
-    uint is = min(sp * chunk, n_act);
-    uint ie = min(is + chunk, n_act);
-    uint h = (FC_DSA_Q_HEADS == 16u) ? simd_id : (tgid.y * 16u + simd_id);
-    uint tid = simd_id * 32u + simd_lane;
-    float scale = rsqrt(256.0f);
-
-    device const uint *my_sel = sel_idx + (ulong)ti * topk;
-    device const float *qh = Q + ((ulong)ti * FC_DSA_Q_HEADS + h) * 256u;
-    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
-    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
-    float4 o0 = float4(0.0f), o1 = float4(0.0f);
-    float m = -INFINITY, l = 0.0f;
-
-    threadgroup ushort4 sh_k[4][64];
-    threadgroup ushort4 sh_v[4][64];
-    uint lk = tid >> 7;
-    uint is_v = (tid >> 6) & 1u;
-    uint v4 = tid & 63u;
-
-    for (uint i0 = is; i0 < ie; i0 += 4u) {
-        uint cnt = min(4u, ie - i0);
-        if (lk < cnt) {
-            uint raw_t = use_sel ? my_sel[i0 + lk] : (i0 + lk);
-            device const ushort *src;
-            if (FC_HAS_COLD && (raw_t & 0x80000000u)) {
-                uint slot = raw_t & 0x7FFFFFFFu;
-                src = cold_kv + (ulong)slot * 512u + (is_v ? 256u : 0u);
-            } else {
-                device const ushort *pbase = (device const ushort *)kv_pages[raw_t >> 8].base;
-                uint tok = raw_t & 255u;
-                src = pbase + (is_v ? 65536u : 0u) + tok * 256u;
-            }
-            ushort4 val = *(device const ushort4 *)(src + v4 * 4u);
-            if (is_v == 0u) sh_k[lk][v4] = val; else sh_v[lk][v4] = val;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint j = 0; j < cnt; j++) {
-            float4 k0 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u]) << 16u);
-            float4 k1 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u + 1u]) << 16u);
-            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
-
-            float4 v0 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u]) << 16u);
-            float4 v1 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u + 1u]) << 16u);
-            if (s > m) {
-                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
-                l = l * e_old + 1.0f;
-                m = s;
-                o0 = o0 * e_old + v0;
-                o1 = o1 * e_old + v1;
-            } else {
-                float e_new = exp(s - m);
-                l += e_new;
-                o0 = o0 + v0 * e_new;
-                o1 = o1 + v1 * e_new;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    ulong pidx = ((ulong)ti * n_splits + sp) * FC_DSA_Q_HEADS + h;
-    device float *oh = part_o + pidx * 256u;
-    *(device float4 *)(oh + simd_lane * 8)     = o0;
-    *(device float4 *)(oh + simd_lane * 8 + 4) = o1;
-    if (simd_lane == 0) {
-        part_m[pidx] = m;
-        part_l[pidx] = l;
-    }
-}
-
-// 10i. Experiment 35: BF16 K+V Batched Prefill Paged MQA (6-buffer fast path)
-kernel void dsa_mqa_batch_bf16_k(
-    device const float         *Q        [[buffer(0)]],
-    device const MistKvPagePtr *kv_pages [[buffer(1)]],
-    device const uint          *sel_idx  [[buffer(2)]],
-    device float               *out      [[buffer(3)]],
-    constant uint              &base_pos [[buffer(4)]],
-    constant uint              &topk     [[buffer(5)]],
-    uint2 tgid     [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id   [[simdgroup_index_in_threadgroup]]
-) {
-    uint ti = tgid.x;
-    uint h = (FC_DSA_Q_HEADS == 16u) ? simd_id : (tgid.y * 16u + simd_id);
-    uint tid = simd_id * 32u + simd_lane;
-    uint n_kv = base_pos + ti + 1u;
-    bool use_sel = (n_kv > topk);
-    uint n_act = use_sel ? topk : n_kv;
-    device const uint *my_sel = sel_idx + (ulong)ti * topk;
-    float scale = rsqrt(256.0f);
-
-    device const float *qh = Q + ((ulong)ti * FC_DSA_Q_HEADS + h) * 256u;
-    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
-    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
-    float4 o0 = float4(0.0f), o1 = float4(0.0f);
-    float m = -INFINITY, l = 0.0f;
-
-    threadgroup ushort4 sh_k[4][64];
-    threadgroup ushort4 sh_v[4][64];
-    uint lk = tid >> 7;
-    uint is_v = (tid >> 6) & 1u;
-    uint v4 = tid & 63u;
-
-    for (uint i0 = 0; i0 < n_act; i0 += 4u) {
-        uint cnt = min(4u, n_act - i0);
-        if (lk < cnt) {
-            uint t = use_sel ? my_sel[i0 + lk] : (i0 + lk);
-            device const ushort *pbase = (device const ushort *)kv_pages[t >> 8].base;
-            uint tok = t & 255u;
-            if (is_v == 0u) sh_k[lk][v4] = *(device const ushort4 *)(pbase + tok * 256u + v4 * 4u);
-            else            sh_v[lk][v4] = *(device const ushort4 *)(pbase + 65536u + tok * 256u + v4 * 4u);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint j = 0; j < cnt; j++) {
-            float4 k0 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u]) << 16u);
-            float4 k1 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u + 1u]) << 16u);
-            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
-
-            float4 v0 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u]) << 16u);
-            float4 v1 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u + 1u]) << 16u);
-            if (s > m) {
-                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
-                l = l * e_old + 1.0f;
-                m = s;
-                o0 = o0 * e_old + v0;
-                o1 = o1 * e_old + v1;
-            } else {
-                float e_new = exp(s - m);
-                l += e_new;
-                o0 = o0 + v0 * e_new;
-                o1 = o1 + v1 * e_new;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    float inv_l = 1.0f / l;
-    device float *oh = out + ((ulong)ti * FC_DSA_Q_HEADS + h) * 256u;
-    *(device float4 *)(oh + simd_lane * 8)     = o0 * inv_l;
-    *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
-}
-
-// 10j. Experiment 35: BF16 K+V Tier-2 Cold-KV Batched Prefill MQA
-kernel void dsa_mqa_batch_cold_bf16_k(
-    device const float         *Q        [[buffer(0)]],
-    device const MistKvPagePtr *kv_pages [[buffer(1)]],
-    device const uint          *sel_idx  [[buffer(2)]],
-    device float               *out      [[buffer(3)]],
-    constant uint              &base_pos [[buffer(4)]],
-    constant uint              &topk     [[buffer(5)]],
-    device const ushort        *cold_kv  [[buffer(6)]],
-    uint2 tgid     [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id   [[simdgroup_index_in_threadgroup]]
-) {
-    uint ti = tgid.x;
-    uint h = (FC_DSA_Q_HEADS == 16u) ? simd_id : (tgid.y * 16u + simd_id);
-    uint tid = simd_id * 32u + simd_lane;
-    uint n_kv = base_pos + ti + 1u;
-    bool use_sel = (n_kv > topk);
-    uint n_act = use_sel ? topk : n_kv;
-    device const uint *my_sel = sel_idx + (ulong)ti * topk;
-    float scale = rsqrt(256.0f);
-
-    device const float *qh = Q + ((ulong)ti * FC_DSA_Q_HEADS + h) * 256u;
-    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
-    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
-    float4 o0 = float4(0.0f), o1 = float4(0.0f);
-    float m = -INFINITY, l = 0.0f;
-
-    threadgroup ushort4 sh_k[4][64];
-    threadgroup ushort4 sh_v[4][64];
-    uint lk = tid >> 7;
-    uint is_v = (tid >> 6) & 1u;
-    uint v4 = tid & 63u;
-
-    for (uint i0 = 0; i0 < n_act; i0 += 4u) {
-        uint cnt = min(4u, n_act - i0);
-        if (lk < cnt) {
-            uint raw_t = use_sel ? my_sel[i0 + lk] : (i0 + lk);
-            if (raw_t & 0x80000000u) {
-                uint slot = raw_t & 0x7FFFFFFFu;
-                device const ushort *cbase = cold_kv + (ulong)slot * 512u;
-                if (is_v == 0u) sh_k[lk][v4] = *(device const ushort4 *)(cbase + v4 * 4u);
-                else            sh_v[lk][v4] = *(device const ushort4 *)(cbase + 256u + v4 * 4u);
-            } else {
-                device const ushort *pbase = (device const ushort *)kv_pages[raw_t >> 8].base;
-                uint tok = raw_t & 255u;
-                if (is_v == 0u) sh_k[lk][v4] = *(device const ushort4 *)(pbase + tok * 256u + v4 * 4u);
-                else            sh_v[lk][v4] = *(device const ushort4 *)(pbase + 65536u + tok * 256u + v4 * 4u);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint j = 0; j < cnt; j++) {
-            float4 k0 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u]) << 16u);
-            float4 k1 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u + 1u]) << 16u);
-            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
-
-            float4 v0 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u]) << 16u);
-            float4 v1 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u + 1u]) << 16u);
-            if (s > m) {
-                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
-                l = l * e_old + 1.0f;
-                m = s;
-                o0 = o0 * e_old + v0;
-                o1 = o1 * e_old + v1;
-            } else {
-                float e_new = exp(s - m);
-                l += e_new;
-                o0 = o0 + v0 * e_new;
-                o1 = o1 + v1 * e_new;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    float inv_l = 1.0f / l;
-    device float *oh = out + ((ulong)ti * FC_DSA_Q_HEADS + h) * 256u;
-    *(device float4 *)(oh + simd_lane * 8)     = o0 * inv_l;
-    *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
-}
-
 // 11. DSA Batched FC_DSA_IDX_HEADS-Head Paged Lightning Indexer Scoring (Exp 32: contiguous split ik_pages, off=0!)
 kernel void dsa_indexer_score_k(
     device const float         *idx_q    [[buffer(0)]], // [FC_DSA_IDX_HEADS, 128]
@@ -1495,8 +1087,10 @@ kernel void dsa_indexer_score_batch_sg_k(
     }
 }
 
-// 11c. Experiment 3 + 26: 100% Bit-Exact Tie-Safe 3-Pass On-GPU Metal Radix Top-K (ZERO CPU sync!)
+// 11c. 100% Deterministic, Zero-Atomic, Tie-Safe 3-Pass On-GPU Metal Radix Top-K (ZERO CPU sync!)
+// Produces strictly ascending `sel_idx[0] < sel_idx[1] < ... < sel_idx[K-1]` with lowest-index tie-breaking.
 inline uint f32_to_ordered_u32(float f) {
+    if (f == 0.0f) f = 0.0f; // normalize -0.0f -> +0.0f for deterministic tie comparison
     uint u = as_type<uint>(f);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
@@ -1673,50 +1267,154 @@ kernel void dsa_topk_find_lo_k(
     scratch[5126] = rem_mid - acc;
 }
 
-kernel void dsa_topk_gather_k(
+kernel void dsa_topk_count_tg_k(
     device const float *scores  [[buffer(0)]],
-    device atomic_uint *scratch [[buffer(1)]],
-    device uint        *sel_idx [[buffer(2)]],
-    constant uint      &N       [[buffer(3)]],
-    constant uint      &K       [[buffer(4)]],
-    uint tgid     [[threadgroup_position_in_grid]],
-    uint n_tg     [[threadgroups_per_grid]],
-    uint tid      [[thread_index_in_threadgroup]]
+    device uint        *scratch [[buffer(1)]],
+    constant uint      &N       [[buffer(2)]],
+    uint tgid      [[threadgroup_position_in_grid]],
+    uint n_tg      [[threadgroups_per_grid]],
+    uint tid       [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
 ) {
-    uint thresh_key = atomic_load_explicit(&scratch[5125], memory_order_relaxed);
-    uint rem_eq = atomic_load_explicit(&scratch[5126], memory_order_relaxed);
-    uint stride = n_tg * 256u;
-    for (uint i = tgid * 256u + tid; i < N; i += stride) {
+    uint thresh_key = scratch[5125];
+    uint slice = (N + n_tg - 1u) / n_tg;
+    uint start = min(tgid * slice, N);
+    uint end   = min(start + slice, N);
+
+    uint c_gt = 0u;
+    uint c_eq = 0u;
+    for (uint i = start + tid; i < end; i += 256u) {
         uint key = f32_to_ordered_u32(scores[i]);
-        if (key > thresh_key) {
-            uint pos = atomic_fetch_add_explicit(&scratch[5127], 1u, memory_order_relaxed);
-            if (pos < K) {
-                sel_idx[pos] = i;
-            }
-        } else if (key == thresh_key) {
-            uint e = atomic_fetch_add_explicit(&scratch[5128], 1u, memory_order_relaxed);
-            if (e < rem_eq) {
-                uint pos = atomic_fetch_add_explicit(&scratch[5127], 1u, memory_order_relaxed);
-                if (pos < K) {
-                    sel_idx[pos] = i;
-                }
-            }
+        c_gt += (key > thresh_key) ? 1u : 0u;
+        c_eq += (key == thresh_key) ? 1u : 0u;
+    }
+    c_gt = simd_sum(c_gt);
+    c_eq = simd_sum(c_eq);
+    threadgroup uint sg_gt[8];
+    threadgroup uint sg_eq[8];
+    if (simd_lane == 0u) {
+        sg_gt[simd_id] = c_gt;
+        sg_eq[simd_id] = c_eq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint tot_gt = 0u;
+        uint tot_eq = 0u;
+        for (uint s = 0u; s < 8u; s++) {
+            tot_gt += sg_gt[s];
+            tot_eq += sg_eq[s];
         }
+        scratch[5136u + tgid] = tot_gt;
+        scratch[5392u + tgid] = tot_eq;
     }
 }
 
-// 11d. Experiment 5: Single-Launch 32-Core Batched On-GPU Exact 3-Pass Radix Top-K
+kernel void dsa_topk_scan_tg_k(
+    device uint   *scratch [[buffer(0)]],
+    constant uint &n_tg    [[buffer(1)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tid != 0u) return;
+    uint rem_eq = scratch[5126];
+    uint out_acc = 0u;
+    for (uint t = 0u; t < n_tg; t++) {
+        uint gt_c = scratch[5136u + t];
+        uint eq_c = scratch[5392u + t];
+        uint take_eq = min(eq_c, rem_eq);
+        scratch[5648u + t] = out_acc;
+        scratch[5904u + t] = take_eq;
+        out_acc += gt_c + take_eq;
+        rem_eq -= take_eq;
+    }
+}
+
+kernel void dsa_topk_gather_k(
+    device const float *scores  [[buffer(0)]],
+    device const uint  *scratch [[buffer(1)]],
+    device uint        *sel_idx [[buffer(2)]],
+    constant uint      &N       [[buffer(3)]],
+    constant uint      &K       [[buffer(4)]],
+    uint tgid      [[threadgroup_position_in_grid]],
+    uint n_tg      [[threadgroups_per_grid]],
+    uint tid       [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint thresh_key  = scratch[5125];
+    uint out_running = scratch[5648u + tgid];
+    uint eq_quota    = scratch[5904u + tgid];
+    uint eq_running  = 0u;
+
+    uint slice = (N + n_tg - 1u) / n_tg;
+    uint start = min(tgid * slice, N);
+    uint end   = min(start + slice, N);
+
+    threadgroup uint sg_eq[8];
+    threadgroup uint sg_tk[8];
+
+    for (uint base = start; base < end; base += 256u) {
+        uint idx = base + tid;
+        uint is_gt = 0u;
+        uint is_eq = 0u;
+        if (idx < end) {
+            uint key = f32_to_ordered_u32(scores[idx]);
+            is_gt = (key > thresh_key) ? 1u : 0u;
+            is_eq = (key == thresh_key) ? 1u : 0u;
+        }
+        uint eq_lane_pre = simd_prefix_exclusive_sum(is_eq);
+        if (simd_lane == 31u) {
+            sg_eq[simd_id] = eq_lane_pre + is_eq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint eq_sg_off = 0u;
+        uint blk_eq = 0u;
+        for (uint s = 0u; s < 8u; s++) {
+            if (s < simd_id) eq_sg_off += sg_eq[s];
+            blk_eq += sg_eq[s];
+        }
+
+        uint eq_rank = eq_running + eq_sg_off + eq_lane_pre;
+        uint take_u = ((is_gt != 0u) || ((is_eq != 0u) && (eq_rank < eq_quota))) ? 1u : 0u;
+        uint tk_lane_pre = simd_prefix_exclusive_sum(take_u);
+        if (simd_lane == 31u) {
+            sg_tk[simd_id] = tk_lane_pre + take_u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint tk_sg_off = 0u;
+        uint blk_tk = 0u;
+        for (uint s = 0u; s < 8u; s++) {
+            if (s < simd_id) tk_sg_off += sg_tk[s];
+            blk_tk += sg_tk[s];
+        }
+
+        if (take_u != 0u) {
+            uint pos = out_running + tk_sg_off + tk_lane_pre;
+            if (pos < K) {
+                sel_idx[pos] = idx;
+            }
+        }
+        eq_running += blk_eq;
+        out_running += blk_tk;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// 11d. Single-Launch 32-Core Batched On-GPU Deterministic 3-Pass Radix Top-K
 // Grid: (T, 1, 1) — 1 threadgroup (256 threads) per token, saturating all 32 GPU cores!
-// Uses 8 KiB TG histogram (`hist[2048]`) + 64 B metadata, ZERO global scratch, ZERO CPU sync,
-// and handles arbitrary exact ties (up to N) with 100% IEEE-754 bit-exactness!
+// Produces strictly ascending `sel_idx[0] < ... < sel_idx[K-1]` bit-identical to `dsa_topk_gather_k`.
 kernel void dsa_topk_batch_tg_k(
     device const float *scores   [[buffer(0)]],
     device uint        *sel_idx  [[buffer(1)]],
     constant uint      &base_pos [[buffer(2)]],
     constant uint      &stride   [[buffer(3)]],
     constant uint      &K        [[buffer(4)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint tid  [[thread_index_in_threadgroup]]
+    uint tgid      [[threadgroup_position_in_grid]],
+    uint tid       [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
 ) {
     uint N = base_pos + tgid + 1u;
     if (N <= K) return;
@@ -1727,8 +1425,8 @@ kernel void dsa_topk_batch_tg_k(
     threadgroup atomic_uint hist[2048];
     threadgroup uint blk_sum[8];
     threadgroup uint meta[8]; // 0:b_hi, 1:rem_hi, 2:prefix22, 3:rem_mid, 4:thresh_key, 5:rem_lo, 6:need_lo
-    threadgroup atomic_uint out_cnt;
-    threadgroup atomic_uint eq_cnt;
+    threadgroup uint sg_eq[8];
+    threadgroup uint sg_tk[8];
 
     // --- Pass 1: Top 11 bits (key >> 21) ---
     for (uint i = tid; i < 2048u; i += 256u) {
@@ -1880,27 +1578,58 @@ kernel void dsa_topk_batch_tg_k(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // --- Pass 4: Gather exact K indices directly into out_row[0..K) ---
+    // --- Pass 4: Zero-atomic deterministic ascending gather into out_row[0..K) ---
     uint thresh_key = meta[4];
-    uint rem_lo = meta[5];
-    if (tid == 0u) {
-        atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
-        atomic_store_explicit(&eq_cnt, 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint eq_quota   = meta[5];
+    uint out_running = 0u;
+    uint eq_running  = 0u;
 
-    for (uint i = tid; i < N; i += 256u) {
-        uint key = f32_to_ordered_u32(row[i]);
-        if (key > thresh_key) {
-            uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-            if (pos < K) out_row[pos] = i;
-        } else if (key == thresh_key) {
-            uint ep = atomic_fetch_add_explicit(&eq_cnt, 1u, memory_order_relaxed);
-            if (ep < rem_lo) {
-                uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-                if (pos < K) out_row[pos] = i;
+    for (uint base = 0u; base < N; base += 256u) {
+        uint idx = base + tid;
+        uint is_gt = 0u;
+        uint is_eq = 0u;
+        if (idx < N) {
+            uint key = f32_to_ordered_u32(row[idx]);
+            is_gt = (key > thresh_key) ? 1u : 0u;
+            is_eq = (key == thresh_key) ? 1u : 0u;
+        }
+        uint eq_lane_pre = simd_prefix_exclusive_sum(is_eq);
+        if (simd_lane == 31u) {
+            sg_eq[simd_id] = eq_lane_pre + is_eq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint eq_sg_off = 0u;
+        uint blk_eq = 0u;
+        for (uint s = 0u; s < 8u; s++) {
+            if (s < simd_id) eq_sg_off += sg_eq[s];
+            blk_eq += sg_eq[s];
+        }
+
+        uint eq_rank = eq_running + eq_sg_off + eq_lane_pre;
+        uint take_u = ((is_gt != 0u) || ((is_eq != 0u) && (eq_rank < eq_quota))) ? 1u : 0u;
+        uint tk_lane_pre = simd_prefix_exclusive_sum(take_u);
+        if (simd_lane == 31u) {
+            sg_tk[simd_id] = tk_lane_pre + take_u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint tk_sg_off = 0u;
+        uint blk_tk = 0u;
+        for (uint s = 0u; s < 8u; s++) {
+            if (s < simd_id) tk_sg_off += sg_tk[s];
+            blk_tk += sg_tk[s];
+        }
+
+        if (take_u != 0u) {
+            uint pos = out_running + tk_sg_off + tk_lane_pre;
+            if (pos < K) {
+                out_row[pos] = idx;
             }
         }
+        eq_running += blk_eq;
+        out_running += blk_tk;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -2070,27 +1799,30 @@ kernel void mxfp4_gather_gemv_k(
     }
 }
 
-// 12c. Experiment 7: On-GPU MoE Router Top-K (NORMALIZED_SIGMOID + router_biases + routed_scale)
-// Eliminates GPU->CPU router sync whenever all 512 experts of a layer are resident in RAM!
-// 1 threadgroup of 256 threads (ne <= 512, topk <= 32).
+// 12c. On-GPU MoE Router Top-K (NORMALIZED_SIGMOID + router_biases + routed_scale)
+// Grid: (T, 1, 1) — 1 threadgroup of 256 threads per token (ne <= 512, topk <= 32).
 kernel void moe_router_topk_k(
-    device const float *rlogits   [[buffer(0)]], // [ne]
+    device const float *rlogits   [[buffer(0)]], // [T, ne]
     device const float *biases    [[buffer(1)]], // [ne]
-    device uint        *top_ids   [[buffer(2)]], // [topk]
-    device float       *top_wts   [[buffer(3)]], // [topk]
+    device uint        *top_ids   [[buffer(2)]], // [T, topk]
+    device float       *top_wts   [[buffer(3)]], // [T, topk]
     constant uint      &ne        [[buffer(4)]],
     constant uint      &topk      [[buffer(5)]],
     constant float     &scale     [[buffer(6)]],
     constant uint      &flags     [[buffer(7)]], // bit0: bias_on_logits, bit1: renorm
-    uint tid [[thread_index_in_threadgroup]]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
 ) {
+    device const float *row_logits = rlogits + (ulong)tgid * ne;
+    device uint        *row_ids    = top_ids + (ulong)tgid * topk;
+    device float       *row_wts    = top_wts + (ulong)tgid * topk;
     threadgroup float sh_sel[512];
     threadgroup float sh_prob[512];
     bool bias_on_logits = (flags & 1u) != 0u;
     bool renorm = (flags & 2u) != 0u;
 
     for (uint i = tid; i < ne; i += 256u) {
-        float logit = rlogits[i];
+        float logit = row_logits[i];
         float prob = sigmoid_f(logit);
         sh_prob[i] = prob;
         sh_sel[i] = (bias_on_logits ? logit : prob) + biases[i];
@@ -2125,8 +1857,8 @@ kernel void moe_router_topk_k(
         for (uint k = 0u; k < topk; k++) sum += probs[k];
         float denom = max(sum, 6.1035156e-5f);
         for (uint k = 0u; k < topk; k++) {
-            top_ids[k] = ids[k];
-            top_wts[k] = renorm ? ((probs[k] / denom) * scale) : (probs[k] * scale);
+            row_ids[k] = ids[k];
+            row_wts[k] = renorm ? ((probs[k] / denom) * scale) : (probs[k] * scale);
         }
     }
 }
@@ -3487,13 +3219,13 @@ kernel void gdp_conv1d_batch_k(
         r1 = ring[((head + 1u) % 3u) * ch + gid];
         r2 = ring[((head + 2u) % 3u) * ch + gid];
     } else if (s == 1u) {
-        r0 = ring[((head + 2u) % 3u) * ch + gid];
-        r1 = fused[(ulong)(s - 1u) * fused_stride + src_off + gid];
-        r2 = fused[(ulong)s * fused_stride + src_off + gid];
+        r0 = ring[((head + 1u) % 3u) * ch + gid];
+        r1 = ring[((head + 2u) % 3u) * ch + gid];
+        r2 = fused[src_off + gid];
     } else if (s == 2u) {
-        r0 = fused[src_off + gid];
-        r1 = fused[(ulong)(s - 1u) * fused_stride + src_off + gid];
-        r2 = fused[(ulong)s * fused_stride + src_off + gid];
+        r0 = ring[((head + 2u) % 3u) * ch + gid];
+        r1 = fused[src_off + gid];
+        r2 = fused[(ulong)1u * fused_stride + src_off + gid];
     } else {
         r0 = fused[(ulong)(s - 3u) * fused_stride + src_off + gid];
         r1 = fused[(ulong)(s - 2u) * fused_stride + src_off + gid];
@@ -4095,5 +3827,24 @@ kernel void vision_gelu_tanh_k(
         float v = x[gid];
         float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
         x[gid] = 0.5f * v * (1.0f + tanh(inner));
+    }
+}
+
+// V5. Exact GELU in-place (projector_gelu_tanh_approximate = false; matches CPU erff_approx)
+kernel void vision_gelu_exact_k(
+    device float  *x [[buffer(0)]],
+    constant uint &n [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < n) {
+        float v = x[gid];
+        float z = v * 0.7071067811865475f;
+        float sign = (z < 0.0f) ? -1.0f : 1.0f;
+        float ax = fabs(z);
+        float t = 1.0f / (1.0f + 0.3275911f * ax);
+        float poly = ((((1.0614054f * t - 1.4531521f) * t) + 1.4214138f) * t - 0.28449672f) * t
+            + 0.2548296f;
+        float erf_z = sign * (1.0f - poly * t * exp(-ax * ax));
+        x[gid] = 0.5f * v * (1.0f + erf_z);
     }
 }

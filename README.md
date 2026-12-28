@@ -16,13 +16,13 @@ Strictly lossless **Rust + Direct Metal 3** local inference engine and OpenAI- &
 
 ## Key Capabilities
 
-- **Zero-Conversion Lossless Execution:** Loads official `params.json`, `tekken.json`, and BF16 + MXFP4 `safetensors` directly with strict IEEE-754 GPU math (`fastMathEnabled = NO`) and pure F32 Metal KV caches by default (with optional `--kv-bf16` for 2× deeper in-RAM KV).
+- **Zero-Conversion Lossless Execution:** Loads official `params.json`, `tekken.json`, and BF16 + MXFP4 `safetensors` directly with strict IEEE-754 GPU math (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` on macOS 15+, `fastMathEnabled = NO` on macOS 13–14), pure lossless F32 Metal KV caches, zero-atomic deterministic GPU radix Top-K, and bit-exact parity across single-session decode, MTP-3 verification, and continuous multi-session batching. *(Prefill uses F32 hardware `simdgroup_float8x8` MMA / Apple AMX, which may differ by a few ULPs from serial dot-product reduction order due to floating-point associativity.)*
 - **Direct Metal 3 GPU Stack (with Experimental Metal 4 on M5):** `MTLResidencySet`, compile-time `MTLFunctionConstantValues` head specialization (`FC_GDP_HEADS`, `FC_DSA_Q_HEADS`, `FC_DSA_IDX_HEADS` — zero runtime overhead across Nano-95B `24/16/4` and Flash-422B `40/32/8`), Steel-style `64×64` BF16 & `32×64` MXFP4 GEMM tiling, single-launch pointer-table indirect MoE gather, on-GPU Metal Gated DeltaProduct (GDP) prefill, 100% on-GPU MoE gather & deterministic $O(K)$ gather-accumulate, register-shared multi-token Lightning Indexer, single-dispatch batched GPU exact radix Top-K, Split-Tiered Super-Slab PagedAttention KV (`256`-token pages) with Split-K batched FlashDecoding for MTP verify, fused FlashSampling LM-head, and experimental `MTL4` dispatch on Apple M5 / macOS 26+.
 - **Automatic RAM + NVMe MoE Streaming:** Live 16 KiB compressor-aware auto-headroom calibrated to `MTLDevice.recommendedMaxWorkingSetSize`, regime-driven expert I/O (1-blob APFS-aligned expert cache `~/.cache/mist/experts_<fp>.blob` for `< 8 MiB` experts like Nano-95B; direct 4-pread-shards for `>= 8 MiB` experts like Flash-422B to saturate NVMe without duplicating `200+ GiB` on disk), pre-mixer exact shortcut routing with adaptive Wave-256 mixer/NVMe overlap, lossless speculative next-layer router lookahead prefetching (`MIST_NO_LOOKAHEAD=1` to disable), fair per-layer hot-expert retention, zero-alloc UMA slab recycling, `F_NOCACHE` pread, and a live macOS memory-pressure watchdog.
 - **Up to 1M Context Window (`NoPE`):** Keeps all $O(1)$-state GDP layers (`30.2 MiB` on Nano-95B / `62.9 MiB` on Flash-422B) and compact Lightning Indexer keys (`idx_k`, F32) in unified memory while tiering cold DSA `K+V` pages to APFS NVMe (`MIST_KV_RAM_BUDGET`).
 - **Native MTP-3 Speculative Decoding:** Supports both shortcut-MoE MTP-3 (Nano-95B) and post-attention MTP-3 (Flash-422B) with `FR-Spec` Top-32K draft head, per-step confidence-gated `Bayes-SVIP` (`L-Exact` deterministic greedy and `L-Dist` exact residual rejection sampling), optional bounded MTP expert LRU (`MIST_MTP_EXPERT_BUDGET`), and automatic Deep-NVMe-Streaming disable when `<15%` expert residency makes RAM better spent on the main expert cache (override via `MIST_FORCE_MTP=1`).
-- **BLAKE3 Paged Radix Prefix Cache (`HiState v3`):** Automatic exact and branching partial-prefix reuse across turns and HTTP requests with bit-exact `SplitZip` F32 KV compression and bounded LRU disk quota.
-- **Multimodal Vision & Structured I/O:** On-demand Pixtral ViT vision tower (`3.11 GiB`, loaded on demand and freed immediately after image encoding so zero RAM is taken from MoE experts), native tool calling (`tools`/`tool_calls`), `reasoning_content` & `reasoning_effort`, JSON Schema (`response_format`), and Fill-In-The-Middle (FIM).
+- **BLAKE3 Paged Radix Prefix Cache (`HiState v3`):** Automatic model-fingerprinted exact and branching partial-prefix reuse across turns and HTTP requests with bit-exact `SplitZip` F32 KV compression and bounded LRU disk quota.
+- **Multimodal Vision & Structured I/O:** On-demand Pixtral ViT vision tower (`3.11 GiB`, loaded on demand and freed immediately after image encoding so zero RAM is taken from MoE experts), native tool calling (`tools`/`tool_calls`), `reasoning_content` & `reasoning_effort`, JSON Schema conditioning (`response_format` via `[MODEL_SETTINGS]`), and Fill-In-The-Middle (FIM).
 - **Pure CPU Fallback:** `--cpu` runs on Apple Silicon P-cores (`SpinPool` NEON + Apple AMX) when GPU execution is not desired.
 
 ---
@@ -117,9 +117,8 @@ hf download mistralai/NemoChonk-Flash-422B-A24B-Preview
 
 ```bash
 mist serve
-# Custom bind address, explicit model path, or BF16 KV cache:
+# Custom bind address or explicit model path:
 mist serve --host 0.0.0.0 --port 8080 --model /path/to/checkpoint
-mist serve --kv-bf16
 ```
 
 **Endpoints:**
@@ -301,15 +300,15 @@ mist bench --format markdown --json-out m1max-baseline.json
 # Compare a new build against a saved baseline (prints per-frontier % deltas)
 mist bench --compare m1max-baseline.json
 
-# Long-context sweep across KV RAM/NVMe tiers with BF16 KV & custom probe sizes
-mist bench --kv-bf16 --frontiers 0,2k,8k,32k,64k,128k --pp 2048 --tg 128
+# Long-context sweep across KV RAM/NVMe tiers with custom probe sizes
+mist bench --frontiers 0,2k,8k,32k,64k,128k --pp 2048 --tg 128
 
 # Cold-start sweep (disable warmup) or multi-rep decode median
 mist bench --warmup 0 --reps 3
 
 # Full-context 1M sweep across the entire power-of-two ladder (0, 2K, 4K, ..., 512K, ~1M)
 mist bench --1m
-mist bench --1m --kv-bf16 --json-out m1max-1m.json
+mist bench --1m --json-out m1max-1m.json
 ```
 
 ### 5. Running Flash-422B
@@ -364,9 +363,6 @@ Because 32 of 40 layers are $O(1)$-state Gated DeltaProduct linear mixers (`30.2
 | **3,539 tok** (~3.5K, cold code) | F32 (`L-Exact`) | **325.7 tok/s** | **10.9 s** | **23.5 tok/s** | 56% | 87.2% | Exact |
 | **13,740 tok** (~14K, cold code) | F32 (`L-Exact`) | **354.2 tok/s** | **38.8 s** | **22.6–23.1 tok/s** | 52–56% | 80.3–85.9% | Exact |
 | **29,566 tok** (~30K) | F32 (`L-Exact`) | **342.6 tok/s** | 86.3 s | **23.4 tok/s** | 79% | 87.1% | Exact |
-| **29,572 tok** (~30K) | `--kv-bf16` *(cold server)* | **332.8 tok/s** | 88.9 s | **20.8 tok/s** | 73% | 77.5% | Exact |
-
-*`--kv-bf16` halves `K+V` storage (`256 KiB` vs `512 KiB` per 256-token page) while keeping Lightning Indexer `idx_k` strictly F32, doubling in-RAM KV depth before NVMe spill on 32–64 GiB Macs.*
 
 ### `HiState v3` Radix Prefix Cache Impact
 
@@ -391,11 +387,11 @@ Reusing a shared 3,072-token code prefix across HTTP server requests (`3,549` to
 
 `mist` auto-calibrates headroom and split-tiered KV budgets (`idx_k` always in UMA RAM, cold `K+V` pages spilled to APFS NVMe on 32–64 GiB Macs) so the full **1,048,576-token** context window works across all Apple Silicon RAM tiers:
 
-| Unified Memory | Default `K+V` RAM Tier (`auto`) | In-RAM KV Depth (F32 / `--kv-bf16`) | Resident MoE Experts (Nano-95B, Short Context) | Max Context |
+| Unified Memory | Default `K+V` RAM Tier (`auto`) | In-RAM F32 KV Depth | Resident MoE Experts (Nano-95B, Short Context) | Max Context |
 | :---: | :---: | :---: | :---: | :---: |
-| **32 GiB** | `1.5 GiB` + NVMe spill | ~87K / ~174K tok in RAM | ~10–15% (+ NVMe streaming) | **1,048,576** |
-| **48 GiB** | `3.0 GiB` + NVMe spill | ~174K / ~349K tok in RAM | ~48–55% (+ NVMe streaming) | **1,048,576** |
-| **64 GiB** | `6.0 GiB` + NVMe spill | ~349K / ~699K tok in RAM | **~82.6%** (`36.9 GiB`) | **1,048,576** |
+| **32 GiB** | `1.5 GiB` + NVMe spill | ~87K tok in RAM | ~10–15% (+ NVMe streaming) | **1,048,576** |
+| **48 GiB** | `3.0 GiB` + NVMe spill | ~174K tok in RAM | ~48–55% (+ NVMe streaming) | **1,048,576** |
+| **64 GiB** | `6.0 GiB` + NVMe spill | ~349K tok in RAM | **~82.6%** (`36.9 GiB`) | **1,048,576** |
 | **96 GiB+** | Unlimited (all-RAM) | **1,048,576 tok** (100% RAM) | **100%** (`44.6 GiB`, zero SSD reads) | **1,048,576** |
 
 ---
@@ -409,7 +405,6 @@ Reusing a shared 3,072-token code prefix across HTTP server requests (`3,549` to
 | `--model <PATH>` | Auto-detected | Path to official MXFP4 Mistral checkpoint directory |
 | `--headroom <SIZE>` | `auto` | RAM reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`) |
 | `--prefix-cache <DIR>` | `~/.cache/mist/prefix-cache` | Directory for `HiState v3` prefix cache (`none` to disable) |
-| `--kv-bf16` | Off (`F32`) | Store DSA `K+V` in BF16 (2× deeper in-RAM KV; Lightning Indexer `idx_k` remains F32) |
 | `--cpu` | Off (Metal 3) | Force pure CPU backend (`SpinPool` NEON + Apple AMX) |
 
 ### Subcommand Flags

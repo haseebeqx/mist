@@ -240,7 +240,6 @@ struct ActiveSession {
 /// and `MemoryManager`-gated admission across concurrent production sessions.
 pub(super) struct ConcurrentScheduler {
     max_sessions: usize,
-    kv_bf16: bool,
     use_metal: bool,
     concurrent_prefill_chunk: usize,
     primary_state: Option<ModelState>,
@@ -257,7 +256,6 @@ impl ConcurrentScheduler {
     pub(super) fn new(
         primary_state: ModelState,
         max_sessions: usize,
-        kv_bf16: bool,
         use_metal: bool,
         active_counter: Arc<AtomicUsize>,
         queued_counter: Arc<AtomicUsize>,
@@ -269,7 +267,6 @@ impl ConcurrentScheduler {
             .unwrap_or(CONCURRENT_PREFILL_CHUNK);
         Self {
             max_sessions: max_sessions.max(1),
-            kv_bf16,
             use_metal,
             concurrent_prefill_chunk,
             primary_state: Some(primary_state),
@@ -385,10 +382,10 @@ impl ConcurrentScheduler {
     fn rebalance_kv_caps(&mut self) {
         let divisor = self.active.len().max(1);
         for s in &mut self.active {
-            s.state.set_kv_ram_budget_divisor(divisor, self.kv_bf16);
+            s.state.set_kv_ram_budget_divisor(divisor);
         }
         if let Some(ref mut ps) = self.primary_state {
-            ps.set_kv_ram_budget_divisor(1, self.kv_bf16);
+            ps.set_kv_ram_budget_divisor(1);
         }
     }
 
@@ -454,7 +451,6 @@ impl ConcurrentScheduler {
                     &model.params,
                     model.n_gdp,
                     model.n_dsa,
-                    self.kv_bf16,
                 );
                 let scratch_est = if self.use_metal && self.batch_scratch.is_none() {
                     // Conservative upper bound for lazy MetalBatchDecodeScratch (max_batch <= 16).
@@ -468,8 +464,7 @@ impl ConcurrentScheduler {
                     .map(|f| f.token_ids.len())
                     .unwrap_or(512);
                 let kv_per_tok = (model.n_dsa as u64)
-                    * ((2 * model.params.head_dim * if self.kv_bf16 { 2 } else { 4 })
-                        + model.params.dsa.head_dim * 4) as u64;
+                    * ((2 * model.params.head_dim * 4) + model.params.dsa.head_dim * 4) as u64;
                 // Cap upfront KV growth reserve at 16K tokens (longer contexts spill via Tier-2 NVMe).
                 let kv_est = (prompt_est_toks.min(16_384) as u64).saturating_mul(kv_per_tok);
                 let total_est = slot_est.saturating_add(scratch_est).saturating_add(kv_est);
@@ -518,7 +513,7 @@ impl ConcurrentScheduler {
                 (true, ps)
             } else {
                 let target_active = self.active.len() + 1;
-                match model.new_concurrent_state(self.kv_bf16, target_active) {
+                match model.new_concurrent_state(target_active) {
                     Ok(s) => (false, s),
                     Err(err) => {
                         drop(claim);
@@ -761,12 +756,17 @@ impl ConcurrentScheduler {
         let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
         let radix_saved_pos = (skipped / pt) * pt;
         let radix_prev_key = if use_prefix_cache {
-            match compute_radix_prev_key(&formatted.token_ids, skipped, pt) {
+            match compute_radix_prev_key(
+                prefix_cache.model_fingerprint(),
+                &formatted.token_ids,
+                skipped,
+                pt,
+            ) {
                 Ok(k) => k,
                 Err(e) => return Err((tx, e)),
             }
         } else {
-            [0u8; 32]
+            *prefix_cache.model_fingerprint()
         };
 
         let hidden_chunk_max = if want_mtp {

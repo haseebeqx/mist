@@ -72,17 +72,11 @@ pub(super) fn write_dsa_layer<W: Write>(out: &mut W, d: &DsaLayerState) -> Resul
     out.write_all(&(d.len as u64).to_le_bytes())?;
     out.write_all(&(d.head_dim as u32).to_le_bytes())?;
     out.write_all(&(d.idx_head_dim as u32).to_le_bytes())?;
-    out.write_all(&[if d.kv_bf16 { 1 } else { 0 }])?;
+    out.write_all(&[0u8])?;
     write_f32_slice(out, &d.k_cache)?;
     write_f32_slice(out, &d.v_cache)?;
-    out.write_all(&(d.k_cache_bf16.len() as u64).to_le_bytes())?;
-    for &b in &d.k_cache_bf16 {
-        out.write_all(&b.to_le_bytes())?;
-    }
-    out.write_all(&(d.v_cache_bf16.len() as u64).to_le_bytes())?;
-    for &b in &d.v_cache_bf16 {
-        out.write_all(&b.to_le_bytes())?;
-    }
+    out.write_all(&0u64.to_le_bytes())?;
+    out.write_all(&0u64.to_le_bytes())?;
     write_f32_slice(out, &d.idx_k_cache)?;
     Ok(())
 }
@@ -123,17 +117,11 @@ pub(super) fn serialize_dsa_layer(out: &mut Vec<u8>, d: &DsaLayerState) {
     out.extend_from_slice(&(d.len as u64).to_le_bytes());
     out.extend_from_slice(&(d.head_dim as u32).to_le_bytes());
     out.extend_from_slice(&(d.idx_head_dim as u32).to_le_bytes());
-    out.push(if d.kv_bf16 { 1 } else { 0 });
+    out.push(0u8);
     push_f32_slice(out, &d.k_cache);
     push_f32_slice(out, &d.v_cache);
-    out.extend_from_slice(&(d.k_cache_bf16.len() as u64).to_le_bytes());
-    for &b in &d.k_cache_bf16 {
-        out.extend_from_slice(&b.to_le_bytes());
-    }
-    out.extend_from_slice(&(d.v_cache_bf16.len() as u64).to_le_bytes());
-    for &b in &d.v_cache_bf16 {
-        out.extend_from_slice(&b.to_le_bytes());
-    }
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
     push_f32_slice(out, &d.idx_k_cache);
 }
 
@@ -142,42 +130,23 @@ pub(super) fn deserialize_dsa_layer(buf: &[u8], pos: &mut usize) -> Result<DsaLa
     let head_dim = read_u32_le(buf, pos)? as usize;
     let idx_head_dim = read_u32_le(buf, pos)? as usize;
     let kv_bf16 = read_bytes(buf, pos, 1)?[0] != 0;
+    anyhow::ensure!(
+        !kv_bf16,
+        "legacy lossy BF16 HiState snapshot is not supported (lossless F32 KV only)"
+    );
     let k_cache = read_f32_slice(buf, pos)?;
     let v_cache = read_f32_slice(buf, pos)?;
     let kb_len = read_u64_le(buf, pos)? as usize;
-    let kb_bytes = read_bytes(
-        buf,
-        pos,
-        kb_len
-            .checked_mul(2)
-            .ok_or_else(|| anyhow::anyhow!("HiState bf16 len overflow"))?,
-    )?;
-    let mut k_cache_bf16 = memory::try_vec_with_capacity(kb_len, "HiState bf16 K restore")?;
-    for ch in kb_bytes.as_chunks::<2>().0 {
-        k_cache_bf16.push(u16::from_le_bytes([ch[0], ch[1]]));
-    }
+    anyhow::ensure!(kb_len == 0, "unexpected legacy BF16 K cache payload");
     let vb_len = read_u64_le(buf, pos)? as usize;
-    let vb_bytes = read_bytes(
-        buf,
-        pos,
-        vb_len
-            .checked_mul(2)
-            .ok_or_else(|| anyhow::anyhow!("HiState bf16 len overflow"))?,
-    )?;
-    let mut v_cache_bf16 = memory::try_vec_with_capacity(vb_len, "HiState bf16 V restore")?;
-    for ch in vb_bytes.as_chunks::<2>().0 {
-        v_cache_bf16.push(u16::from_le_bytes([ch[0], ch[1]]));
-    }
+    anyhow::ensure!(vb_len == 0, "unexpected legacy BF16 V cache payload");
     let idx_k_cache = read_f32_slice(buf, pos)?;
     Ok(DsaLayerState {
         len,
         head_dim,
         idx_head_dim,
-        kv_bf16,
         k_cache,
         v_cache,
-        k_cache_bf16,
-        v_cache_bf16,
         idx_k_cache,
         charged_bytes: 0,
     })
@@ -263,11 +232,8 @@ pub(super) fn deserialize_snapshot(buf: &[u8], expected_prefix: &[u32]) -> Resul
             len: 0,
             head_dim: dsa.first().map(|d| d.head_dim).unwrap_or(256),
             idx_head_dim: dsa.first().map(|d| d.idx_head_dim).unwrap_or(128),
-            kv_bf16: dsa.first().map(|d| d.kv_bf16).unwrap_or(false),
             k_cache: Vec::new(),
             v_cache: Vec::new(),
-            k_cache_bf16: Vec::new(),
-            v_cache_bf16: Vec::new(),
             idx_k_cache: Vec::new(),
             charged_bytes: 0,
         }

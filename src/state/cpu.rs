@@ -1,7 +1,6 @@
 //! CPU-side recurrent (GDP) and attention (DSA) state plus activation scratch buffers.
 
 use anyhow::{bail, Result};
-use half::bf16;
 
 use crate::config::MistralParams;
 use crate::memory::{self, MemoryAccount};
@@ -155,17 +154,13 @@ impl GdpLayerState {
 }
 
 /// KV + Lightning-Indexer key cache for one DeepSeek Sparse Attention (`*`) MQA layer.
-/// Supports both F32 (bit-exact default) and BF16 KV storage (`--kv-bf16`, halves KV RAM!).
-/// VAMP-friendly: starts with small initial reserve and grows dynamically on demand.
+/// Strictly lossless F32 KV storage; starts with small initial reserve and grows dynamically.
 pub struct DsaLayerState {
     pub len: usize,
     pub head_dim: usize,
     pub idx_head_dim: usize,
-    pub kv_bf16: bool,
     pub k_cache: Vec<f32>,
     pub v_cache: Vec<f32>,
-    pub k_cache_bf16: Vec<u16>,
-    pub v_cache_bf16: Vec<u16>,
     pub idx_k_cache: Vec<f32>,
     /// Bytes charged to the central `State` account for this layer's CPU KV capacities.
     pub(super) charged_bytes: usize,
@@ -177,11 +172,8 @@ impl Clone for DsaLayerState {
             len: self.len,
             head_dim: self.head_dim,
             idx_head_dim: self.idx_head_dim,
-            kv_bf16: self.kv_bf16,
             k_cache: self.k_cache.clone(),
             v_cache: self.v_cache.clone(),
-            k_cache_bf16: self.k_cache_bf16.clone(),
-            v_cache_bf16: self.v_cache_bf16.clone(),
             idx_k_cache: self.idx_k_cache.clone(),
             // Clones (snapshots/copies) are unaccounted until explicitly charged or reserved.
             charged_bytes: 0,
@@ -226,7 +218,7 @@ fn grow_cpu_vec_charged<T>(vec: &mut Vec<T>, target_cap: usize, label: &str) -> 
 }
 
 impl DsaLayerState {
-    pub fn new(p: &MistralParams, reserve_tokens: usize, kv_bf16: bool) -> Result<Self> {
+    pub fn new(p: &MistralParams, reserve_tokens: usize) -> Result<Self> {
         let head_dim = p.head_dim;
         let idx_head_dim = p.dsa.head_dim;
         // VAMP dynamic reserve: cap initial allocation at 512 tokens so short sessions never waste RAM!
@@ -237,32 +229,20 @@ impl DsaLayerState {
         let idx_elems = init_cap
             .checked_mul(idx_head_dim)
             .ok_or_else(|| anyhow::anyhow!("CPU DSA index capacity overflow"))?;
-        let bytes = if kv_bf16 {
-            (kv_elems * 2 * 2 + idx_elems * 4) as u64
-        } else {
-            (kv_elems * 2 * 4 + idx_elems * 4) as u64
-        };
+        let bytes = (kv_elems * 2 * 4 + idx_elems * 4) as u64;
         memory::charge_global(MemoryAccount::State, bytes, "CPU DSA cache init")?;
         let mut st = Self {
             len: 0,
             head_dim,
             idx_head_dim,
-            kv_bf16,
             k_cache: Vec::new(),
             v_cache: Vec::new(),
-            k_cache_bf16: Vec::new(),
-            v_cache_bf16: Vec::new(),
             idx_k_cache: Vec::new(),
             charged_bytes: 0,
         };
         let init_res: Result<()> = (|| {
-            if kv_bf16 {
-                st.k_cache_bf16 = memory::try_vec_with_capacity(kv_elems, "CPU DSA bf16 K cache")?;
-                st.v_cache_bf16 = memory::try_vec_with_capacity(kv_elems, "CPU DSA bf16 V cache")?;
-            } else {
-                st.k_cache = memory::try_vec_with_capacity(kv_elems, "CPU DSA K cache")?;
-                st.v_cache = memory::try_vec_with_capacity(kv_elems, "CPU DSA V cache")?;
-            }
+            st.k_cache = memory::try_vec_with_capacity(kv_elems, "CPU DSA K cache")?;
+            st.v_cache = memory::try_vec_with_capacity(kv_elems, "CPU DSA V cache")?;
             st.idx_k_cache = memory::try_vec_with_capacity(idx_elems, "CPU DSA idx K cache")?;
             Ok(())
         })();
@@ -301,17 +281,10 @@ impl DsaLayerState {
         let idx_cap = target_tokens
             .checked_mul(self.idx_head_dim)
             .ok_or_else(|| anyhow::anyhow!("CPU index KV capacity overflow"))?;
-        if self.kv_bf16 {
-            let d = grow_cpu_vec_charged(&mut self.k_cache_bf16, kv_cap, label)?;
-            self.charged_bytes = self.charged_bytes.saturating_add(d);
-            let d = grow_cpu_vec_charged(&mut self.v_cache_bf16, kv_cap, label)?;
-            self.charged_bytes = self.charged_bytes.saturating_add(d);
-        } else {
-            let d = grow_cpu_vec_charged(&mut self.k_cache, kv_cap, label)?;
-            self.charged_bytes = self.charged_bytes.saturating_add(d);
-            let d = grow_cpu_vec_charged(&mut self.v_cache, kv_cap, label)?;
-            self.charged_bytes = self.charged_bytes.saturating_add(d);
-        }
+        let d = grow_cpu_vec_charged(&mut self.k_cache, kv_cap, label)?;
+        self.charged_bytes = self.charged_bytes.saturating_add(d);
+        let d = grow_cpu_vec_charged(&mut self.v_cache, kv_cap, label)?;
+        self.charged_bytes = self.charged_bytes.saturating_add(d);
         let d = grow_cpu_vec_charged(&mut self.idx_k_cache, idx_cap, label)?;
         self.charged_bytes = self.charged_bytes.saturating_add(d);
         Ok(())
@@ -338,15 +311,8 @@ impl DsaLayerState {
     #[inline]
     pub fn push(&mut self, k: &[f32], v: &[f32], idx_k: &[f32]) -> Result<()> {
         self.ensure_for_tokens(self.len + 1, "CPU KV cache growth")?;
-        if self.kv_bf16 {
-            self.k_cache_bf16
-                .extend(k.iter().map(|&x| bf16::from_f32(x).to_bits()));
-            self.v_cache_bf16
-                .extend(v.iter().map(|&x| bf16::from_f32(x).to_bits()));
-        } else {
-            self.k_cache.extend_from_slice(k);
-            self.v_cache.extend_from_slice(v);
-        }
+        self.k_cache.extend_from_slice(k);
+        self.v_cache.extend_from_slice(v);
         self.idx_k_cache.extend_from_slice(idx_k);
         self.len += 1;
         Ok(())
@@ -356,13 +322,8 @@ impl DsaLayerState {
     pub fn truncate(&mut self, new_len: usize) {
         if new_len < self.len {
             self.len = new_len;
-            if self.kv_bf16 {
-                self.k_cache_bf16.truncate(new_len * self.head_dim);
-                self.v_cache_bf16.truncate(new_len * self.head_dim);
-            } else {
-                self.k_cache.truncate(new_len * self.head_dim);
-                self.v_cache.truncate(new_len * self.head_dim);
-            }
+            self.k_cache.truncate(new_len * self.head_dim);
+            self.v_cache.truncate(new_len * self.head_dim);
             self.idx_k_cache.truncate(new_len * self.idx_head_dim);
         }
     }
@@ -371,8 +332,6 @@ impl DsaLayerState {
         self.len = 0;
         self.k_cache.clear();
         self.v_cache.clear();
-        self.k_cache_bf16.clear();
-        self.v_cache_bf16.clear();
         self.idx_k_cache.clear();
     }
 
@@ -386,10 +345,6 @@ impl DsaLayerState {
         self.k_cache.shrink_to_fit();
         self.v_cache.clear();
         self.v_cache.shrink_to_fit();
-        self.k_cache_bf16.clear();
-        self.k_cache_bf16.shrink_to_fit();
-        self.v_cache_bf16.clear();
-        self.v_cache_bf16.shrink_to_fit();
         self.idx_k_cache.clear();
         self.idx_k_cache.shrink_to_fit();
     }
@@ -399,12 +354,6 @@ impl DsaLayerState {
         k_cache.copy_from_slice(&self.k_cache);
         let mut v_cache = memory::try_vec(self.v_cache.len(), 0.0f32, "snapshot DSA V")?;
         v_cache.copy_from_slice(&self.v_cache);
-        let mut k_cache_bf16 =
-            memory::try_vec(self.k_cache_bf16.len(), 0u16, "snapshot DSA bf16 K")?;
-        k_cache_bf16.copy_from_slice(&self.k_cache_bf16);
-        let mut v_cache_bf16 =
-            memory::try_vec(self.v_cache_bf16.len(), 0u16, "snapshot DSA bf16 V")?;
-        v_cache_bf16.copy_from_slice(&self.v_cache_bf16);
         let mut idx_k_cache =
             memory::try_vec(self.idx_k_cache.len(), 0.0f32, "snapshot DSA idx K")?;
         idx_k_cache.copy_from_slice(&self.idx_k_cache);
@@ -412,11 +361,8 @@ impl DsaLayerState {
             len: self.len,
             head_dim: self.head_dim,
             idx_head_dim: self.idx_head_dim,
-            kv_bf16: self.kv_bf16,
             k_cache,
             v_cache,
-            k_cache_bf16,
-            v_cache_bf16,
             idx_k_cache,
             charged_bytes: 0,
         })
@@ -424,19 +370,13 @@ impl DsaLayerState {
 
     pub fn memory_bytes(&self) -> usize {
         (self.k_cache.capacity() + self.v_cache.capacity() + self.idx_k_cache.capacity()) * 4
-            + (self.k_cache_bf16.capacity() + self.v_cache_bf16.capacity()) * 2
     }
 
     /// Estimate additional CPU KV bytes needed to reach `target_tokens` capacity.
     pub fn estimate_growth_bytes(&self, target_tokens: usize) -> u64 {
         let target_tokens = target_tokens.max(1);
-        let per_token = if self.kv_bf16 {
-            (2usize.saturating_mul(self.head_dim).saturating_mul(2))
-                .saturating_add(self.idx_head_dim.saturating_mul(4))
-        } else {
-            (2usize.saturating_mul(self.head_dim).saturating_mul(4))
-                .saturating_add(self.idx_head_dim.saturating_mul(4))
-        };
+        let per_token = (2usize.saturating_mul(self.head_dim).saturating_mul(4))
+            .saturating_add(self.idx_head_dim.saturating_mul(4));
         let target = target_tokens.saturating_mul(per_token);
         target.saturating_sub(self.memory_bytes()) as u64
     }

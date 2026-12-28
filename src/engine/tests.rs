@@ -69,11 +69,12 @@ fn compute_radix_prev_key_chains_passed_pages_for_unaligned_skip() {
     let tokens: Vec<u32> = (0..(4 * pt) as u32).collect();
 
     assert_eq!(
-        generate::compute_radix_prev_key(&tokens, 500, pt).unwrap(),
+        generate::compute_radix_prev_key(&[0u8; 32], &tokens, 500, pt).unwrap(),
         [0u8; 32]
     );
-    let aligned = generate::compute_radix_prev_key(&tokens, 3 * pt, pt).unwrap();
-    let unaligned = generate::compute_radix_prev_key(&tokens, 3 * pt + 427, pt).unwrap();
+    let aligned = generate::compute_radix_prev_key(&[0u8; 32], &tokens, 3 * pt, pt).unwrap();
+    let unaligned =
+        generate::compute_radix_prev_key(&[0u8; 32], &tokens, 3 * pt + 427, pt).unwrap();
     assert_eq!(unaligned, aligned);
     assert_ne!(unaligned, [0u8; 32]);
 }
