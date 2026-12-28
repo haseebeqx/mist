@@ -1108,6 +1108,9 @@ pub struct MetalVerifyScratch {
     pub dsa_iw: MtlBuf,
     pub dsa_scores_b: MtlBuf,
     pub dsa_sel: MtlBuf,
+    pub dsa_part_o: MtlBuf,
+    pub dsa_part_m: MtlBuf,
+    pub dsa_part_l: MtlBuf,
     pub rlogits: MtlBuf,
     pub lat_in: MtlBuf,
     pub lat_acc: MtlBuf,
@@ -1161,6 +1164,10 @@ impl MetalVerifyScratch {
             dsa_iw: MtlBuf::alloc(t * p.dsa.n_heads * 4).context("MTL verify dsa_iw")?,
             dsa_scores_b: MtlBuf::alloc(t * 4096 * 4).context("MTL verify dsa_scores_b")?,
             dsa_sel: MtlBuf::alloc(t * p.dsa.topk * 4).context("MTL verify dsa_sel")?,
+            dsa_part_o: MtlBuf::alloc(t * 16 * p.n_heads * p.head_dim * 4)
+                .context("MTL verify dsa_part_o")?,
+            dsa_part_m: MtlBuf::alloc(t * 16 * p.n_heads * 4).context("MTL verify dsa_part_m")?,
+            dsa_part_l: MtlBuf::alloc(t * 16 * p.n_heads * 4).context("MTL verify dsa_part_l")?,
             rlogits: MtlBuf::alloc(t * p.moe.num_experts * 4).context("MTL verify rlogits")?,
             lat_in: MtlBuf::alloc(t * p.moe.expert_latent_dim * 4).context("MTL verify lat_in")?,
             lat_acc: MtlBuf::alloc(t * p.moe.expert_latent_dim * 4)
@@ -1204,6 +1211,9 @@ impl MetalVerifyScratch {
             + self.dsa_iw.byte_len()
             + self.dsa_scores_b.byte_len()
             + self.dsa_sel.byte_len()
+            + self.dsa_part_o.byte_len()
+            + self.dsa_part_m.byte_len()
+            + self.dsa_part_l.byte_len()
             + self.rlogits.byte_len()
             + self.lat_in.byte_len()
             + self.lat_acc.byte_len()

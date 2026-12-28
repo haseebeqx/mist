@@ -4,7 +4,6 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
-use crate::kernels::*;
 use crate::memory;
 use crate::pool::global_pool;
 use crate::state::{GdpLayerState, ModelState};
@@ -97,7 +96,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             + (t_len * topk_moe * lat)
                 .max(t_len * v_len)
                 .max(t_len * nh * hd)
-            + t_len * lat; // host-side latent_acc
+            + t_len * topk_moe * 3 // slot_tok, tok_slots, tok_wts
+            + t_len.min(256) * (dim + ne); // lookahead cur + rlog
         if out_hidden_pre_norm.is_some() {
             transient_elems = transient_elems.saturating_add(t_len * dim);
         }
@@ -138,7 +138,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         let rlogits_m =
             MtlBuf::alloc_cached(t_len * ne.max(id) * 4).context("MTL batch rlogits")?;
         let lat_in_m = MtlBuf::alloc_cached(t_len * lat.max(ih) * 4).context("MTL batch lat_in")?;
-        let mut lat_norm_m = MtlBuf::alloc_cached(t_len * lat * 4).context("MTL batch lat_norm")?;
+        let lat_norm_m = MtlBuf::alloc_cached(t_len * lat * 4).context("MTL batch lat_norm")?;
         let routed_out_m =
             MtlBuf::alloc_cached(t_len * dim.max(ih * id) * 4).context("MTL batch routed_out")?;
         let sh_h_m =
@@ -147,7 +147,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             .context("MTL batch sh_out")?;
 
         let total_routed = t_len * topk_moe;
-        let mut x_pack_m =
+        let x_pack_m =
             MtlBuf::alloc_cached((total_routed * lat).max(t_len * k_len).max(t_len * nh * hd) * 4)
                 .context("MTL batch x_pack")?;
         let hid_pack_m = MtlBuf::alloc_cached(
@@ -160,7 +160,12 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         let out_pack_m =
             MtlBuf::alloc_cached((total_routed * lat).max(t_len * v_len).max(t_len * nh * hd) * 4)
                 .context("MTL batch out_pack")?;
-        let mut lat_acc = memory::try_vec(t_len * lat, 0.0f32, "Metal batch latent_acc")?;
+        let mut slot_tok_m =
+            MtlBuf::alloc_cached(total_routed * 4).context("MTL batch slot_tok")?;
+        let mut tok_slots_m =
+            MtlBuf::alloc_cached(total_routed * 4).context("MTL batch tok_slots")?;
+        let mut tok_wts_m = MtlBuf::alloc_cached(total_routed * 4).context("MTL batch tok_wts")?;
+        let mut tok_k_cursor = memory::try_vec(t_len, 0usize, "Metal prefill tok_k_cursor")?;
         let mut buckets: Vec<Vec<(usize, f32)>> =
             memory::try_vec(ne, Vec::new(), "Metal prefill MoE buckets")?;
 
@@ -186,41 +191,276 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         let b_off = (q_len + k_len + v_len) as u32;
         let dec_off = (q_len + k_len + v_len + b_len) as u32;
         let gate_off = (q_len + k_len + v_len + b_len + dec_len) as u32;
+        let use_scan_resist = t_len >= 16 && std::env::var("MIST_NO_SCAN_RESIST").is_err();
+        let is_small_expert =
+            self.params.moe.expert_latent_dim * self.params.moe.expert_hidden_dim <= 6_000_000;
+        let wave0_sz: usize = if is_small_expert && t_len >= 256 {
+            256
+        } else if is_small_expert {
+            128
+        } else {
+            64
+        };
+        let pre_wave_sz: usize = if is_small_expert { 128 } else { 64 };
+        let use_lookahead =
+            t_len >= 256 && use_scan_resist && std::env::var("MIST_NO_LOOKAHEAD").is_err();
+        let look_t: usize = t_len.min(256);
+        let look_cur_m = if use_lookahead {
+            Some(MtlBuf::alloc_cached(look_t * dim * 4).context("MTL lookahead cur")?)
+        } else {
+            None
+        };
+        let look_rlog_m = if use_lookahead {
+            Some(MtlBuf::alloc_cached(look_t * ne * 4).context("MTL lookahead rlog")?)
+        } else {
+            None
+        };
 
-        for block in &self.blocks {
-            // 1. Wide read for all T tokens 100% ON METAL GPU!
-            let mut batch_open = true;
-            unsafe {
-                mist_mtl_begin_batch();
-                mist_mtl_enc_wide_read_batch(
-                    streams_m.raw(),
-                    block.m_attn_norm.as_ref().unwrap().raw(),
-                    cur_m.raw(),
-                    std::ptr::null_mut(),
-                    block.attn_conn.read[0],
-                    block.attn_conn.read[1],
-                    block.attn_conn.read[2],
-                    eps,
-                    dim_u32,
-                    0,
-                    t_u32,
-                );
-                if let FfnWeights::Moe { w, .. } = &block.ffn {
+        let mut batch_open = false;
+        for (bi, block) in self.blocks.iter().enumerate() {
+            // Stage 3 Prefill: Exact Pre-Mixer Shortcut Routing + True Mixer/NVMe Overlap!
+            // Because NemoChonk MoE routes from pre-mixer `shortcut_m`, compute `w.gate` BEFORE
+            // the GDP/DSA mixer and start background NVMe preads for Wave 0 while the GPU crunches
+            // the entire GDP/DSA mixer + down_proj + GPU moe_gather + shared_expert + cached hits!
+            struct PreRoutedBatch {
+                total_slots: usize,
+                hit_blobs: Vec<(std::sync::Arc<crate::weights::ExpertBlob>, usize, usize)>,
+                miss_active: Vec<(usize, usize, usize)>,
+                misses: Vec<usize>,
+                wave_vecs: Vec<Vec<(usize, usize, usize)>>,
+            }
+            let mut pre_routed: Option<PreRoutedBatch> = None;
+
+            if let FfnWeights::Moe { w, .. } = &block.ffn {
+                if out_gdp_snaps.is_none() {
+                    let t_ms = Instant::now();
+                    unsafe {
+                        if !batch_open {
+                            mist_mtl_begin_batch();
+                        }
+                        mist_mtl_enc_wide_read_batch(
+                            streams_m.raw(),
+                            block.m_attn_norm.as_ref().unwrap().raw(),
+                            cur_m.raw(),
+                            std::ptr::null_mut(),
+                            block.attn_conn.read[0],
+                            block.attn_conn.read[1],
+                            block.attn_conn.read[2],
+                            eps,
+                            dim_u32,
+                            0,
+                            t_u32,
+                        );
+                        mist_mtl_enc_wide_read_batch(
+                            streams_m.raw(),
+                            w.m_shortcut_pre_norm.as_ref().unwrap().raw(),
+                            shortcut_m.raw(),
+                            std::ptr::null_mut(),
+                            w.shortcut_read[0],
+                            w.shortcut_read[1],
+                            w.shortcut_read[2],
+                            eps,
+                            dim_u32,
+                            0,
+                            t_u32,
+                        );
+                        mist_mtl_enc_bf16_gemm(
+                            w.gate.mtl().unwrap().raw(),
+                            shortcut_m.raw(),
+                            rlogits_m.raw(),
+                            ne as u32,
+                            dim_u32,
+                            t_u32,
+                        );
+                        mist_mtl_commit_and_wait();
+                    }
+
+                    // Parallel P-core exact top-k routing + ascending-eid deterministic bucket tables!
+                    for b in &mut buckets {
+                        b.clear();
+                    }
+                    let rl_s = rlogits_m.as_f32();
+                    if t_len >= 128 {
+                        use rayon::prelude::*;
+                        let routed: Vec<_> = (0..t_len)
+                            .into_par_iter()
+                            .map(|ti| {
+                                self.select_moe_topk(
+                                    &rl_s[ti * ne..(ti + 1) * ne],
+                                    &w.router_biases,
+                                )
+                            })
+                            .collect();
+                        for (ti, (top_ids, weights, tk)) in routed.into_iter().enumerate() {
+                            for k in 0..tk {
+                                let bucket = &mut buckets[top_ids[k]];
+                                bucket.try_reserve(1).map_err(|e| {
+                                    anyhow::anyhow!("failed to reserve MoE bucket entry: {e}")
+                                })?;
+                                bucket.push((ti, weights[k]));
+                            }
+                        }
+                    } else {
+                        for ti in 0..t_len {
+                            let (top_ids, weights, tk) = self
+                                .select_moe_topk(&rl_s[ti * ne..(ti + 1) * ne], &w.router_biases);
+                            for k in 0..tk {
+                                let bucket = &mut buckets[top_ids[k]];
+                                bucket.try_reserve(1).map_err(|e| {
+                                    anyhow::anyhow!("failed to reserve MoE bucket entry: {e}")
+                                })?;
+                                bucket.push((ti, weights[k]));
+                            }
+                        }
+                    }
+
+                    let mut hit_active: Vec<(usize, usize, usize)> = Vec::new();
+                    let mut miss_active: Vec<(usize, usize, usize)> = Vec::new();
+                    let mut misses: Vec<usize> = Vec::new();
+                    let mut tok_cursor = 0usize;
+                    tok_k_cursor.fill(0);
+                    {
+                        let st_u32 = slot_tok_m.as_u32_mut();
+                        let ts_u32 = tok_slots_m.as_u32_mut();
+                        let tw_f32 = tok_wts_m.as_f32_mut();
+                        for (eid, items) in buckets.iter().enumerate() {
+                            if items.is_empty() {
+                                continue;
+                            }
+                            let start_tok = tok_cursor;
+                            for &(ti, wt) in items {
+                                st_u32[tok_cursor] = ti as u32;
+                                let kk = tok_k_cursor[ti];
+                                ts_u32[ti * topk_moe + kk] = tok_cursor as u32;
+                                tw_f32[ti * topk_moe + kk] = wt;
+                                tok_k_cursor[ti] = kk + 1;
+                                tok_cursor += 1;
+                            }
+                            let entry = (eid, start_tok, items.len());
+                            if self.expert_store.is_cached(w.moe_idx, eid) {
+                                hit_active.push(entry);
+                            } else {
+                                misses.push(eid);
+                                miss_active.push(entry);
+                            }
+                        }
+                    }
+
+                    let mut hit_blobs =
+                        memory::try_vec_with_capacity(hit_active.len(), "Metal prefill hit blobs")?;
+                    if use_scan_resist && !hit_active.is_empty() {
+                        let hit_counts: Vec<(usize, usize)> =
+                            hit_active.iter().map(|&(eid, _, cnt)| (eid, cnt)).collect();
+                        self.expert_store
+                            .record_prefill_hits(w.moe_idx, &hit_counts);
+                    }
+                    for &(eid, start_tok, cnt) in &hit_active {
+                        let ew = self.expert_store.get_expert(w.moe_idx, eid)?;
+                        if let Some(blob) = ew.blob() {
+                            hit_blobs.push((std::sync::Arc::clone(blob), start_tok, cnt));
+                        }
+                    }
+
+                    miss_active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+                    let wave_vecs: Vec<Vec<(usize, usize, usize)>> =
+                        if use_scan_resist && !miss_active.is_empty() {
+                            let mut wv = Vec::new();
+                            let n0 = wave0_sz.min(miss_active.len());
+                            wv.push(miss_active[..n0].to_vec());
+                            for c in miss_active[n0..].chunks(pre_wave_sz) {
+                                wv.push(c.to_vec());
+                            }
+                            wv
+                        } else {
+                            Vec::new()
+                        };
+
+                    dt_moe_sh += t_ms.elapsed().as_secs_f64() * 1000.0;
+                    pre_routed = Some(PreRoutedBatch {
+                        total_slots: tok_cursor,
+                        hit_blobs,
+                        miss_active,
+                        misses,
+                        wave_vecs,
+                    });
+                    unsafe {
+                        mist_mtl_begin_batch();
+                        batch_open = true;
+                    }
+                }
+            }
+
+            if pre_routed.is_none() {
+                unsafe {
+                    if !batch_open {
+                        mist_mtl_begin_batch();
+                        batch_open = true;
+                    }
                     mist_mtl_enc_wide_read_batch(
                         streams_m.raw(),
-                        w.m_shortcut_pre_norm.as_ref().unwrap().raw(),
-                        shortcut_m.raw(),
+                        block.m_attn_norm.as_ref().unwrap().raw(),
+                        cur_m.raw(),
                         std::ptr::null_mut(),
-                        w.shortcut_read[0],
-                        w.shortcut_read[1],
-                        w.shortcut_read[2],
+                        block.attn_conn.read[0],
+                        block.attn_conn.read[1],
+                        block.attn_conn.read[2],
                         eps,
                         dim_u32,
                         0,
                         t_u32,
                     );
+                    if let FfnWeights::Moe { w, .. } = &block.ffn {
+                        mist_mtl_enc_wide_read_batch(
+                            streams_m.raw(),
+                            w.m_shortcut_pre_norm.as_ref().unwrap().raw(),
+                            shortcut_m.raw(),
+                            std::ptr::null_mut(),
+                            w.shortcut_read[0],
+                            w.shortcut_read[1],
+                            w.shortcut_read[2],
+                            eps,
+                            dim_u32,
+                            0,
+                            t_u32,
+                        );
+                    }
                 }
             }
+
+            // Spawn background NVMe fetch for Wave 0 (or non-scan-resist misses) RIGHT NOW so it
+            // overlaps concurrently with the ENTIRE GDP/DSA mixer + shared_expert + cached hits!
+            let pre_moe_idx = match &block.ffn {
+                FfnWeights::Moe { w, .. } => Some(w.moe_idx),
+                _ => None,
+            };
+            std::thread::scope(|bg_scope| -> Result<()> {
+                let bg_wave0 = if let (Some(pr), Some(moe_idx)) = (&pre_routed, pre_moe_idx) {
+                    if use_scan_resist && !pr.wave_vecs.is_empty() {
+                        let req0: Vec<(usize, usize)> = pr.wave_vecs[0]
+                            .iter()
+                            .map(|&(eid, _, cnt)| (eid, cnt))
+                            .collect();
+                        Some(bg_scope.spawn(move || {
+                            let tw = Instant::now();
+                            let blobs = self
+                                .expert_store
+                                .fetch_prefill_misses_scan_resistant(moe_idx, &req0)
+                                .unwrap_or_default();
+                            (Some(blobs), tw.elapsed().as_secs_f64() * 1000.0)
+                        }))
+                    } else if !use_scan_resist && !pr.misses.is_empty() {
+                        let miss_ids = pr.misses.clone();
+                        Some(bg_scope.spawn(move || {
+                            let tw = Instant::now();
+                            self.expert_store.prefetch_experts(moe_idx, &miss_ids);
+                            (None, tw.elapsed().as_secs_f64() * 1000.0)
+                        }))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
             // 2. Mixer: 100% On-GPU Metal GDP (w_fused + conv1d + register-resident GDP + wo + wide_write)
             //    OR Metal Batched DSA! (Aliased onto idle FFN arena buffers: zero extra RAM!)
@@ -766,10 +1006,11 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             // 3. FFN: Dense or Token-Grouped Concurrent Metal MXFP4 Shortcut MoE!
             match &block.ffn {
                 FfnWeights::None => {
-                    if batch_open {
+                    if batch_open && prof_pf {
                         unsafe {
                             mist_mtl_commit_and_wait();
                         }
+                        batch_open = false;
                     }
                 }
                 FfnWeights::Dense {
@@ -780,6 +1021,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     unsafe {
                         if !batch_open {
                             mist_mtl_begin_batch();
+                            batch_open = true;
                         }
                         mist_mtl_enc_wide_read_batch(
                             streams_m.raw(),
@@ -828,15 +1070,117 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             dim_u32,
                             t_u32,
                         );
-                        mist_mtl_commit_and_wait();
+                        if prof_pf {
+                            mist_mtl_commit_and_wait();
+                            batch_open = false;
+                        }
                     }
                     dt_dense += t_df.elapsed().as_secs_f64() * 1000.0;
                 }
                 FfnWeights::Moe {
                     conn, m_norm, w, ..
                 } => {
-                    // Step 1: Wide-read FFN input + gate + down_proj on Metal GPU -> commit to read router logits!
-                    let t_ms = Instant::now();
+                    // Fallback post-mixer routing ONLY when out_gdp_snaps was requested
+                    let mut pr = if let Some(pr) = pre_routed.take() {
+                        pr
+                    } else {
+                        let t_ms = Instant::now();
+                        unsafe {
+                            if !batch_open {
+                                mist_mtl_begin_batch();
+                            }
+                            mist_mtl_enc_bf16_gemm(
+                                w.gate.mtl().unwrap().raw(),
+                                shortcut_m.raw(),
+                                rlogits_m.raw(),
+                                ne as u32,
+                                dim_u32,
+                                t_u32,
+                            );
+                            mist_mtl_commit_and_wait();
+                            batch_open = false;
+                        }
+                        for b in &mut buckets {
+                            b.clear();
+                        }
+                        let rl_s = rlogits_m.as_f32();
+                        for ti in 0..t_len {
+                            let (top_ids, weights, tk) = self
+                                .select_moe_topk(&rl_s[ti * ne..(ti + 1) * ne], &w.router_biases);
+                            for k in 0..tk {
+                                let bucket = &mut buckets[top_ids[k]];
+                                bucket.try_reserve(1).map_err(|e| {
+                                    anyhow::anyhow!("failed to reserve MoE bucket entry: {e}")
+                                })?;
+                                bucket.push((ti, weights[k]));
+                            }
+                        }
+                        let mut hit_active = Vec::new();
+                        let mut miss_active = Vec::new();
+                        let mut misses = Vec::new();
+                        let mut tok_cursor = 0usize;
+                        tok_k_cursor.fill(0);
+                        {
+                            let st_u32 = slot_tok_m.as_u32_mut();
+                            let ts_u32 = tok_slots_m.as_u32_mut();
+                            let tw_f32 = tok_wts_m.as_f32_mut();
+                            for (eid, items) in buckets.iter().enumerate() {
+                                if items.is_empty() {
+                                    continue;
+                                }
+                                let start_tok = tok_cursor;
+                                for &(ti, wt) in items {
+                                    st_u32[tok_cursor] = ti as u32;
+                                    let kk = tok_k_cursor[ti];
+                                    ts_u32[ti * topk_moe + kk] = tok_cursor as u32;
+                                    tw_f32[ti * topk_moe + kk] = wt;
+                                    tok_k_cursor[ti] = kk + 1;
+                                    tok_cursor += 1;
+                                }
+                                let entry = (eid, start_tok, items.len());
+                                if self.expert_store.is_cached(w.moe_idx, eid) {
+                                    hit_active.push(entry);
+                                } else {
+                                    misses.push(eid);
+                                    miss_active.push(entry);
+                                }
+                            }
+                        }
+                        let mut hit_blobs = memory::try_vec_with_capacity(
+                            hit_active.len(),
+                            "Metal prefill hit blobs",
+                        )?;
+                        for &(eid, start_tok, cnt) in &hit_active {
+                            let ew = self.expert_store.get_expert(w.moe_idx, eid)?;
+                            if let Some(blob) = ew.blob() {
+                                hit_blobs.push((std::sync::Arc::clone(blob), start_tok, cnt));
+                            }
+                        }
+                        miss_active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+                        let wave_vecs = if use_scan_resist && !miss_active.is_empty() {
+                            let mut wv = Vec::new();
+                            let n0 = wave0_sz.min(miss_active.len());
+                            wv.push(miss_active[..n0].to_vec());
+                            for c in miss_active[n0..].chunks(pre_wave_sz) {
+                                wv.push(c.to_vec());
+                            }
+                            wv
+                        } else {
+                            Vec::new()
+                        };
+                        dt_moe_sh += t_ms.elapsed().as_secs_f64() * 1000.0;
+                        PreRoutedBatch {
+                            total_slots: tok_cursor,
+                            hit_blobs,
+                            miss_active,
+                            misses,
+                            wave_vecs,
+                        }
+                    };
+
+                    // PHASE A (TRUE GPU + NVMe OVERLAP): Encode FFN wide_read + down_proj + GPU
+                    // moe_gather + shared_expert + ALL cached hit experts right onto the active
+                    // Mixer command buffer, then flush async while background Wave 0 finishes!
                     unsafe {
                         if !batch_open {
                             mist_mtl_begin_batch();
@@ -855,14 +1199,6 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             t_u32,
                         );
                         mist_mtl_enc_bf16_gemm(
-                            w.gate.mtl().unwrap().raw(),
-                            shortcut_m.raw(),
-                            rlogits_m.raw(),
-                            ne as u32,
-                            dim_u32,
-                            t_u32,
-                        );
-                        mist_mtl_enc_bf16_gemm(
                             w.down_proj.mtl().unwrap().raw(),
                             shortcut_m.raw(),
                             lat_in_m.raw(),
@@ -870,80 +1206,13 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             dim_u32,
                             t_u32,
                         );
-                        mist_mtl_commit_and_wait();
-                    }
-                    dt_moe_sh += t_ms.elapsed().as_secs_f64() * 1000.0;
-
-                    // Bucket tokens by expert_id (`0..512`) and split active into RAM hits vs NVMe misses!
-                    for b in &mut buckets {
-                        b.clear();
-                    }
-                    let rl_s = rlogits_m.as_f32();
-                    for ti in 0..t_len {
-                        let (top_ids, weights, tk) =
-                            self.select_moe_topk(&rl_s[ti * ne..(ti + 1) * ne], &w.router_biases);
-                        for k in 0..tk {
-                            let bucket = &mut buckets[top_ids[k]];
-                            bucket.try_reserve(1).map_err(|e| {
-                                anyhow::anyhow!("failed to reserve MoE bucket entry: {e}")
-                            })?;
-                            bucket.push((ti, weights[k]));
-                        }
-                    }
-
-                    let mut active: Vec<(usize, usize, usize)> = Vec::new(); // (eid, offset_tok, count)
-                    let mut hit_active: Vec<(usize, usize, usize)> = Vec::new();
-                    let mut miss_active: Vec<(usize, usize, usize)> = Vec::new();
-                    let mut misses: Vec<usize> = Vec::new();
-                    let mut tok_cursor = 0usize;
-                    {
-                        let li_s = lat_in_m.as_f32();
-                        let xp_s = x_pack_m.as_f32_mut();
-                        for (eid, items) in buckets.iter().enumerate() {
-                            if items.is_empty() {
-                                continue;
-                            }
-                            let start_tok = tok_cursor;
-                            for &(ti, _) in items {
-                                xp_s[tok_cursor * lat..(tok_cursor + 1) * lat]
-                                    .copy_from_slice(&li_s[ti * lat..(ti + 1) * lat]);
-                                tok_cursor += 1;
-                            }
-                            let entry = (eid, start_tok, items.len());
-                            active.push(entry);
-                            if self.expert_store.is_cached(w.moe_idx, eid) {
-                                hit_active.push(entry);
-                            } else {
-                                misses.push(eid);
-                                miss_active.push(entry);
-                            }
-                        }
-                    }
-
-                    // Pin all cached (hit) experts BEFORE launching async Phase A GPU work
-                    // (Arc<ExpertBlob> keeps their MtlBufs pinned even if Phase B evicts them!).
-                    let mut hit_blobs =
-                        memory::try_vec_with_capacity(hit_active.len(), "Metal prefill hit blobs")?;
-                    let use_scan_resist =
-                        t_len >= 16 && std::env::var("MIST_NO_SCAN_RESIST").is_err();
-                    if use_scan_resist && !hit_active.is_empty() {
-                        let hit_counts: Vec<(usize, usize)> =
-                            hit_active.iter().map(|&(eid, _, cnt)| (eid, cnt)).collect();
-                        self.expert_store
-                            .record_prefill_hits(w.moe_idx, &hit_counts);
-                    }
-                    for &(eid, start_tok, cnt) in &hit_active {
-                        let ew = self.expert_store.get_expert(w.moe_idx, eid)?;
-                        if let Some(blob) = ew.blob() {
-                            hit_blobs.push((std::sync::Arc::clone(blob), start_tok, cnt));
-                        }
-                    }
-
-                    // PHASE A (TRUE GPU + NVMe OVERLAP): Launch shared_expert + ALL cached hit experts
-                    // asynchronously on Metal GPU RIGHT NOW while CPU reads cold misses from NVMe!
-                    let t_pf = Instant::now();
-                    unsafe {
-                        mist_mtl_begin_batch();
+                        mist_mtl_enc_moe_gather(
+                            lat_in_m.raw(),
+                            slot_tok_m.raw(),
+                            x_pack_m.raw(),
+                            lat as u32,
+                            pr.total_slots as u32,
+                        );
                         mist_mtl_enc_bf16_gemm(
                             w.shared_w1.mtl().unwrap().raw(),
                             cur_m.raw(),
@@ -961,9 +1230,9 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             eh as u32,
                             t_len as u32,
                         );
-                        if !hit_blobs.is_empty() {
+                        if !pr.hit_blobs.is_empty() {
                             mist_mtl_begin_concurrent();
-                            for (blob, start_tok, cnt) in &hit_blobs {
+                            for (blob, start_tok, cnt) in &pr.hit_blobs {
                                 let ok1 = blob.encode_metal_gemm_batch(
                                     true,
                                     &x_pack_m,
@@ -978,7 +1247,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 debug_assert!(ok1);
                             }
                             mist_mtl_concurrent_barrier();
-                            for (blob, start_tok, cnt) in &hit_blobs {
+                            for (blob, start_tok, cnt) in &pr.hit_blobs {
                                 let ok2 = blob.encode_metal_gemm_batch(
                                     false,
                                     &hid_pack_m,
@@ -996,23 +1265,27 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         }
                     }
 
-                    if !misses.is_empty() {
-                        // Commit Phase A non-blocking -> GPU crunches shared + hits DURING NVMe pread!
+                    if !pr.misses.is_empty() {
+                        // Submit Mixer + Shared + Hits non-blocking BEFORE joining background Wave 0!
+                        // Note: mist_mtl_flush_async() commits current CB and opens a fresh CB+encoder!
                         unsafe {
                             mist_mtl_flush_async();
                         }
+                        let mut wave0_blobs_pre: Option<
+                            Vec<std::sync::Arc<crate::weights::ExpertBlob>>,
+                        > = None;
+                        let used_bg = bg_wave0.is_some();
+                        if let Some(h) = bg_wave0 {
+                            let t_wait0 = Instant::now();
+                            let (blobs_opt, _bg_ms) = h.join().unwrap_or((None, 0.0));
+                            dt_moe_pf += t_wait0.elapsed().as_secs_f64() * 1000.0;
+                            wave0_blobs_pre = blobs_opt;
+                        }
                         if use_scan_resist {
-                            // sort hot experts first, stream in Wave-64
-                            // micro-batches with a double-buffered NVMe/GPU pipeline: submit wave i
-                            // asynchronously while a scoped helper thread fetches wave i+1!
-                            miss_active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-                            const WAVE: usize = 64;
-                            let wave_vecs: Vec<Vec<(usize, usize, usize)>> =
-                                miss_active.chunks(WAVE).map(|c| c.to_vec()).collect();
-                            let n_waves = wave_vecs.len();
+                            let n_waves = pr.wave_vecs.len();
                             let fetch_one =
                                 |wi: usize| -> Vec<std::sync::Arc<crate::weights::ExpertBlob>> {
-                                    let req: Vec<(usize, usize)> = wave_vecs[wi]
+                                    let req: Vec<(usize, usize)> = pr.wave_vecs[wi]
                                         .iter()
                                         .map(|&(eid, _, cnt)| (eid, cnt))
                                         .collect();
@@ -1020,11 +1293,29 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                         .fetch_prefill_misses_scan_resistant(w.moe_idx, &req)
                                         .unwrap_or_default()
                                 };
-                            let t_w0 = Instant::now();
-                            let mut wave_blobs = fetch_one(0);
-                            dt_moe_pf += t_w0.elapsed().as_secs_f64() * 1000.0;
+                            let mut wave_blobs = if let Some(b0) = wave0_blobs_pre.take() {
+                                b0
+                            } else {
+                                let t_w0 = Instant::now();
+                                let b0 = fetch_one(0);
+                                dt_moe_pf += t_w0.elapsed().as_secs_f64() * 1000.0;
+                                b0
+                            };
 
-                            for (wi, wave_vec) in wave_vecs.iter().enumerate() {
+                            // Prepare optional 100% lossless next-layer lookahead router logits on
+                            // the penultimate wave so NVMe prefetch of block `bi+1` overlaps the
+                            // FINAL wave's GPU compute without ever altering any routing decision!
+                            let next_moe = if use_lookahead && n_waves >= 2 {
+                                self.blocks.get(bi + 1).and_then(|nb| match &nb.ffn {
+                                    FfnWeights::Moe { w: nw, .. } => Some(nw),
+                                    _ => None,
+                                })
+                            } else {
+                                None
+                            };
+                            let mut next_pred_misses: Vec<(usize, usize)> = Vec::new();
+
+                            for (wi, wave_vec) in pr.wave_vecs.iter().enumerate() {
                                 let t_mx = Instant::now();
                                 unsafe {
                                     if wi > 0 {
@@ -1065,12 +1356,36 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                         debug_assert!(ok2);
                                     }
                                     mist_mtl_end_concurrent();
-                                    // Submit current wave non-blocking (ordered after Phase A on queue)
+                                    if wi + 2 == n_waves {
+                                        if let (Some(nw), Some(ref lc), Some(ref lr)) =
+                                            (next_moe, &look_cur_m, &look_rlog_m)
+                                        {
+                                            mist_mtl_enc_wide_read_batch(
+                                                streams_m.raw(),
+                                                nw.m_shortcut_pre_norm.as_ref().unwrap().raw(),
+                                                lc.raw(),
+                                                std::ptr::null_mut(),
+                                                nw.shortcut_read[0],
+                                                nw.shortcut_read[1],
+                                                nw.shortcut_read[2],
+                                                eps,
+                                                dim_u32,
+                                                0,
+                                                look_t as u32,
+                                            );
+                                            mist_mtl_enc_bf16_gemm(
+                                                nw.gate.mtl().unwrap().raw(),
+                                                lc.raw(),
+                                                lr.raw(),
+                                                ne as u32,
+                                                dim_u32,
+                                                look_t as u32,
+                                            );
+                                        }
+                                    }
                                     mist_mtl_flush_async();
                                 }
                                 let next = if wi + 1 < n_waves {
-                                    // Overlap: helper thread fetches wave wi+1 from NVMe while the
-                                    // main thread waits on GPU completion of wave wi (+ Phase A on wi=0).
                                     let (blobs, fetch_ms) = std::thread::scope(|scope| {
                                         let handle = scope.spawn(|| {
                                             let tw = Instant::now();
@@ -1082,16 +1397,64 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                         handle.join().unwrap_or_default()
                                     });
                                     dt_moe_pf += fetch_ms;
+                                    if wi + 2 == n_waves {
+                                        if let (Some(nw), Some(ref lr)) = (next_moe, &look_rlog_m) {
+                                            let mut pred_cnt = vec![0usize; ne];
+                                            let rls = lr.as_f32();
+                                            for ti in 0..look_t {
+                                                let (tids, _, tk) = self.select_moe_topk(
+                                                    &rls[ti * ne..(ti + 1) * ne],
+                                                    &nw.router_biases,
+                                                );
+                                                for &eid in &tids[..tk] {
+                                                    pred_cnt[eid] += 1;
+                                                }
+                                            }
+                                            let mut pm: Vec<(usize, usize)> = pred_cnt
+                                                .into_iter()
+                                                .enumerate()
+                                                .filter(|&(eid, c)| {
+                                                    c > 0
+                                                        && !self
+                                                            .expert_store
+                                                            .is_cached(nw.moe_idx, eid)
+                                                })
+                                                .collect();
+                                            pm.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+                                            pm.truncate(64);
+                                            next_pred_misses = pm;
+                                        }
+                                    }
                                     Some(blobs)
                                 } else {
-                                    unsafe {
-                                        mist_mtl_commit_and_wait();
+                                    if let (Some(nw), false) =
+                                        (next_moe, next_pred_misses.is_empty())
+                                    {
+                                        let pm = std::mem::take(&mut next_pred_misses);
+                                        let n_moe_idx = nw.moe_idx;
+                                        std::thread::scope(|scope| {
+                                            let handle = scope.spawn(move || {
+                                                let _ = self
+                                                    .expert_store
+                                                    .fetch_prefill_misses_scan_resistant(
+                                                        n_moe_idx, &pm,
+                                                    );
+                                            });
+                                            unsafe {
+                                                mist_mtl_commit_and_wait();
+                                            }
+                                            let _ = handle.join();
+                                        });
+                                    } else {
+                                        unsafe {
+                                            mist_mtl_commit_and_wait();
+                                        }
                                     }
                                     None
                                 };
                                 drop(wave_blobs);
                                 if wi == 0 {
-                                    hit_blobs.clear();
+                                    pr.hit_blobs.clear();
                                 }
                                 dt_moe_mx += t_mx.elapsed().as_secs_f64() * 1000.0;
                                 match next {
@@ -1100,15 +1463,18 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 }
                             }
                         } else {
-                            self.expert_store.prefetch_experts(w.moe_idx, &misses);
-                            dt_moe_pf += t_pf.elapsed().as_secs_f64() * 1000.0;
+                            if !used_bg {
+                                let t_pf = Instant::now();
+                                self.expert_store.prefetch_experts(w.moe_idx, &pr.misses);
+                                dt_moe_pf += t_pf.elapsed().as_secs_f64() * 1000.0;
+                            }
 
                             let t_mx = Instant::now();
                             let mut miss_blobs = memory::try_vec_with_capacity(
-                                miss_active.len(),
+                                pr.miss_active.len(),
                                 "Metal prefill miss blobs",
                             )?;
-                            for &(eid, start_tok, cnt) in &miss_active {
+                            for &(eid, start_tok, cnt) in &pr.miss_active {
                                 let ew = self.expert_store.get_expert(w.moe_idx, eid)?;
                                 if let Some(blob) = ew.blob() {
                                     miss_blobs.push((std::sync::Arc::clone(blob), start_tok, cnt));
@@ -1146,11 +1512,10 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     debug_assert!(ok2);
                                 }
                                 mist_mtl_end_concurrent();
-                                // Waits for BOTH Phase A (pending_cbs) AND Phase C (cur_cb)!
                                 mist_mtl_commit_and_wait();
                             }
                             drop(miss_blobs);
-                            drop(hit_blobs);
+                            drop(pr.hit_blobs);
                             dt_moe_mx += t_mx.elapsed().as_secs_f64() * 1000.0;
                         }
                     } else {
@@ -1158,35 +1523,33 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         unsafe {
                             mist_mtl_commit_and_wait();
                         }
-                        drop(hit_blobs);
+                        drop(pr.hit_blobs);
                         dt_moe_mx += t_mx.elapsed().as_secs_f64() * 1000.0;
                     }
 
-                    // Scatter-accumulate expert outputs + RMSNorm into lat_norm_m
+                    // 100% ON-GPU deterministic O(K) gather-accumulate + RMSNorm + up_proj + wide_write!
+                    // Reuses idle `x_pack_m` as `lat_acc` (0 extra RAM, 0 single-threaded CPU scatter!)
                     let t_up = Instant::now();
-                    lat_acc.fill(0.0);
-                    {
-                        let op_s = out_pack_m.as_f32();
-                        for &(eid, start_tok, _cnt) in &active {
-                            for (bi, &(ti, wt)) in buckets[eid].iter().enumerate() {
-                                let src = &op_s[(start_tok + bi) * lat..(start_tok + bi + 1) * lat];
-                                axpy_f32(&mut lat_acc[ti * lat..(ti + 1) * lat], src, wt);
-                            }
-                        }
-                        let ln_s = lat_norm_m.as_f32_mut();
-                        for ti in 0..t_len {
-                            rms_norm(
-                                &lat_acc[ti * lat..(ti + 1) * lat],
-                                &w.routed_norm,
-                                eps,
-                                &mut ln_s[ti * lat..(ti + 1) * lat],
-                            );
-                        }
-                    }
-
-                    // Up-projection + residual add + wide_write ON METAL GPU!
                     unsafe {
                         mist_mtl_begin_batch();
+                        batch_open = true;
+                        mist_mtl_enc_moe_gather_accum_topk(
+                            out_pack_m.raw(),
+                            tok_slots_m.raw(),
+                            tok_wts_m.raw(),
+                            x_pack_m.raw(),
+                            lat as u32,
+                            topk_moe as u32,
+                            t_u32,
+                        );
+                        mist_mtl_enc_rms_norm_batch(
+                            x_pack_m.raw(),
+                            w.m_routed_norm.as_ref().unwrap().raw(),
+                            lat_norm_m.raw(),
+                            eps,
+                            lat as u32,
+                            t_u32,
+                        );
                         mist_mtl_enc_bf16_gemm(
                             w.up_proj.mtl().unwrap().raw(),
                             lat_norm_m.raw(),
@@ -1213,10 +1576,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             dim_u32,
                             t_u32,
                         );
-                        mist_mtl_commit_and_wait();
+                        if prof_pf {
+                            mist_mtl_commit_and_wait();
+                            batch_open = false;
+                        }
                     }
                     dt_moe_up += t_up.elapsed().as_secs_f64() * 1000.0;
                 }
+            }
+            Ok(())
+            })?; // end bg_scope
+        }
+        if batch_open {
+            unsafe {
+                mist_mtl_commit_and_wait();
             }
         }
 

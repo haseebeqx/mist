@@ -533,6 +533,30 @@ extern "C" {
         total_slots: u32,
         t: u32,
     );
+    pub fn mist_mtl_enc_moe_gather_accum_topk(
+        exp_outs: *mut c_void,
+        tok_slots: *mut c_void,
+        tok_wts: *mut c_void,
+        dst: *mut c_void,
+        dim: u32,
+        topk: u32,
+        t: u32,
+    );
+    pub fn mist_mtl_enc_dsa_mqa_split_batch(
+        q: *mut c_void,
+        kv_pages: *mut c_void,
+        sel_idx: *mut c_void,
+        cold_kv: *mut c_void,
+        part_o: *mut c_void,
+        part_m: *mut c_void,
+        part_l: *mut c_void,
+        out: *mut c_void,
+        t: u32,
+        base_pos: u32,
+        topk: u32,
+        n_splits: u32,
+        is_bf16: u32,
+    );
     pub fn mist_mtl_enc_flash_lm_batch(
         w: *mut c_void,
         x: *mut c_void,

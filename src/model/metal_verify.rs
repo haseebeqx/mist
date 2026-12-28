@@ -454,7 +454,24 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
 
                     if base_pos + t_len <= topk_dsa {
                         unsafe {
-                            if is_bf16 {
+                            if base_pos + t_len >= 512 {
+                                let n_splits = (32 / t_len).clamp(8, 16) as u32;
+                                mist_mtl_enc_dsa_mqa_split_batch(
+                                    vsc.dsa_q.raw(),
+                                    dst.kv_page_table_raw(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    vsc.dsa_part_o.raw(),
+                                    vsc.dsa_part_m.raw(),
+                                    vsc.dsa_part_l.raw(),
+                                    vsc.dsa_attn.raw(),
+                                    t_len as u32,
+                                    base_pos as u32,
+                                    topk_dsa as u32,
+                                    n_splits,
+                                    u32::from(is_bf16),
+                                );
+                            } else if is_bf16 {
                                 mist_mtl_enc_dsa_mqa_batch_bf16(
                                     vsc.dsa_q.raw(),
                                     dst.kv_page_table_raw(),
@@ -543,20 +560,16 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 base_pos as u32,
                                 max_n_kv as u32,
                             );
-                            for ti in 0..t_len {
-                                let n_kv = base_pos + ti + 1;
-                                if n_kv > topk_dsa {
-                                    mist_mtl_enc_dsa_topk(
-                                        vsc.dsa_scores_b.raw(),
-                                        ti * max_n_kv * 4,
-                                        m.sc.dsa_topk_scratch.raw(),
-                                        vsc.dsa_sel.raw(),
-                                        ti * topk_dsa * 4,
-                                        n_kv as u32,
-                                        topk_dsa as u32,
-                                    );
-                                }
-                            }
+                            // Single-dispatch 100% bit-exact 3-pass radix Top-K for all T tokens!
+                            mist_mtl_enc_dsa_topk_batch_tg(
+                                vsc.dsa_scores_b.raw(),
+                                vsc.dsa_sel.raw(),
+                                0,
+                                t_len as u32,
+                                base_pos as u32,
+                                max_n_kv as u32,
+                                topk_dsa as u32,
+                            );
                             let cold_kv = if dst.has_spilled() {
                                 mist_mtl_commit_and_wait();
                                 let ptr = dst
@@ -570,29 +583,23 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             } else {
                                 std::ptr::null_mut()
                             };
-                            if is_bf16 {
-                                mist_mtl_enc_dsa_mqa_batch_bf16(
-                                    vsc.dsa_q.raw(),
-                                    dst.kv_page_table_raw(),
-                                    vsc.dsa_sel.raw(),
-                                    cold_kv,
-                                    vsc.dsa_attn.raw(),
-                                    t_len as u32,
-                                    base_pos as u32,
-                                    topk_dsa as u32,
-                                );
-                            } else {
-                                mist_mtl_enc_dsa_mqa_batch(
-                                    vsc.dsa_q.raw(),
-                                    dst.kv_page_table_raw(),
-                                    vsc.dsa_sel.raw(),
-                                    cold_kv,
-                                    vsc.dsa_attn.raw(),
-                                    t_len as u32,
-                                    base_pos as u32,
-                                    topk_dsa as u32,
-                                );
-                            }
+                            // Split-KV FlashDecoding across 16-32 threadgroups (saturates all 32 cores!)
+                            let n_splits = (32 / t_len).clamp(8, 16) as u32;
+                            mist_mtl_enc_dsa_mqa_split_batch(
+                                vsc.dsa_q.raw(),
+                                dst.kv_page_table_raw(),
+                                vsc.dsa_sel.raw(),
+                                cold_kv,
+                                vsc.dsa_part_o.raw(),
+                                vsc.dsa_part_m.raw(),
+                                vsc.dsa_part_l.raw(),
+                                vsc.dsa_attn.raw(),
+                                t_len as u32,
+                                base_pos as u32,
+                                topk_dsa as u32,
+                                n_splits,
+                                u32::from(is_bf16),
+                            );
                             mist_mtl_enc_bf16_gemm_off(
                                 w.wo.mtl().unwrap().raw(),
                                 vsc.dsa_attn.raw(),

@@ -46,6 +46,7 @@ struct CacheMeta {
     /// Exact bytes currently charged to `resident_bytes` for each key (prevents AsyncZstd3 drift!).
     charged_bytes: Vec<u64>,
     charged_scale_stored: Vec<u64>,
+    layer_resident: Vec<usize>,
     #[allow(dead_code)]
     n_layers: usize,
     num_experts: usize,
@@ -71,6 +72,7 @@ impl CacheMeta {
                 0u64,
                 "expert cache charged_scale_stored table",
             )?,
+            layer_resident: memory::try_vec(n_layers, 0usize, "expert cache layer_resident")?,
             n_layers,
             num_experts,
         })
@@ -118,17 +120,21 @@ impl CacheMeta {
         Some((best_pos, self.cached_keys[best_pos]))
     }
 
-    /// Pure frequency-weighted victim selection (no cyclic scan age penalty!) for scan-resistant prefill.
-    fn pick_victim_freq(&self, salt: usize) -> Option<(usize, usize, f32)> {
+    /// Pure frequency-weighted victim selection with fair per-layer cap for scan-resistant prefill.
+    /// Prefers evicting the lowest-frequency expert from over-represented layers (`layer_resident > fair_cap`)
+    /// so all MoE layers evenly retain their hottest experts across cold prefills and decode!
+    fn pick_victim_freq_fair(&self, salt: usize, fair_cap: usize) -> Option<(usize, usize, f32, bool)> {
         let n = self.cached_keys.len();
         if n == 0 {
             return None;
         }
-        let samples = 32.min(n);
+        let samples = 48.min(n);
         let step = (n / samples).max(1);
         let start = (self.tick as usize * 17 + salt) % n;
-        let mut best_pos = start;
-        let mut worst_score = f32::INFINITY;
+        let mut best_any_pos = start;
+        let mut worst_any_score = f32::INFINITY;
+        let mut best_over_pos: Option<usize> = None;
+        let mut worst_over_score = f32::INFINITY;
         for s in 0..samples {
             let pos = (start + s * step) % n;
             let k = self.cached_keys[pos];
@@ -139,17 +145,29 @@ impl CacheMeta {
                 1.0f32
             };
             let score = self.freq[k] * layer_w;
-            if score < worst_score {
-                worst_score = score;
-                best_pos = pos;
+            if self.layer_resident[layer] > fair_cap && score < worst_over_score {
+                worst_over_score = score;
+                best_over_pos = Some(pos);
+            }
+            if score < worst_any_score {
+                worst_any_score = score;
+                best_any_pos = pos;
             }
         }
-        Some((best_pos, self.cached_keys[best_pos], worst_score))
+        if let Some(pos) = best_over_pos {
+            Some((pos, self.cached_keys[pos], worst_over_score, true))
+        } else {
+            Some((best_any_pos, self.cached_keys[best_any_pos], worst_any_score, false))
+        }
     }
 
     fn remove_at(&mut self, pos: usize) -> usize {
         let key = self.cached_keys.swap_remove(pos);
         self.key_pos[key] = None;
+        let layer = key / self.num_experts;
+        if layer < self.layer_resident.len() {
+            self.layer_resident[layer] = self.layer_resident[layer].saturating_sub(1);
+        }
         if pos < self.cached_keys.len() {
             let moved = self.cached_keys[pos];
             self.key_pos[moved] = Some(pos);
@@ -941,6 +959,7 @@ impl<'a> LruExpertStore<'a> {
                 let pos = m.cached_keys.len();
                 m.cached_keys.push(key);
                 m.key_pos[key] = Some(pos);
+                m.layer_resident[moe_idx] += 1;
                 m.charged_bytes[key] = need;
                 m.charged_scale_stored[key] = scale_stored;
                 m.record_access(key);
@@ -998,6 +1017,7 @@ impl<'a> LruExpertStore<'a> {
             m.last_seen[key] = m.tick;
 
             if need <= m.budget_bytes {
+                let fair_cap = ((m.budget_bytes / need.max(1)) as usize / m.n_layers.max(1)).max(1);
                 let can_admit = if m.resident_bytes.saturating_add(need) <= m.budget_bytes {
                     true
                 } else {
@@ -1007,15 +1027,21 @@ impl<'a> LruExpertStore<'a> {
                         1.0f32
                     };
                     let cand_score = m.freq[key] * layer_w;
-                    if let Some((_, _, victim_score)) = m.pick_victim_freq(key) {
-                        cand_score > victim_score * 1.25
+                    if let Some((_, _, victim_score, victim_over_cap)) =
+                        m.pick_victim_freq_fair(key, fair_cap)
+                    {
+                        if m.layer_resident[moe_idx] < fair_cap && victim_over_cap {
+                            cand_score >= victim_score
+                        } else {
+                            cand_score > victim_score * 1.25
+                        }
                     } else {
                         false
                     }
                 };
                 if can_admit {
                     while m.resident_bytes.saturating_add(need) > m.budget_bytes {
-                        if let Some((pos, vk, _)) = m.pick_victim_freq(key) {
+                        if let Some((pos, vk, _, _)) = m.pick_victim_freq_fair(key, fair_cap) {
                             m.remove_at(pos);
                             let vl = vk / self.num_experts;
                             let ve = vk % self.num_experts;
@@ -1040,6 +1066,7 @@ impl<'a> LruExpertStore<'a> {
                     let pos = m.cached_keys.len();
                     m.cached_keys.push(key);
                     m.key_pos[key] = Some(pos);
+                    m.layer_resident[moe_idx] += 1;
                     m.charged_bytes[key] = need;
                     m.charged_scale_stored[key] = scale_stored;
                     m.resident_bytes += need;

@@ -585,6 +585,134 @@ kernel void dsa_mqa_merge_k(
     *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
 }
 
+// 10c-b. Batched Split-KV FlashDecoding Paged MQA Attention for MTP Verify (T=2..4, 16-32 TGs!)
+kernel void dsa_mqa_split_batch_k(
+    device const float         *Q        [[buffer(0)]], // [T, FC_DSA_Q_HEADS, 256]
+    device const MistKvPagePtr *kv_pages [[buffer(1)]], // [n_pages]
+    device const uint          *sel_idx  [[buffer(2)]], // [T, topk]
+    device float               *part_o   [[buffer(3)]], // [T, n_splits, FC_DSA_Q_HEADS, 256]
+    device float               *part_m   [[buffer(4)]], // [T, n_splits, FC_DSA_Q_HEADS]
+    device float               *part_l   [[buffer(5)]], // [T, n_splits, FC_DSA_Q_HEADS]
+    constant uint              &base_pos [[buffer(6)]],
+    constant uint              &topk     [[buffer(7)]],
+    constant uint              &n_splits [[buffer(8)]],
+    device const float         *cold_kv  [[buffer(9)]],
+    uint3 tgid     [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint sp = tgid.x;
+    uint ti = tgid.z;
+    uint n_kv = base_pos + ti + 1u;
+    bool use_sel = (n_kv > topk);
+    uint n_act = use_sel ? topk : n_kv;
+    uint chunk = (n_act + n_splits - 1u) / n_splits;
+    uint is = min(sp * chunk, n_act);
+    uint ie = min(is + chunk, n_act);
+    uint h = (FC_DSA_Q_HEADS == 16u) ? simd_id : (tgid.y * 16u + simd_id);
+    uint tid = simd_id * 32u + simd_lane;
+    float scale = rsqrt(256.0f);
+
+    device const uint *my_sel = sel_idx + (ulong)ti * topk;
+    device const float *qh = Q + ((ulong)ti * FC_DSA_Q_HEADS + h) * 256u;
+    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
+    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    threadgroup float4 sh_k[4][64];
+    threadgroup float4 sh_v[4][64];
+    uint lk = tid >> 7;
+    uint is_v = (tid >> 6) & 1u;
+    uint v4 = tid & 63u;
+
+    for (uint i0 = is; i0 < ie; i0 += 4u) {
+        uint cnt = min(4u, ie - i0);
+        if (lk < cnt) {
+            uint raw_t = use_sel ? my_sel[i0 + lk] : (i0 + lk);
+            device const float *src;
+            if (FC_HAS_COLD && (raw_t & 0x80000000u)) {
+                uint slot = raw_t & 0x7FFFFFFFu;
+                src = cold_kv + (ulong)slot * 512u + (is_v ? 256u : 0u);
+            } else {
+                device const float *pbase = kv_pages[raw_t >> 8].base;
+                uint tok = raw_t & 255u;
+                src = pbase + (is_v ? 65536u : 0u) + tok * 256u;
+            }
+            float4 val = *(device const float4 *)(src + v4 * 4u);
+            if (is_v == 0u) sh_k[lk][v4] = val; else sh_v[lk][v4] = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0; j < cnt; j++) {
+            float4 k0 = sh_k[j][simd_lane * 2u];
+            float4 k1 = sh_k[j][simd_lane * 2u + 1u];
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+
+            float4 v0 = sh_v[j][simd_lane * 2u];
+            float4 v1 = sh_v[j][simd_lane * 2u + 1u];
+            if (s > m) {
+                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
+                l = l * e_old + 1.0f;
+                m = s;
+                o0 = o0 * e_old + v0;
+                o1 = o1 * e_old + v1;
+            } else {
+                float e_new = exp(s - m);
+                l += e_new;
+                o0 = o0 + v0 * e_new;
+                o1 = o1 + v1 * e_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    ulong pidx = ((ulong)ti * n_splits + sp) * FC_DSA_Q_HEADS + h;
+    device float *oh = part_o + pidx * 256u;
+    *(device float4 *)(oh + simd_lane * 8)     = o0;
+    *(device float4 *)(oh + simd_lane * 8 + 4) = o1;
+    if (simd_lane == 0) {
+        part_m[pidx] = m;
+        part_l[pidx] = l;
+    }
+}
+
+kernel void dsa_mqa_merge_batch_k(
+    device const float *part_o   [[buffer(0)]],
+    device const float *part_m   [[buffer(1)]],
+    device const float *part_l   [[buffer(2)]],
+    device float       *out      [[buffer(3)]],
+    constant uint      &n_splits [[buffer(4)]],
+    uint3 tgid     [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint h = (FC_DSA_Q_HEADS == 16u) ? simd_id : (tgid.y * 16u + simd_id);
+    uint ti = tgid.z;
+    ulong base_sp = (ulong)ti * n_splits;
+    float m_all = -INFINITY;
+    for (uint sp = 0; sp < n_splits; sp++) {
+        m_all = max(m_all, part_m[(base_sp + sp) * FC_DSA_Q_HEADS + h]);
+    }
+    float l_all = 0.0f;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    for (uint sp = 0; sp < n_splits; sp++) {
+        ulong pidx = (base_sp + sp) * FC_DSA_Q_HEADS + h;
+        float lsp = part_l[pidx];
+        if (lsp > 0.0f) {
+            float wt = exp(part_m[pidx] - m_all);
+            l_all += lsp * wt;
+            device const float *ph = part_o + pidx * 256u;
+            o0 += *(device const float4 *)(ph + simd_lane * 8)     * wt;
+            o1 += *(device const float4 *)(ph + simd_lane * 8 + 4) * wt;
+        }
+    }
+    float inv_l = 1.0f / l_all;
+    device float *oh = out + ((ulong)ti * FC_DSA_Q_HEADS + h) * 256u;
+    *(device float4 *)(oh + simd_lane * 8)     = o0 * inv_l;
+    *(device float4 *)(oh + simd_lane * 8 + 4) = o1 * inv_l;
+}
+
 // 10d. Batched Causal Paged DSA MQA Attention for Metal Prefill (Exp 34 4-key vectorized, 6-buf fast path)
 kernel void dsa_mqa_batch_k(
     device const float         *Q        [[buffer(0)]], // [T, FC_DSA_Q_HEADS, 256]
@@ -906,6 +1034,98 @@ kernel void dsa_mqa_split_bf16_k(
     }
 }
 
+// 10h-b. BF16 K+V Batched Split-KV FlashDecoding Paged MQA for MTP Verify (T=2..4)
+kernel void dsa_mqa_split_batch_bf16_k(
+    device const float         *Q        [[buffer(0)]],
+    device const MistKvPagePtr *kv_pages [[buffer(1)]],
+    device const uint          *sel_idx  [[buffer(2)]],
+    device float               *part_o   [[buffer(3)]],
+    device float               *part_m   [[buffer(4)]],
+    device float               *part_l   [[buffer(5)]],
+    constant uint              &base_pos [[buffer(6)]],
+    constant uint              &topk     [[buffer(7)]],
+    constant uint              &n_splits [[buffer(8)]],
+    device const ushort        *cold_kv  [[buffer(9)]],
+    uint3 tgid     [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint sp = tgid.x;
+    uint ti = tgid.z;
+    uint n_kv = base_pos + ti + 1u;
+    bool use_sel = (n_kv > topk);
+    uint n_act = use_sel ? topk : n_kv;
+    uint chunk = (n_act + n_splits - 1u) / n_splits;
+    uint is = min(sp * chunk, n_act);
+    uint ie = min(is + chunk, n_act);
+    uint h = (FC_DSA_Q_HEADS == 16u) ? simd_id : (tgid.y * 16u + simd_id);
+    uint tid = simd_id * 32u + simd_lane;
+    float scale = rsqrt(256.0f);
+
+    device const uint *my_sel = sel_idx + (ulong)ti * topk;
+    device const float *qh = Q + ((ulong)ti * FC_DSA_Q_HEADS + h) * 256u;
+    float4 q0 = *(device const float4 *)(qh + simd_lane * 8);
+    float4 q1 = *(device const float4 *)(qh + simd_lane * 8 + 4);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    threadgroup ushort4 sh_k[4][64];
+    threadgroup ushort4 sh_v[4][64];
+    uint lk = tid >> 7;
+    uint is_v = (tid >> 6) & 1u;
+    uint v4 = tid & 63u;
+
+    for (uint i0 = is; i0 < ie; i0 += 4u) {
+        uint cnt = min(4u, ie - i0);
+        if (lk < cnt) {
+            uint raw_t = use_sel ? my_sel[i0 + lk] : (i0 + lk);
+            device const ushort *src;
+            if (FC_HAS_COLD && (raw_t & 0x80000000u)) {
+                uint slot = raw_t & 0x7FFFFFFFu;
+                src = cold_kv + (ulong)slot * 512u + (is_v ? 256u : 0u);
+            } else {
+                device const ushort *pbase = (device const ushort *)kv_pages[raw_t >> 8].base;
+                uint tok = raw_t & 255u;
+                src = pbase + (is_v ? 65536u : 0u) + tok * 256u;
+            }
+            ushort4 val = *(device const ushort4 *)(src + v4 * 4u);
+            if (is_v == 0u) sh_k[lk][v4] = val; else sh_v[lk][v4] = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0; j < cnt; j++) {
+            float4 k0 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u]) << 16u);
+            float4 k1 = as_type<float4>(uint4(sh_k[j][simd_lane * 2u + 1u]) << 16u);
+            float s = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+
+            float4 v0 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u]) << 16u);
+            float4 v1 = as_type<float4>(uint4(sh_v[j][simd_lane * 2u + 1u]) << 16u);
+            if (s > m) {
+                float e_old = (l == 0.0f) ? 0.0f : exp(m - s);
+                l = l * e_old + 1.0f;
+                m = s;
+                o0 = o0 * e_old + v0;
+                o1 = o1 * e_old + v1;
+            } else {
+                float e_new = exp(s - m);
+                l += e_new;
+                o0 = o0 + v0 * e_new;
+                o1 = o1 + v1 * e_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    ulong pidx = ((ulong)ti * n_splits + sp) * FC_DSA_Q_HEADS + h;
+    device float *oh = part_o + pidx * 256u;
+    *(device float4 *)(oh + simd_lane * 8)     = o0;
+    *(device float4 *)(oh + simd_lane * 8 + 4) = o1;
+    if (simd_lane == 0) {
+        part_m[pidx] = m;
+        part_l[pidx] = l;
+    }
+}
+
 // 10i. Experiment 35: BF16 K+V Batched Prefill Paged MQA (6-buffer fast path)
 kernel void dsa_mqa_batch_bf16_k(
     device const float         *Q        [[buffer(0)]],
@@ -1087,6 +1307,8 @@ kernel void dsa_indexer_score_k(
 }
 
 // 11b. Multi-Token Batched FC_DSA_IDX_HEADS-Head Paged Lightning Indexer Scoring (Exp 32: contiguous split ik_pages)
+// When T <= 4 (MTP verify), reads each idx_k vector ONCE from DRAM and scores all T queries
+// in registers (2-4x less DRAM traffic, 100% bit-exact IEEE-754 arithmetic!).
 kernel void dsa_indexer_score_batch_k(
     device const float         *idx_q    [[buffer(0)]], // [T, FC_DSA_IDX_HEADS, 128]
     device const float         *idx_w    [[buffer(1)]], // [T, FC_DSA_IDX_HEADS]
@@ -1094,21 +1316,43 @@ kernel void dsa_indexer_score_batch_k(
     device float               *scores   [[buffer(3)]], // [T, max_n_kv]
     constant uint              &base_pos [[buffer(4)]],
     constant uint              &max_n_kv [[buffer(5)]],
+    constant uint              &T        [[buffer(6)]],
     uint2 tgid     [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id   [[simdgroup_index_in_threadgroup]]
 ) {
     uint p = tgid.x * 4u + simd_id;
-    uint ti = tgid.y;
-    uint n_kv = base_pos + ti + 1u;
-    if (p >= n_kv) return;
+    if (p >= max_n_kv) return;
     device const float *pbase = ik_pages[p >> 8].base;
     uint tok = p & 255u;
     float4 kv = *(device const float4 *)(pbase + tok * 128u + simd_lane * 4u);
+    float ws = rsqrt(float(FC_DSA_IDX_HEADS * 128u));
+
+    if (T <= 4u) {
+        for (uint ti = 0u; ti < T; ti++) {
+            if (p <= base_pos + ti) {
+                device const float *qt = idx_q + (ulong)ti * (FC_DSA_IDX_HEADS * 128u);
+                device const float *wt = idx_w + (ulong)ti * FC_DSA_IDX_HEADS;
+                float total = 0.0f;
+                for (uint ih = 0; ih < FC_DSA_IDX_HEADS; ih++) {
+                    float4 qv = *(device const float4 *)(qt + ih * 128u + simd_lane * 4u);
+                    float d = max(0.0f, simd_sum(dot(qv, kv)));
+                    total += (wt[ih] * ws) * d;
+                }
+                if (simd_lane == 0u) {
+                    scores[(ulong)ti * max_n_kv + p] = total;
+                }
+            }
+        }
+        return;
+    }
+
+    uint ti = tgid.y;
+    uint n_kv = base_pos + ti + 1u;
+    if (p >= n_kv) return;
     device const float *qt = idx_q + (ulong)ti * (FC_DSA_IDX_HEADS * 128u);
     device const float *wt = idx_w + (ulong)ti * FC_DSA_IDX_HEADS;
     float total = 0.0f;
-    float ws = rsqrt(float(FC_DSA_IDX_HEADS * 128u));
     for (uint ih = 0; ih < FC_DSA_IDX_HEADS; ih++) {
         float4 qv = *(device const float4 *)(qt + ih * 128u + simd_lane * 4u);
         float d = max(0.0f, simd_sum(dot(qv, kv)));
@@ -3602,6 +3846,29 @@ kernel void moe_scatter_accum_k(
         }
     }
     dst[(ulong)ti * dim + d] = acc;
+}
+
+// 27b. O(K) Vectorized Deterministic Batched MoE Gather-Accumulate (any T up to 8192+, bit-exact order!)
+kernel void moe_gather_accum_topk_k(
+    device const float *exp_outs  [[buffer(0)]], // [total_slots, dim]
+    device const uint  *tok_slots [[buffer(1)]], // [T, topk]
+    device const float *tok_wts   [[buffer(2)]], // [T, topk]
+    device float       *dst       [[buffer(3)]], // [T, dim]
+    constant uint      &dim       [[buffer(4)]],
+    constant uint      &topk      [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x * 4u;
+    uint ti = gid.y;
+    if (d >= dim) return;
+    float4 acc = float4(0.0f);
+    ulong base = (ulong)ti * topk;
+    for (uint k = 0; k < topk; k++) {
+        uint slot = tok_slots[base + k];
+        float wt = tok_wts[base + k];
+        acc += wt * *(device const float4 *)(exp_outs + (ulong)slot * dim + d);
+    }
+    *(device float4 *)(dst + (ulong)ti * dim + d) = acc;
 }
 
 // 28. Batched Metal FlashSampling Greedy LM-Head (T <= 4 in 1 single pass over 1.50 GiB output.weight!)
