@@ -64,7 +64,7 @@ By default, `install.sh`:
 
 ```bash
 # Install a specific release tag
-MIST_VERSION=v0.2.0 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
+MIST_VERSION=v0.3.0 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
 
 # Install into a custom directory (e.g. /usr/local/bin)
 MIST_INSTALL_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
@@ -470,7 +470,7 @@ cargo clippy --release --all-targets -- -D warnings
 sh -n install.sh
 ```
 
-Tagging a release (e.g. `git tag v0.2.0 && git push origin v0.2.0`) triggers `.github/workflows/release.yml` on an Apple Silicon runner to run all tests, compile `aarch64-apple-darwin` (targeting macOS 13+ with weak-linked macOS 15/26 Metal APIs), package `mist-<tag>-aarch64-apple-darwin.tar.gz` + `.sha256`, and publish a GitHub Release consumed automatically by `install.sh`. See [CHANGELOG.md](CHANGELOG.md) for release history.
+Tagging a release (e.g. `git tag v0.3.0 && git push origin v0.3.0`) triggers `.github/workflows/release.yml` on an Apple Silicon runner to run all tests, compile `aarch64-apple-darwin` (targeting macOS 13+ with weak-linked macOS 15/26 Metal APIs), package `mist-<tag>-aarch64-apple-darwin.tar.gz` + `.sha256`, and publish a GitHub Release consumed automatically by `install.sh`. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 

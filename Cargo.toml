@@ -1,9 +1,9 @@
 [package]
 name = "mist"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
-description = "Lossless Rust + Direct Metal 3/4 inference engine and OpenAI-compatible HTTP server for official MXFP4 Mistral models on Apple Silicon"
+description = "Lossless Rust + Direct Metal 3/4 inference engine and OpenAI/Anthropic-compatible HTTP server for official MXFP4 Mistral models on Apple Silicon"
 repository = "https://github.com/haseebeqx/mist"
 readme = "README.md"
 keywords = ["llm", "inference", "metal", "mistral", "apple-silicon"]

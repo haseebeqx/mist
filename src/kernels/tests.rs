@@ -127,7 +127,11 @@ fn screened_lm_head_handles_large_i32_accumulators_and_exact_ties() {
     let cols = 4096usize;
     let mut bytes = Vec::with_capacity(rows * cols * 2);
     for r in 0..rows {
-        let v = if r == 10 || r == 20 { 1.0f32 } else { 0.9921875f32 };
+        let v = if r == 10 || r == 20 {
+            1.0f32
+        } else {
+            0.9921875f32
+        };
         let bits = bf16::from_f32(v).to_bits().to_le_bytes();
         for _ in 0..cols {
             bytes.extend_from_slice(&bits);

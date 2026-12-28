@@ -5,6 +5,25 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- **Anthropic Messages API compatibility & Claude Code support:** Added streaming SSE and non-streaming JSON `POST /v1/messages` (`system` string/blocks, extended `thinking` `enabled`/`adaptive`/`disabled`, `output_config` effort and JSON Schema, `tools`/`tool_choice`/`tool_use`/`tool_result`, multimodal base64 `image` blocks, `stop_sequences`, and prefix-cache `cache_read_input_tokens`) plus exact `POST /v1/messages/count_tokens`.
+- **Concurrent multi-session serving:** Iteration-level continuous batching scheduler with auto-calibrated `--max-sessions` (overrideable), zero-regression `B == 1` fast path with native MTP-3, unified `B >= 2` batched Metal decode, chunked radix-aligned prefill interleaved with active decode steps, single-flight shared-prefix coalescing via `HiState v3`, and strict `MemoryManager` admission control / idle slot release.
+- **Context-frontier benchmarking (`mist bench`):** Single-monotonic-state prefill/decode sweeps across `--frontiers` or `--1m`, O(1) GDP rollbacks, cold-start and multi-rep modes, `table`/`markdown`/`json` output, `--json-out` reports, and `--compare` baseline regression deltas.
+- **Lossless prefill overlap & routing optimizations:** Pre-mixer exact shortcut routing with adaptive Wave-256 mixer/NVMe overlap, speculative next-layer router lookahead prefetching (`MIST_NO_LOOKAHEAD=1` to disable), deterministic `O(K)` gather-accumulate, register-shared multi-token Lightning Indexer, Split-K batched FlashDecoding, and fair per-layer hot-expert retention.
+- **Editor/agent & client documentation:** Added `AGENTS.md` contributor guidance and Mistral Vibe configuration instructions.
+
+### Changed
+- **Strictly lossless F32 KV caches:** Removed the lossy `--kv-bf16` mode; all DSA `K+V` caches are now F32 across Metal, CPU, and `HiState v3` snapshots (legacy BF16 snapshots are rejected on load), with model-fingerprinted prefix caches.
+- **Bit-exact parity across execution paths:** Unified GPU `moe_router_topk_k`, exact router-rank MoE accumulation order, unified DSA Split-K / online softmax, and pinned batched BF16/MXFP4 decode kernels so single-session decode, MTP-3 verification, and concurrent batching match bit-for-bit.
+- **Zero-atomic deterministic GPU radix Top-K:** Eliminated atomic thread races in Top-K selection, normalized `-0.0`, and broke ties deterministically by lowest token index.
+- **LM-head screening & sampler defaults:** Promoted `ScreenedLmHead` accumulators and bounds to `f64` with a relative FP32 summation margin, deterministic lowest-ID greedy tie-breaking, and `min_p = 0.0` default with no hidden logit truncation when `min_p == 0.0`.
+
+### Fixed
+- Propagated prefill miss-scan errors instead of silently skipping experts; fixed `gdp_conv1d_batch_k` causal indexing at `s == 1`/`2`; synchronized `mtp_dsa` on interactive `TOK_EOS` turns; returned OCP MXFP4 `NaN` for `e8m0_to_f32(255)` on Metal; and implemented exact `vision_gelu_exact_k` when `projector_gelu_tanh_approximate == false`.
+- Removed confusing Python SDK instructions, fixed installer documentation typo, and applied repository-wide `cargo fmt` formatting plus `cargo doc` cleanup.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

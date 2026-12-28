@@ -1128,10 +1128,8 @@ impl MetalVerifyScratch {
                 .context("MTL verify hid_pack")?,
             out_pack: MtlBuf::alloc(total_routed * p.moe.expert_latent_dim * 4)
                 .context("MTL verify out_pack")?,
-            router_top_ids: MtlBuf::alloc(total_routed * 4)
-                .context("MTL verify router_top_ids")?,
-            router_top_wts: MtlBuf::alloc(total_routed * 4)
-                .context("MTL verify router_top_wts")?,
+            router_top_ids: MtlBuf::alloc(total_routed * 4).context("MTL verify router_top_ids")?,
+            router_top_wts: MtlBuf::alloc(total_routed * 4).context("MTL verify router_top_wts")?,
             slot_tok: MtlBuf::alloc(total_routed * 4).context("MTL verify slot_tok")?,
             tok_slots: MtlBuf::alloc(total_routed * 4).context("MTL verify tok_slots")?,
             tok_wts: MtlBuf::alloc(total_routed * 4).context("MTL verify tok_wts")?,

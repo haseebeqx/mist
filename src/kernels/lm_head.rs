@@ -80,10 +80,7 @@ impl ScreenedLmHead {
 
     pub fn byte_len(&self) -> u64 {
         (self.q8.len()
-            + (self.scale.len()
-                + self.err_l2.len()
-                + self.q_norm_l2.len()
-                + self.w_norm_l2.len())
+            + (self.scale.len() + self.err_l2.len() + self.q_norm_l2.len() + self.w_norm_l2.len())
                 * 4) as u64
     }
 
@@ -146,8 +143,7 @@ impl ScreenedLmHead {
                 // Promote `acc_i32` to f64 so `|acc_i32| > 2^24` loses zero mantissa bits!
                 let est = (acc_i32 as f64) * (self.scale[r] as f64) * x_sc_f64;
                 let cs = (self.err_l2[r] as f64) * x_l2 + (self.q_norm_l2[r] as f64) * x_err_l2;
-                let rad =
-                    cs + fp_rel * ((self.w_norm_l2[r] as f64) * x_l2 + cs) + 1e-4;
+                let rad = cs + fp_rel * ((self.w_norm_l2[r] as f64) * x_l2 + cs) + 1e-4;
                 unsafe {
                     *(lo_ptr as *mut f64).add(r) = est - rad;
                     *(hi_ptr as *mut f64).add(r) = est + rad;
