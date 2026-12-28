@@ -262,6 +262,12 @@ impl MetalDsaState {
         self.has_spilled
     }
 
+    /// Update the Tier-1 RAM `K+V` page cap dynamically (e.g. dividing the global KV RAM budget
+    /// across concurrent sessions so multi-session KV never exceeds `MIST_KV_RAM_BUDGET`).
+    pub fn set_max_ram_kv_pages(&mut self, max_pages: usize) {
+        self.max_ram_kv_pages = max_pages.max(self.init_pages).max(8);
+    }
+
     fn grow_page_tables(&mut self, min_pages: usize) -> Result<()> {
         if min_pages <= self.page_table_cap {
             return Ok(());
@@ -1232,6 +1238,282 @@ impl MetalVerifyScratch {
     }
 }
 
+/// Shared engine-owned Metal scratch arena for continuous batched decode (`B = 2..=max_batch`).
+/// Allocated lazily only when `B >= 2`, fully charged to `MemoryAccount::Backend`, and released
+/// immediately when dropped or reclaimed on idle/pressure (~16–41 MiB total, zero per-session bloat!).
+pub struct MetalBatchDecodeScratch {
+    pub max_batch: usize,
+    pub streams: MtlBuf,
+    pub cur: MtlBuf,
+    pub shortcut: MtlBuf,
+    pub update: MtlBuf,
+    pub pre_hidden: MtlBuf,
+    pub dense_h: MtlBuf,
+    pub rlogits: MtlBuf,
+    pub lat_in: MtlBuf,
+    pub lat_acc: MtlBuf,
+    pub lat_norm: MtlBuf,
+    pub routed_out: MtlBuf,
+    pub sh_h: MtlBuf,
+    pub sh_out: MtlBuf,
+    pub x_pack: MtlBuf,
+    pub hid_pack: MtlBuf,
+    pub out_pack: MtlBuf,
+    pub slot_tok: MtlBuf,
+    pub tok_slots: MtlBuf,
+    pub tok_wts: MtlBuf,
+    pub gdp_fused: MtlBuf,
+    pub gdp_q: MtlBuf,
+    pub gdp_k: MtlBuf,
+    pub gdp_v: MtlBuf,
+    pub gdp_out: MtlBuf,
+    pub dsa_q: MtlBuf,
+    pub dsa_ik_raw: MtlBuf,
+    pub dsa_attn: MtlBuf,
+    pub dsa_iq_in: MtlBuf,
+    pub dsa_iq: MtlBuf,
+    pub dsa_iw: MtlBuf,
+    pub dsa_scores: MtlBuf,
+    pub dsa_topk_scratch: MtlBuf,
+    pub dsa_sel: MtlBuf,
+    pub dsa_part_o: MtlBuf,
+    pub dsa_part_m: MtlBuf,
+    pub dsa_part_l: MtlBuf,
+    pub flash_blk_max: MtlBuf,
+    pub flash_blk_idx: MtlBuf,
+    pub logits_b: Option<MtlBuf>,
+    pub tok_k_cursor: Vec<usize>,
+    pub buckets: Vec<Vec<(usize, f32)>>,
+    charged_bytes: u64,
+}
+
+impl MetalBatchDecodeScratch {
+    pub fn new(p: &MistralParams, max_batch: usize) -> Result<Self> {
+        let max_batch = max_batch.clamp(2, 32);
+        let dim = p.dim;
+        let n_streams = p.num_streams();
+        let h = p.gdp.n_qk_heads;
+        let d = p.gdp.qk_head_dim;
+        let v = p.gdp.v_head_dim;
+        let r = p.gdp.num_householder;
+        let q_len = h * d;
+        let k_len = h * r * d;
+        let v_len = h * r * v;
+        let gdp_fused_rows = q_len + k_len + v_len + h * r + h + h * v;
+        let nh = p.n_heads;
+        let hd = p.head_dim;
+        let ih = p.dsa.n_heads;
+        let id = p.dsa.head_dim;
+        let topk_dsa = p.dsa.topk;
+        let ne = p.moe.num_experts;
+        let topk_moe = p.moe.num_experts_per_tok;
+        let lat = p.moe.expert_latent_dim;
+        let eh = p.moe.expert_hidden_dim;
+        let total_routed = max_batch * topk_moe;
+        let n_flash_tg = p.vocab_size.div_ceil(32);
+
+        let est_bytes = ((max_batch * n_streams * dim
+            + max_batch * dim * 6
+            + max_batch * p.hidden_dim
+            + max_batch * ne
+            + max_batch * lat * 3
+            + max_batch * eh
+            + total_routed * (lat * 2 + eh + 3)
+            + max_batch * (gdp_fused_rows + q_len + k_len + v_len + h * v)
+            + max_batch * (nh * hd * 2 + id + ih * id + ih + topk_dsa)
+            + 16384
+            + 12800
+            + 8 * nh * (hd + 2)
+            + max_batch * n_flash_tg * 2) as u64)
+            * 4;
+        memory::charge_global(
+            MemoryAccount::Backend,
+            est_bytes,
+            "Metal continuous-batch scratch",
+        )?;
+
+        let build = (|| -> Result<Self> {
+            let alloc = |bytes: usize, label: &str| -> Result<MtlBuf> {
+                MtlBuf::alloc(bytes)
+                    .with_context(|| format!("MTL batch-decode {label} alloc failed ({bytes} B)"))
+            };
+            let sc = Self {
+                max_batch,
+                streams: alloc(max_batch * n_streams * dim * 4, "streams")?,
+                cur: alloc(max_batch * dim * 4, "cur")?,
+                shortcut: alloc(max_batch * dim * 4, "shortcut")?,
+                update: alloc(max_batch * dim * 4, "update")?,
+                pre_hidden: alloc(max_batch * dim * 4, "pre_hidden")?,
+                dense_h: alloc(max_batch * p.hidden_dim * 4, "dense_h")?,
+                rlogits: alloc(max_batch * ne * 4, "rlogits")?,
+                lat_in: alloc(max_batch * lat * 4, "lat_in")?,
+                lat_acc: alloc(max_batch * lat * 4, "lat_acc")?,
+                lat_norm: alloc(max_batch * lat * 4, "lat_norm")?,
+                routed_out: alloc(max_batch * dim * 4, "routed_out")?,
+                sh_h: alloc(max_batch * eh * 4, "sh_h")?,
+                sh_out: alloc(max_batch * dim * 4, "sh_out")?,
+                x_pack: alloc(total_routed * lat * 4, "x_pack")?,
+                hid_pack: alloc(total_routed * eh * 4, "hid_pack")?,
+                out_pack: alloc(total_routed * lat * 4, "out_pack")?,
+                slot_tok: alloc(total_routed * 4, "slot_tok")?,
+                tok_slots: alloc(total_routed * 4, "tok_slots")?,
+                tok_wts: alloc(total_routed * 4, "tok_wts")?,
+                gdp_fused: alloc(max_batch * gdp_fused_rows * 4, "gdp_fused")?,
+                gdp_q: alloc(max_batch * q_len * 4, "gdp_q")?,
+                gdp_k: alloc(max_batch * k_len * 4, "gdp_k")?,
+                gdp_v: alloc(max_batch * v_len * 4, "gdp_v")?,
+                gdp_out: alloc(max_batch * (h * v) * 4, "gdp_out")?,
+                dsa_q: alloc(max_batch * nh * hd * 4, "dsa_q")?,
+                dsa_ik_raw: alloc(max_batch * id * 4, "dsa_ik_raw")?,
+                dsa_attn: alloc(max_batch * nh * hd * 4, "dsa_attn")?,
+                dsa_iq_in: alloc(max_batch * dim * 4, "dsa_iq_in")?,
+                dsa_iq: alloc(max_batch * ih * id * 4, "dsa_iq")?,
+                dsa_iw: alloc(max_batch * ih * 4, "dsa_iw")?,
+                dsa_scores: alloc(16384 * 4, "dsa_scores")?,
+                dsa_topk_scratch: alloc(12800 * 4, "dsa_topk_scratch")?,
+                dsa_sel: alloc(max_batch * topk_dsa * 4, "dsa_sel")?,
+                dsa_part_o: alloc(8 * nh * hd * 4, "dsa_part_o")?,
+                dsa_part_m: alloc(8 * nh * 4, "dsa_part_m")?,
+                dsa_part_l: alloc(8 * nh * 4, "dsa_part_l")?,
+                flash_blk_max: alloc(max_batch * n_flash_tg * 4, "flash_blk_max")?,
+                flash_blk_idx: alloc(max_batch * n_flash_tg * 4, "flash_blk_idx")?,
+                logits_b: None,
+                tok_k_cursor: memory::try_vec(max_batch, 0usize, "batch tok_k_cursor")?,
+                buckets: memory::try_vec(ne, Vec::new(), "batch MoE buckets")?,
+                charged_bytes: 0,
+            };
+            Ok(sc)
+        })();
+
+        match build {
+            Ok(mut sc) => {
+                let actual = sc.memory_bytes() as u64;
+                if actual > est_bytes {
+                    if let Err(e) = memory::charge_global(
+                        MemoryAccount::Backend,
+                        actual - est_bytes,
+                        "Metal continuous-batch scratch",
+                    ) {
+                        memory::release_global(MemoryAccount::Backend, est_bytes);
+                        return Err(e);
+                    }
+                } else if actual < est_bytes {
+                    memory::release_global(MemoryAccount::Backend, est_bytes - actual);
+                }
+                sc.charged_bytes = actual;
+                Ok(sc)
+            }
+            Err(e) => {
+                memory::release_global(MemoryAccount::Backend, est_bytes);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn ensure_dsa_scores(&mut self, need_bytes: usize) -> Result<()> {
+        if self.dsa_scores.byte_len() >= need_bytes {
+            return Ok(());
+        }
+        let step = 4096 * 4;
+        let alloc_bytes = need_bytes.div_ceil(step) * step;
+        memory::charge_global(
+            MemoryAccount::Backend,
+            alloc_bytes as u64,
+            "Metal batch dsa_scores growth",
+        )?;
+        let Some(buf) = MtlBuf::alloc(alloc_bytes) else {
+            memory::release_global(MemoryAccount::Backend, alloc_bytes as u64);
+            bail!("MTL batch dsa_scores alloc failed ({alloc_bytes} bytes)");
+        };
+        let old = self.dsa_scores.byte_len();
+        self.dsa_scores = buf;
+        memory::release_global(MemoryAccount::Backend, old as u64);
+        self.charged_bytes = self
+            .charged_bytes
+            .saturating_add(alloc_bytes as u64)
+            .saturating_sub(old as u64);
+        Ok(())
+    }
+
+    /// Lazily allocate `[n_rows, vocab_size]` logits buffer only when a concurrent batch contains
+    /// non-greedy (`temp > 0`) samplers; shrinks/keeps bounded by `max_batch`.
+    pub fn ensure_logits_buf(&mut self, n_rows: usize, vocab_size: usize) -> Result<&MtlBuf> {
+        let need = n_rows.max(1) * vocab_size * 4;
+        let cur = self.logits_b.as_ref().map_or(0, MtlBuf::byte_len);
+        if cur < need {
+            memory::charge_global(
+                MemoryAccount::Backend,
+                need as u64,
+                "Metal batch logits_b",
+            )?;
+            let Some(buf) = MtlBuf::alloc(need) else {
+                memory::release_global(MemoryAccount::Backend, need as u64);
+                bail!("MTL batch logits_b alloc failed ({need} bytes)");
+            };
+            self.logits_b = Some(buf);
+            if cur > 0 {
+                memory::release_global(MemoryAccount::Backend, cur as u64);
+            }
+            self.charged_bytes = self
+                .charged_bytes
+                .saturating_add(need as u64)
+                .saturating_sub(cur as u64);
+        }
+        Ok(self.logits_b.as_ref().expect("logits_b allocated above"))
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.streams.byte_len()
+            + self.cur.byte_len()
+            + self.shortcut.byte_len()
+            + self.update.byte_len()
+            + self.pre_hidden.byte_len()
+            + self.dense_h.byte_len()
+            + self.rlogits.byte_len()
+            + self.lat_in.byte_len()
+            + self.lat_acc.byte_len()
+            + self.lat_norm.byte_len()
+            + self.routed_out.byte_len()
+            + self.sh_h.byte_len()
+            + self.sh_out.byte_len()
+            + self.x_pack.byte_len()
+            + self.hid_pack.byte_len()
+            + self.out_pack.byte_len()
+            + self.slot_tok.byte_len()
+            + self.tok_slots.byte_len()
+            + self.tok_wts.byte_len()
+            + self.gdp_fused.byte_len()
+            + self.gdp_q.byte_len()
+            + self.gdp_k.byte_len()
+            + self.gdp_v.byte_len()
+            + self.gdp_out.byte_len()
+            + self.dsa_q.byte_len()
+            + self.dsa_ik_raw.byte_len()
+            + self.dsa_attn.byte_len()
+            + self.dsa_iq_in.byte_len()
+            + self.dsa_iq.byte_len()
+            + self.dsa_iw.byte_len()
+            + self.dsa_scores.byte_len()
+            + self.dsa_topk_scratch.byte_len()
+            + self.dsa_sel.byte_len()
+            + self.dsa_part_o.byte_len()
+            + self.dsa_part_m.byte_len()
+            + self.dsa_part_l.byte_len()
+            + self.flash_blk_max.byte_len()
+            + self.flash_blk_idx.byte_len()
+            + self.logits_b.as_ref().map_or(0, MtlBuf::byte_len)
+    }
+}
+
+impl Drop for MetalBatchDecodeScratch {
+    fn drop(&mut self) {
+        if self.charged_bytes > 0 {
+            memory::release_global(MemoryAccount::Backend, self.charged_bytes);
+            self.charged_bytes = 0;
+        }
+    }
+}
+
 pub struct MetalModelState {
     pub gdp: Vec<MetalGdpState>,
     pub dsa: Vec<MetalDsaState>,
@@ -1251,6 +1533,17 @@ impl MetalModelState {
         n_dsa: usize,
         reserve_tokens: usize,
         kv_bf16: bool,
+    ) -> Result<Self> {
+        Self::new_with_kv_cap(p, n_gdp, n_dsa, reserve_tokens, kv_bf16, None)
+    }
+
+    pub fn new_with_kv_cap(
+        p: &MistralParams,
+        n_gdp: usize,
+        n_dsa: usize,
+        reserve_tokens: usize,
+        kv_bf16: bool,
+        max_kv_pages_override: Option<usize>,
     ) -> Result<Self> {
         let dim = p.dim;
         let h = p.gdp.n_qk_heads;
@@ -1283,7 +1576,8 @@ impl MetalModelState {
                 ssm,
             });
         }
-        let max_kv_pages = resolve_kv_ram_pages_per_layer(n_dsa + 1, kv_bf16);
+        let max_kv_pages = max_kv_pages_override
+            .unwrap_or_else(|| resolve_kv_ram_pages_per_layer(n_dsa + 1, kv_bf16));
         let mut dsa = memory::try_vec_with_capacity(n_dsa, "Metal DSA layers")?;
         for _ in 0..n_dsa {
             dsa.push(MetalDsaState::new(

@@ -1,6 +1,6 @@
 //! Dedicated high-QoS engine worker thread: model loading, memory budget lifecycle and command loop.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use crate::weights::{
 
 use super::bench::execute_bench;
 use super::generate::execute_generate;
+use super::scheduler::{resolve_max_sessions, ConcurrentScheduler};
 use super::{
     derive_max_context, infer_model_id, EngineConfig, EngineReady, GenerateEvent, ModelInfo,
     WorkerCommand, FR_SPEC_VOCAB,
@@ -311,12 +312,19 @@ pub(super) fn run_engine_worker(
         cfg.kv_bf16,
         &memory_plan,
     );
+    let max_sessions = resolve_max_sessions(
+        cfg.max_sessions,
+        memory_plan.total_ram_bytes,
+        memory_plan.est_cached_experts,
+        memory_plan.total_experts,
+    );
     let info = ModelInfo {
         id: infer_model_id(&model_dir),
         model_dir: model_dir.display().to_string(),
         backend,
         vocab_size: tokenizer.vocab_size,
         max_context,
+        max_sessions,
         has_vision: model.params.vision_encoder.is_some(),
         has_mtp: model.mtp.is_some(),
         total_ram_bytes: memory_plan.total_ram_bytes,
@@ -331,20 +339,31 @@ pub(super) fn run_engine_worker(
 
     let worker_info = info.clone();
     let mut prefix_cache = HiStatePrefixCache::new(cfg.prefix_cache_dir);
-    let mut state = match model.new_state(2048, cfg.kv_bf16) {
+    let primary_state = match model.new_state(2048, cfg.kv_bf16) {
         Ok(s) => s,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
             return;
         }
     };
+    let active_sessions = Arc::new(AtomicUsize::new(0));
+    let queued_sessions = Arc::new(AtomicUsize::new(0));
+    let mut scheduler = ConcurrentScheduler::new(
+        primary_state,
+        max_sessions,
+        cfg.kv_bf16,
+        use_metal,
+        Arc::clone(&active_sessions),
+        Arc::clone(&queued_sessions),
+    );
     let mut session_started = false;
-    let mut next_request_id = 1u64;
     if ready_tx
         .send(Ok(EngineReady {
             info,
             tokenizer: Arc::clone(&tokenizer),
             vision_cfg: model.params.vision_encoder.clone(),
+            active_sessions,
+            queued_sessions,
         }))
         .is_err()
     {
@@ -357,32 +376,79 @@ pub(super) fn run_engine_worker(
         .unwrap_or(600);
     let mut last_activity = Instant::now();
     let mut idle_released = false;
+    let mut deferred_cmds: std::collections::VecDeque<WorkerCommand> =
+        std::collections::VecDeque::new();
+
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let cmd = match cmd_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(cmd) => cmd,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                // Background pressure guard even while idle, plus soft idle release of caches.
-                mem_mgr.enforce_pressure();
-                if idle_release_secs > 0
-                    && !idle_released
-                    && last_activity.elapsed() >= Duration::from_secs(idle_release_secs)
-                {
-                    let freed = mem_mgr.release_reclaimable_caches();
-                    idle_released = true;
-                    if std::env::var_os("MIST_MEM_LOG").is_some() {
-                        eprintln!("[mist-mem] idle release freed {freed} bytes");
+
+        // 1. Drain any immediately available commands when busy (non-blocking) or wait when idle.
+        if scheduler.has_active_or_pending() {
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(WorkerCommand::Shutdown) => {
+                        shutdown.store(true, Ordering::Release);
+                        break;
                     }
-                    mem_mgr.maybe_log("idle-release");
+                    Ok(WorkerCommand::Generate { req, tx }) if !req.use_session_state => {
+                        session_started = false;
+                        scheduler.enqueue(req, tx, &tokenizer);
+                    }
+                    Ok(other) => {
+                        deferred_cmds.push_back(other);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
                 }
-                continue;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            last_activity = Instant::now();
+            idle_released = false;
+            scheduler.step(
+                &model,
+                &store,
+                &tokenizer,
+                &mut prefix_cache,
+                &mem_mgr,
+                &shutdown,
+            );
+            continue;
+        }
+
+        // 2. Idle scheduler: handle any deferred exclusive commands first, else wait on `cmd_rx`.
+        let cmd = if let Some(c) = deferred_cmds.pop_front() {
+            c
+        } else {
+            match cmd_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(cmd) => cmd,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    mem_mgr.enforce_pressure();
+                    if idle_release_secs > 0
+                        && !idle_released
+                        && last_activity.elapsed() >= Duration::from_secs(idle_release_secs)
+                    {
+                        scheduler.release_idle_scratch();
+                        let freed = mem_mgr.release_reclaimable_caches();
+                        idle_released = true;
+                        if std::env::var_os("MIST_MEM_LOG").is_some() {
+                            eprintln!("[mist-mem] idle release freed {freed} bytes");
+                        }
+                        mem_mgr.maybe_log("idle-release");
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         };
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -392,7 +458,18 @@ pub(super) fn run_engine_worker(
         match cmd {
             WorkerCommand::Shutdown => break,
             WorkerCommand::ResetSession { reply } => {
-                state.reset();
+                scheduler.drain_all(
+                    &model,
+                    &store,
+                    &tokenizer,
+                    &mut prefix_cache,
+                    &mem_mgr,
+                    &shutdown,
+                );
+                if let Some(mut st) = scheduler.take_primary_state() {
+                    st.reset();
+                    scheduler.restore_primary_state(st);
+                }
                 session_started = false;
                 let _ = reply.send(());
             }
@@ -400,15 +477,27 @@ pub(super) fn run_engine_worker(
                 cfg: bench_cfg,
                 tx,
             } => {
+                scheduler.drain_all(
+                    &model,
+                    &store,
+                    &tokenizer,
+                    &mut prefix_cache,
+                    &mem_mgr,
+                    &shutdown,
+                );
+                let Some(mut state) = scheduler.take_primary_state() else {
+                    let _ = tx.send(BenchEvent::Error("engine primary state unavailable".into()));
+                    continue;
+                };
                 state.reset();
                 session_started = false;
                 mem_mgr.enforce_pressure();
-                let request_id = next_request_id;
-                next_request_id = next_request_id.wrapping_add(1).max(1);
+                let request_id = scheduler.alloc_request_id();
                 let claim = match mem_mgr.mark_claim(ClaimClass::InService, request_id) {
                     Ok(c) => c,
                     Err(err) => {
                         mem_mgr.maybe_log("bench-denied");
+                        scheduler.restore_primary_state(state);
                         let _ = tx.send(BenchEvent::Error(format!(
                             "memory reservation denied: {err:#}"
                         )));
@@ -428,6 +517,7 @@ pub(super) fn run_engine_worker(
                     &tx,
                     &shutdown,
                 );
+                scheduler.restore_primary_state(state);
                 if shutdown.load(Ordering::Acquire) {
                     drop(claim);
                     break;
@@ -444,20 +534,33 @@ pub(super) fn run_engine_worker(
                 drop(claim);
                 last_activity = Instant::now();
             }
+            WorkerCommand::Generate { req, tx } if !req.use_session_state => {
+                session_started = false;
+                scheduler.enqueue(req, tx, &tokenizer);
+            }
             WorkerCommand::Generate { req, tx } => {
-                if !req.use_session_state {
-                    state.reset();
-                    session_started = false;
-                }
-                // Proactively shed reclaimable cache RAM under macOS pressure, then mark an
-                // in-service claim for this request so diagnostics and budget enforcement see it.
+                // Interactive multi-turn (`use_session_state == true`): preserve primary `ModelState`.
+                scheduler.drain_all(
+                    &model,
+                    &store,
+                    &tokenizer,
+                    &mut prefix_cache,
+                    &mem_mgr,
+                    &shutdown,
+                );
+                let Some(mut state) = scheduler.take_primary_state() else {
+                    let _ = tx.send(GenerateEvent::Error(
+                        "engine primary state unavailable".into(),
+                    ));
+                    continue;
+                };
                 mem_mgr.enforce_pressure();
-                let request_id = next_request_id;
-                next_request_id = next_request_id.wrapping_add(1).max(1);
+                let request_id = scheduler.alloc_request_id();
                 let claim = match mem_mgr.mark_claim(ClaimClass::InService, request_id) {
                     Ok(c) => c,
                     Err(err) => {
                         mem_mgr.maybe_log("request-denied");
+                        scheduler.restore_primary_state(state);
                         let _ = tx.send(GenerateEvent::Error(format!(
                             "memory reservation denied: {err:#}"
                         )));
@@ -479,6 +582,7 @@ pub(super) fn run_engine_worker(
                     &tx,
                     &shutdown,
                 );
+                scheduler.restore_primary_state(state);
                 if shutdown.load(Ordering::Acquire) {
                     drop(claim);
                     break;

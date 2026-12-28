@@ -15,6 +15,7 @@ mod helpers;
 mod load;
 mod metal_batch;
 mod metal_decode;
+mod metal_multi;
 mod metal_verify;
 
 use std::time::Duration;
@@ -442,6 +443,31 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             reserve_tokens,
             kv_bf16,
             self.metal_enabled,
+        )
+    }
+
+    /// Allocate a lean concurrent session slot (`256`-token initial DSA KV page, KV RAM budget
+    /// divided across `kv_budget_divisor` concurrent sessions, zero MTP/verify scratch overhead).
+    pub fn new_concurrent_state(
+        &self,
+        kv_bf16: bool,
+        kv_budget_divisor: usize,
+    ) -> Result<ModelState> {
+        let base_cap =
+            crate::state::resolve_kv_ram_pages_per_layer(self.n_dsa + 1, kv_bf16);
+        let per_slot_cap = if base_cap == usize::MAX {
+            usize::MAX
+        } else {
+            (base_cap / kv_budget_divisor.max(1)).max(8)
+        };
+        ModelState::new_with_kv_cap(
+            &self.params,
+            self.n_gdp,
+            self.n_dsa,
+            crate::state::MetalDsaState::PAGE_TOKENS,
+            kv_bf16,
+            self.metal_enabled,
+            Some(per_slot_cap),
         )
     }
 

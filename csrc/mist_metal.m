@@ -1052,7 +1052,7 @@ void mist_mtl_enc_bf16_gemm(void *W, void *X, void *out, uint32_t M, uint32_t K,
         mist_enc_bytes(&K, 4, 4);
         mist_enc_bytes(&T, 4, 5);
         mist_enc_dispatch(MTLSizeMake((M + 63) / 64, (T + 63) / 64, 1), MTLSizeMake(256, 1, 1));
-    } else if (T >= 8 && g_eng->pso_bf16_gemm_sg) {
+    } else if (T >= 16 && g_eng->pso_bf16_gemm_sg) {
         mist_enc_begin(g_eng->pso_bf16_gemm_sg);
         mist_enc_buf(W,   0, 0);
         mist_enc_buf(X,   0, 1);
@@ -1654,7 +1654,7 @@ void mist_mtl_enc_bf16_gemm_off(void *W, void *X, size_t x_off, void *out, size_
         mist_enc_bytes(&K, 4, 4);
         mist_enc_bytes(&T, 4, 5);
         mist_enc_dispatch(MTLSizeMake((M + 63) / 64, (T + 63) / 64, 1), MTLSizeMake(256, 1, 1));
-    } else if (T >= 8 && g_eng->pso_bf16_gemm_sg) {
+    } else if (T >= 16 && g_eng->pso_bf16_gemm_sg) {
         mist_enc_begin(g_eng->pso_bf16_gemm_sg);
         mist_enc_buf(W,   0,       0);
         mist_enc_buf(X,   x_off,   1);
@@ -1959,4 +1959,109 @@ void mist_mtl_enc_vision_gelu_tanh(void *x, uint32_t n) {
     mist_enc_buf(x,    0, 0);
     mist_enc_bytes(&n, 4, 1);
     mist_enc_dispatch(MTLSizeMake((n + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+// ============================================================================
+// Offset-Aware Metal Encoder Wrappers for Continuous Batched Decode (B >= 2)
+// ============================================================================
+
+void mist_mtl_enc_gdp_recurrent_off(void *ssm, void *q_conv, size_t q_off, void *k_conv, size_t k_off,
+                                    void *v_conv, size_t v_off, void *beta_raw, size_t beta_off,
+                                    void *decay_raw, size_t decay_off, void *neg_exp_a, void *dt_bias,
+                                    void *gate_all, size_t gate_off, void *o_norm,
+                                    void *out_all, size_t out_off,
+                                    float eps, float lower_bnd) {
+    mist_enc_begin(g_eng->pso_gdp_recurrent);
+    mist_enc_buf(ssm,       0,         0);
+    mist_enc_buf(q_conv,    q_off,     1);
+    mist_enc_buf(k_conv,    k_off,     2);
+    mist_enc_buf(v_conv,    v_off,     3);
+    mist_enc_buf(beta_raw,  beta_off,  4);
+    mist_enc_buf(decay_raw, decay_off, 5);
+    mist_enc_buf(neg_exp_a, 0,         6);
+    mist_enc_buf(dt_bias,   0,         7);
+    mist_enc_buf(gate_all,  gate_off,  8);
+    mist_enc_buf(o_norm,    0,         9);
+    mist_enc_buf(out_all,   out_off,   10);
+    mist_enc_bytes(&eps,       4, 11);
+    mist_enc_bytes(&lower_bnd, 4, 12);
+    mist_enc_dispatch(MTLSizeMake(g_eng->gdp_heads, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_dsa_mqa_off(void *Q, size_t q_off, void *kv_pages,
+                              void *sel_idx, size_t sel_off, void *cold_kv,
+                              void *out, size_t out_off,
+                              uint32_t n_act, uint32_t use_sel, uint32_t is_bf16) {
+    id<MTLComputePipelineState> pso = is_bf16
+        ? g_eng->pso_dsa_mqa_bf16[use_sel != 0 ? 1 : 0][cold_kv != NULL ? 1 : 0]
+        : g_eng->pso_dsa_mqa[use_sel != 0 ? 1 : 0][cold_kv != NULL ? 1 : 0];
+    mist_enc_begin(pso);
+    mist_enc_buf(Q,        q_off,   0);
+    mist_enc_buf(kv_pages, 0,       1);
+    mist_enc_buf(sel_idx ? sel_idx : Q, sel_idx ? sel_off : 0, 2);
+    mist_enc_buf(out,      out_off, 3);
+    mist_enc_bytes(&n_act,   4, 4);
+    mist_enc_bytes(&use_sel, 4, 5);
+    mist_enc_buf(cold_kv ? cold_kv : Q, 0, 6);
+    mist_enc_dispatch(MTLSizeMake(1, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
+}
+
+void mist_mtl_enc_dsa_mqa_split_off(void *Q, size_t q_off, void *kv_pages,
+                                    void *sel_idx, size_t sel_off, void *cold_kv,
+                                    void *part_o, size_t part_o_off,
+                                    void *part_m, size_t part_m_off,
+                                    void *part_l, size_t part_l_off,
+                                    void *out, size_t out_off,
+                                    uint32_t n_act, uint32_t use_sel,
+                                    uint32_t n_splits, uint32_t is_bf16) {
+    id<MTLComputePipelineState> pso = is_bf16
+        ? g_eng->pso_dsa_mqa_split_bf16[use_sel != 0 ? 1 : 0][cold_kv != NULL ? 1 : 0]
+        : g_eng->pso_dsa_mqa_split[use_sel != 0 ? 1 : 0][cold_kv != NULL ? 1 : 0];
+    mist_enc_begin(pso);
+    mist_enc_buf(Q,        q_off,      0);
+    mist_enc_buf(kv_pages, 0,          1);
+    mist_enc_buf(sel_idx ? sel_idx : Q, sel_idx ? sel_off : 0, 2);
+    mist_enc_buf(part_o,   part_o_off, 3);
+    mist_enc_buf(part_m,   part_m_off, 4);
+    mist_enc_buf(part_l,   part_l_off, 5);
+    mist_enc_bytes(&n_act,    4, 6);
+    mist_enc_bytes(&use_sel,  4, 7);
+    mist_enc_bytes(&n_splits, 4, 8);
+    mist_enc_buf(cold_kv ? cold_kv : Q, 0, 9);
+    mist_enc_dispatch(MTLSizeMake(n_splits, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
+
+    mist_enc_begin(g_eng->pso_dsa_mqa_merge);
+    mist_enc_buf(part_o, part_o_off, 0);
+    mist_enc_buf(part_m, part_m_off, 1);
+    mist_enc_buf(part_l, part_l_off, 2);
+    mist_enc_buf(out,    out_off,    3);
+    mist_enc_bytes(&n_splits, 4, 4);
+    mist_enc_dispatch(MTLSizeMake(1, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
+}
+
+void mist_mtl_enc_dsa_indexer_off(void *idx_q, size_t iq_off, void *idx_w, size_t iw_off,
+                                  void *kv_pages, void *scores, size_t scores_off, uint32_t N_kv) {
+    mist_enc_begin(g_eng->pso_dsa_indexer);
+    mist_enc_buf(idx_q,    iq_off,     0);
+    mist_enc_buf(idx_w,    iw_off,     1);
+    mist_enc_buf(kv_pages, 0,          2);
+    mist_enc_buf(scores,   scores_off, 3);
+    mist_enc_bytes(&N_kv, 4, 4);
+    mist_enc_dispatch(MTLSizeMake((N_kv + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
+}
+
+void mist_mtl_enc_flash_lm_batch_off(void *W, void *X, size_t x_off,
+                                     void *blk_max, size_t blk_max_off,
+                                     void *blk_idx, size_t blk_idx_off,
+                                     uint32_t V, uint32_t K, uint32_t T) {
+    uint32_t ti = (T >= 1 && T <= 4) ? T : 0;
+    mist_enc_begin(g_eng->pso_flash_lm_batch[ti]);
+    mist_enc_buf(W,       0,           0);
+    mist_enc_buf(X,       x_off,       1);
+    mist_enc_buf(blk_max, blk_max_off, 2);
+    mist_enc_buf(blk_idx, blk_idx_off, 3);
+    mist_enc_bytes(&V, 4, 4);
+    mist_enc_bytes(&K, 4, 5);
+    mist_enc_bytes(&T, 4, 6);
+    mist_enc_dispatch(MTLSizeMake((V + 31) / 32, 1, 1), MTLSizeMake(128, 1, 1));
 }

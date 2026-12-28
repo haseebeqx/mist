@@ -90,6 +90,7 @@ impl BenchEngineArgs {
             prefix_cache_dir: None,
             force_cpu: self.cpu,
             kv_bf16: self.kv_bf16,
+            max_sessions: Some(1),
         })
     }
 }
@@ -138,6 +139,7 @@ impl EngineArgs {
             prefix_cache_dir,
             force_cpu: self.cpu,
             kv_bf16: self.kv_bf16,
+            max_sessions: None,
         })
     }
 }
@@ -167,6 +169,10 @@ enum Command {
         /// Bind port.
         #[arg(long, default_value_t = 8080)]
         port: u16,
+
+        /// Maximum concurrent active sessions (auto-calibrated by RAM & expert residency if omitted: 4 on Deep-NVMe/<=40G, 8 on 48-96G, 16 on 128G+).
+        #[arg(long)]
+        max_sessions: Option<usize>,
     },
 
     /// Run a one-shot prompt (supports text and `--image` multimodal inputs).
@@ -296,8 +302,14 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Serve { engine, host, port } => {
-            let cfg = engine.into_config()?;
+        Command::Serve {
+            engine,
+            host,
+            port,
+            max_sessions,
+        } => {
+            let mut cfg = engine.into_config()?;
+            cfg.max_sessions = max_sessions;
             let handle = EngineHandle::spawn(cfg)?;
             print_startup_banner(&handle);
             let res = serve(handle.clone(), ServerConfig { host, port }).await;
@@ -441,7 +453,7 @@ fn print_startup_banner(handle: &EngineHandle) {
         100.0
     };
     eprintln!(
-        "[mist] loaded {} in {:.2}s | backend={} | mtp={} | vision={}",
+        "[mist] loaded {} in {:.2}s | backend={} | mtp={} | vision={} | max_sessions={}",
         info.id,
         info.load_secs,
         info.backend,
@@ -451,6 +463,7 @@ fn print_startup_banner(handle: &EngineHandle) {
             "off"
         },
         if info.has_vision { "on-demand" } else { "none" },
+        info.max_sessions,
     );
     eprintln!(
         "[mist] memory: RAM={:.1} GiB, headroom={:.1} GiB | trunk={:.2} GiB | experts={:.2} GiB (~{}/{} = {:.1}%, {})",

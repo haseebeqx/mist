@@ -23,7 +23,9 @@ use axum::Router;
 use tokio::sync::{mpsc, oneshot, watch};
 use tower_http::cors::CorsLayer;
 
-use crate::engine::{EngineHandle, GenerateEvent, GenerateRequest, ModelInfo, PromptInput};
+use crate::engine::{
+    ConcurrencyStats, EngineHandle, GenerateEvent, GenerateRequest, ModelInfo, PromptInput,
+};
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB for base64 multimodal images
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -31,6 +33,13 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Abstraction over the inference backend (implemented by `EngineHandle` and mockable in tests).
 pub trait InferenceBackend: Send + Sync + 'static {
     fn model_info(&self) -> &ModelInfo;
+    fn concurrency_stats(&self) -> ConcurrencyStats {
+        ConcurrencyStats {
+            active_sessions: 0,
+            queued_sessions: 0,
+            max_sessions: self.model_info().max_sessions,
+        }
+    }
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>>;
     fn count_tokens(&self, input: &PromptInput) -> Result<usize>;
     fn shutdown(&self) {}
@@ -39,6 +48,10 @@ pub trait InferenceBackend: Send + Sync + 'static {
 impl InferenceBackend for EngineHandle {
     fn model_info(&self) -> &ModelInfo {
         EngineHandle::model_info(self)
+    }
+
+    fn concurrency_stats(&self) -> ConcurrencyStats {
+        EngineHandle::concurrency_stats(self)
     }
 
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {

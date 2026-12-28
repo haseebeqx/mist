@@ -11,7 +11,7 @@
 //! - On-demand Pixtral Vision Tower (freed immediately after encoding)
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 
 use anyhow::{Context, Result};
@@ -54,6 +54,9 @@ pub struct EngineConfig {
     /// Store DSA `K+V` in BF16 (`2x` smaller KV, `2x` deeper in-RAM context, `-46%` NVMe spill
     /// traffic) while keeping Lightning Indexer `idx_k` strictly F32. Default `false` (`L-Exact` F32).
     pub kv_bf16: bool,
+    /// Maximum concurrent active sessions (`None` = auto-calibrated by RAM & expert residency:
+    /// `4` on Deep-NVMe / `<=40 GiB`, `8` on `48–96 GiB`, `16` on `128+ GiB`).
+    pub max_sessions: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -64,6 +67,7 @@ impl Default for EngineConfig {
             prefix_cache_dir: default_prefix_cache_dir(),
             force_cpu: false,
             kv_bf16: false,
+            max_sessions: None,
         }
     }
 }
@@ -80,6 +84,7 @@ pub struct ModelInfo {
     pub backend: String,
     pub vocab_size: usize,
     pub max_context: usize,
+    pub max_sessions: usize,
     pub has_vision: bool,
     pub has_mtp: bool,
     pub total_ram_bytes: u64,
@@ -227,6 +232,16 @@ pub(super) struct EngineReady {
     pub(super) info: ModelInfo,
     pub(super) tokenizer: Arc<TekkenTokenizer>,
     pub(super) vision_cfg: Option<VisionEncoderConfig>,
+    pub(super) active_sessions: Arc<AtomicUsize>,
+    pub(super) queued_sessions: Arc<AtomicUsize>,
+}
+
+/// Live concurrent-session telemetry snapshot.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ConcurrencyStats {
+    pub active_sessions: usize,
+    pub queued_sessions: usize,
+    pub max_sessions: usize,
 }
 
 /// Thread-safe, clonable handle to the loaded `mist` inference engine.
@@ -237,6 +252,8 @@ pub struct EngineHandle {
     vision_cfg: Option<VisionEncoderConfig>,
     tx: std_mpsc::Sender<WorkerCommand>,
     shutdown: Arc<AtomicBool>,
+    active_sessions: Arc<AtomicUsize>,
+    queued_sessions: Arc<AtomicUsize>,
 }
 
 impl EngineHandle {
@@ -264,11 +281,21 @@ impl EngineHandle {
             vision_cfg: ready.vision_cfg,
             tx: cmd_tx,
             shutdown,
+            active_sessions: ready.active_sessions,
+            queued_sessions: ready.queued_sessions,
         })
     }
 
     pub fn model_info(&self) -> &ModelInfo {
         &self.info
+    }
+
+    pub fn concurrency_stats(&self) -> ConcurrencyStats {
+        ConcurrencyStats {
+            active_sessions: self.active_sessions.load(Ordering::Relaxed),
+            queued_sessions: self.queued_sessions.load(Ordering::Relaxed),
+            max_sessions: self.info.max_sessions,
+        }
     }
 
     /// Count exact prompt tokens without running inference or loading the vision tower.
@@ -398,6 +425,7 @@ fn infer_model_id(model_dir: &Path) -> String {
 
 mod bench;
 mod generate;
+mod scheduler;
 #[cfg(test)]
 mod tests;
 mod worker;

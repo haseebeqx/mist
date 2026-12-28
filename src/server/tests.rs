@@ -34,6 +34,7 @@ impl MockBackend {
                 backend: "metal3(Mock)".into(),
                 vocab_size: 262_144,
                 max_context: 1_048_576,
+                max_sessions: 8,
                 has_vision: true,
                 has_mtp: true,
                 total_ram_bytes: 64 * 1024 * 1024 * 1024,
@@ -181,6 +182,10 @@ async fn health_and_models_endpoints_work() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["status"], "ok");
     assert_eq!(v["has_vision"], true);
+    assert_eq!(v["max_sessions"], 8);
+    assert_eq!(v["sessions"]["max_sessions"], 8);
+    assert_eq!(v["sessions"]["active_sessions"], 0);
+    assert_eq!(v["sessions"]["queued_sessions"], 0);
 
     let res = app
         .oneshot(

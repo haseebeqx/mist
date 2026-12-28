@@ -12,8 +12,8 @@ pub use cache::HiStatePrefixCache;
 pub use codec::{blake3_hash, splitzip_f32_compress, splitzip_f32_decompress};
 pub use cpu::{DsaLayerState, GdpLayerState, ScratchBuffers};
 pub use metal::{
-    resolve_kv_ram_pages_per_layer, MetalDsaState, MetalGdpSnap, MetalGdpState, MetalModelState,
-    MetalMtpScratch, MetalScratch, MetalVerifyScratch,
+    resolve_kv_ram_pages_per_layer, MetalBatchDecodeScratch, MetalDsaState, MetalGdpSnap,
+    MetalGdpState, MetalModelState, MetalMtpScratch, MetalScratch, MetalVerifyScratch,
 };
 
 use anyhow::Result;
@@ -54,13 +54,26 @@ impl ModelState {
         kv_bf16: bool,
         use_metal: bool,
     ) -> Result<Self> {
+        Self::new_with_kv_cap(p, n_gdp, n_dsa, reserve_tokens, kv_bf16, use_metal, None)
+    }
+
+    pub fn new_with_kv_cap(
+        p: &MistralParams,
+        n_gdp: usize,
+        n_dsa: usize,
+        reserve_tokens: usize,
+        kv_bf16: bool,
+        use_metal: bool,
+        max_kv_pages_override: Option<usize>,
+    ) -> Result<Self> {
         let metal = if use_metal {
-            Some(MetalModelState::new(
+            Some(MetalModelState::new_with_kv_cap(
                 p,
                 n_gdp,
                 n_dsa,
                 reserve_tokens,
                 kv_bf16,
+                max_kv_pages_override,
             )?)
         } else {
             None
@@ -623,6 +636,43 @@ impl ModelState {
             extra = extra.saturating_add(target_scores.saturating_sub(current_scores) as u64);
         }
         extra
+    }
+
+    /// Dynamically divide the Tier-1 RAM `K+V` page cap across `active_sessions` so concurrent
+    /// long-context sessions share a single global `MIST_KV_RAM_BUDGET` instead of multiplying it.
+    pub fn set_kv_ram_budget_divisor(&mut self, active_sessions: usize, kv_bf16: bool) {
+        if let Some(ref mut m) = self.metal {
+            let base = resolve_kv_ram_pages_per_layer(m.dsa.len() + 1, kv_bf16);
+            let cap = if base == usize::MAX {
+                usize::MAX
+            } else {
+                (base / active_sessions.max(1)).max(8)
+            };
+            for d in &mut m.dsa {
+                d.set_max_ram_kv_pages(cap);
+            }
+            m.mtp_dsa.set_max_ram_kv_pages(cap);
+        }
+    }
+
+    /// Estimated baseline bytes for allocating one lean concurrent session slot (`256`-tok initial
+    /// DSA page + GDP state + minimal scratch) for upfront `MemoryManager` admission control.
+    pub fn estimated_concurrent_slot_bytes(
+        p: &MistralParams,
+        n_gdp: usize,
+        n_dsa: usize,
+        kv_bf16: bool,
+    ) -> u64 {
+        let h = p.gdp.n_qk_heads;
+        let d = p.gdp.qk_head_dim;
+        let v = p.gdp.v_head_dim;
+        let r = p.gdp.num_householder;
+        let conv_len = p.gdp.conv_kernel_size - 1;
+        let gdp_one = (conv_len * (h * d + h * r * d + h * r * v) + h * v * d) as u64 * 4;
+        let kv_pg_bytes = (MetalDsaState::KV_FLOATS_PER_PAGE * if kv_bf16 { 2 } else { 4 }) as u64;
+        let dsa_init_one = (MetalDsaState::IK_PAGE_BYTES as u64) + kv_pg_bytes + 65536;
+        // Include baseline scratch overhead (~6 MiB).
+        gdp_one * (n_gdp as u64) + dsa_init_one * ((n_dsa + 1) as u64) + 8 * 1024 * 1024
     }
 
     pub fn estimated_bytes(

@@ -93,7 +93,7 @@ pub(super) fn compute_radix_prev_key(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn flush_mtp_prefill_hidden<E: ExpertStore>(
+pub(super) fn flush_mtp_prefill_hidden<E: ExpertStore>(
     model: &NemoChonkModel<'_, E>,
     prompt_ids: &[u32],
     emb_overrides: Option<EmbeddingOverrides<'_>>,
@@ -132,7 +132,7 @@ fn flush_mtp_prefill_hidden<E: ExpertStore>(
     Ok(())
 }
 
-fn maybe_save_radix_boundary(
+pub(super) fn maybe_save_radix_boundary(
     prefix_cache: &HiStatePrefixCache,
     prompt_ids: &[u32],
     radix_saved_pos: &mut usize,
@@ -639,7 +639,7 @@ fn run_prefill<'a, E: ExpertStore>(
 }
 
 /// Reserve enough KV/state growth for the largest request shape before emitting `Started`.
-fn preflight_state_growth(
+pub(super) fn preflight_state_growth(
     state: &ModelState,
     prompt_ids: &[u32],
     skipped: usize,
@@ -1136,7 +1136,7 @@ fn run_decode<'a, E: ExpertStore>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_cancelled_stats<E: ExpertStore>(
+pub(super) fn make_cancelled_stats<E: ExpertStore>(
     prompt_tokens: usize,
     cached_prompt_tokens: usize,
     completion_tokens: usize,

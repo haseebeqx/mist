@@ -20,6 +20,7 @@ use super::{is_shutting_down, wait_for_shutdown, AppState};
 
 pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let info = state.backend.model_info();
+    let concurrency = state.backend.concurrency_stats();
     let memory_snapshot = memory::global().map(|mgr| mgr.snapshot());
     Json(serde_json::json!({
         "status": "ok",
@@ -28,6 +29,8 @@ pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoRe
         "has_vision": info.has_vision,
         "has_mtp": info.has_mtp,
         "max_context": info.max_context,
+        "max_sessions": info.max_sessions,
+        "sessions": concurrency,
         "memory": memory_snapshot,
     }))
 }
