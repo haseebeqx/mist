@@ -1,6 +1,7 @@
 //! `mist` — Strictly lossless Rust + Direct Metal 3 inference engine and HTTP server
 //! for official MXFP4 Mistral checkpoints on Apple Silicon.
 
+pub mod bench;
 pub mod config;
 pub mod engine;
 pub mod kernels;

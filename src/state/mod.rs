@@ -520,6 +520,63 @@ impl ModelState {
         }
     }
 
+    /// Snapshot only the O(1) GDP state (conv rings + recurrent SSM matrices) without copying
+    /// the DSA KV caches. Used for fast sub-2ms frontier rollback during `mist bench`.
+    pub fn snapshot_gdp_only(&self) -> Result<Vec<GdpLayerState>> {
+        if let Some(ref m) = self.metal {
+            let mut gdp = memory::try_vec_with_capacity(m.gdp.len(), "GDP-only snapshot")?;
+            for (gi, mg) in m.gdp.iter().enumerate() {
+                let conv_len = self.gdp.get(gi).map(|g| g.conv_len).unwrap_or(0);
+                let qc = mg.q_conv.as_f32();
+                let kc = mg.k_conv.as_f32();
+                let vc = mg.v_conv.as_f32();
+                let sm = mg.ssm.as_f32();
+                let mut q_conv = memory::try_vec(qc.len(), 0.0f32, "GDP-only q_conv")?;
+                q_conv.copy_from_slice(qc);
+                let mut k_conv = memory::try_vec(kc.len(), 0.0f32, "GDP-only k_conv")?;
+                k_conv.copy_from_slice(kc);
+                let mut v_conv = memory::try_vec(vc.len(), 0.0f32, "GDP-only v_conv")?;
+                v_conv.copy_from_slice(vc);
+                let mut ssm = memory::try_vec(sm.len(), 0.0f32, "GDP-only ssm")?;
+                ssm.copy_from_slice(sm);
+                gdp.push(GdpLayerState {
+                    conv_len,
+                    q_head: mg.q_head as usize,
+                    k_head: mg.k_head as usize,
+                    v_head: mg.v_head as usize,
+                    q_conv,
+                    k_conv,
+                    v_conv,
+                    ssm,
+                    charged_bytes: 0,
+                });
+            }
+            return Ok(gdp);
+        }
+        self.gdp
+            .iter()
+            .map(clone_gdp_fallible)
+            .collect::<Result<Vec<_>>>()
+    }
+
+    /// Aggregate Tier-2 NVMe KV spill telemetry across all DSA layers and the MTP DSA layer.
+    /// Returns `(any_spilled, total_spilled_evictions, total_cold_ssd_read_bytes)`.
+    pub fn kv_spill_stats(&self) -> (bool, u64, u64) {
+        if let Some(ref m) = self.metal {
+            let mut any_spilled = m.mtp_dsa.has_spilled();
+            let mut evictions = m.mtp_dsa.spilled_evictions;
+            let mut ssd_reads = m.mtp_dsa.cold_ssd_read_bytes;
+            for md in &m.dsa {
+                any_spilled |= md.has_spilled();
+                evictions = evictions.saturating_add(md.spilled_evictions);
+                ssd_reads = ssd_reads.saturating_add(md.cold_ssd_read_bytes);
+            }
+            (any_spilled, evictions, ssd_reads)
+        } else {
+            (false, 0, 0)
+        }
+    }
+
     pub fn state_memory_bytes(&self) -> usize {
         if let Some(ref m) = self.metal {
             let gdp_bytes: usize = m

@@ -222,7 +222,32 @@ mist chat --stats
 #   /quit
 ```
 
-### 4. Running Flash-422B
+### 4. Context-Frontier Benchmarking (`mist bench`)
+
+Measure instantaneous prefill (`[d, d + pp)`) and decode (`tg` tokens at `d + pp`) across context frontiers using a single monotonic KV/GDP state (with sub-2ms O(1) GDP rollbacks after each decode probe) — ideal for community Apple Silicon M1–M5 regression tracking:
+
+```bash
+# Default sweep: frontiers 0, 2K, 4K, 8K, 16K, 32K (pp=1024, tg=64)
+mist bench
+
+# Save a baseline JSON report and emit paste-ready GitHub Markdown
+mist bench --format markdown --json-out m1max-baseline.json
+
+# Compare a new build against a saved baseline (prints per-frontier % deltas)
+mist bench --compare m1max-baseline.json
+
+# Long-context sweep across KV RAM/NVMe tiers with BF16 KV & custom probe sizes
+mist bench --kv-bf16 --frontiers 0,2k,8k,32k,64k,128k --pp 2048 --tg 128
+
+# Cold-start sweep (disable warmup) or multi-rep decode median
+mist bench --warmup 0 --reps 3
+
+# Full-context 1M sweep across the entire power-of-two ladder (0, 2K, 4K, ..., 512K, ~1M)
+mist bench --1m
+mist bench --1m --kv-bf16 --json-out m1max-1m.json
+```
+
+### 5. Running Flash-422B
 
 If Flash-422B is the only downloaded model, `mist serve`, `mist run`, and `mist chat` pick it up automatically. If Nano-95B is also cached, pass `--model` with the Flash-422B snapshot directory:
 
@@ -327,6 +352,7 @@ Reusing a shared 3,072-token code prefix across HTTP server requests (`3,549` to
 - **`mist serve`:** `--host <ADDR>` (default `127.0.0.1`), `--port <PORT>` (default `8080`).
 - **`mist run <PROMPT>`:** `-i, --image <PATH>` (repeatable, file path or data URI; interleave with `<image>`), `--system <TEXT>`, `-n, --max-tokens <N>` (default `1024`), `--temp <F32>` (default `0.0`), `--reasoning-effort <low|high|max|none>` (default `low`), `--hide-thinking`, `--stats`.
 - **`mist chat`:** `--system <TEXT>`, `-n, --max-tokens <N>`, `--temp <F32>`, `--reasoning-effort <low|high|max|none>`, `--hide-thinking`, `--stats`.
+- **`mist bench`:** `--frontiers <LIST>` (default `0,2k,4k,8k,16k,32k`, supports `K`/`M` binary suffixes), `--1m` / `--full-context` (sweeps the full power-of-two ladder `0, 2K, 4K, ..., 512K, ~1M` up to `max_context`), `--pp <N>` (default `1024`), `--tg <N>` (default `64`), `--warmup <N>` (default `512`, `0` = cold), `--reps <N>` (default `1`), `--temp <F32>` (default `0.0`), `--seed <U64>` (default `42`), `--prompt-file <PATH>`, `--format <table|markdown|json>` (default `table`), `--json-out <PATH>`, `--compare <BASELINE.json>`.
 
 ### Environment Variables
 
@@ -352,7 +378,8 @@ Reusing a shared 3,072-token code prefix across HTTP server requests (`3,549` to
 
 | Path | Responsibility |
 | :--- | :--- |
-| `src/engine/` | Thread-safe engine handle, worker lifecycle, prefill/decode loop (`generate.rs`) |
+| `src/bench/` | Context-frontier benchmark types, hardware fingerprint, deterministic corpus, and table/Markdown/JSON/diff formatters |
+| `src/engine/` | Thread-safe engine handle, worker lifecycle, prefill/decode loop (`generate.rs`), and frontier bench runner (`bench.rs`) |
 | `src/model/` | NemoChonk weights, loader, CPU forward, batched kernels and Metal decode/verify/prefill |
 | `src/state/` | Per-sequence KV/GDP state, split-tiered Metal KV slabs, snapshots and `HiState v3` prefix cache |
 | `src/weights/` | BF16/MXFP4 matrix views, scales, memory plan, safetensors indexing and 1-blob expert store |

@@ -688,26 +688,36 @@ fn preflight_state_growth(
     Ok(())
 }
 
-/// Decode up to `sampling.max_tokens`, using MTP-3 speculative steps when available.
+/// Raw metrics returned by the shared production decode core (MTP-3 + Bayes-SVIP or standard).
+pub(super) struct DecodeCoreOutcome {
+    pub generated: usize,
+    pub decode_secs: f64,
+    pub eos_emitted: bool,
+    pub cancelled: bool,
+    pub mtp_steps: u64,
+    pub mtp_drafted: u64,
+    pub mtp_accepted: u64,
+}
+
+/// Core decode loop shared by production generation (`ignore_eos = false`) and `mist bench`
+/// (`ignore_eos = true`) so benchmarks execute the exact same Metal/CPU + MTP-3 path.
 #[allow(clippy::too_many_arguments)]
-fn run_decode<'a, E: ExpertStore>(
+pub(super) fn run_decode_core<'a, E: ExpertStore, FEmit, FCancel>(
     model: &NemoChonkModel<'a, E>,
-    tokenizer: &TekkenTokenizer,
     state: &mut ModelState,
     sampler: &mut Sampler,
-    prompt_ids: &[u32],
-    skipped: usize,
     mut next_token: u32,
-    prefill_secs: f64,
-    prefill_eval_secs: f64,
-    sampling: &SamplingParams,
+    max_tokens: usize,
     keep_session_eos: bool,
-    tx: &mpsc::UnboundedSender<GenerateEvent>,
-    shutdown: &AtomicBool,
-) -> Result<GenerateStats> {
-    // --- Decode: Native MTP-3 + FR-Spec-32K + Bayes-SVIP (Metal) or Standard (CPU) ---
+    ignore_eos: bool,
+    mut on_token: FEmit,
+    is_cancelled_fn: FCancel,
+) -> Result<DecodeCoreOutcome>
+where
+    FEmit: FnMut(u32) -> (bool, bool), // returns (still_connected, stop_hit)
+    FCancel: Fn() -> bool,
+{
     let t_decode = Instant::now();
-    let mut parser = TokenOutputParser::new(sampling.stop.clone());
     let mut generated = 0usize;
     let mut eos_emitted = false;
     let mut cancelled = false;
@@ -725,21 +735,12 @@ fn run_decode<'a, E: ExpertStore>(
     let mut verify_h: Vec<Vec<f32>> = Vec::with_capacity(4);
     let mut gdp_snaps: Vec<Vec<GdpLayerState>> = Vec::new();
 
-    let emit_tok = |tok: u32, parser: &mut TokenOutputParser| -> bool {
-        for delta in parser.push_token(tokenizer, tok) {
-            if tx.send(GenerateEvent::Delta(delta)).is_err() {
-                return false;
-            }
-        }
-        true
-    };
-
-    while generated < sampling.max_tokens {
-        if is_cancelled(tx, shutdown) {
+    while generated < max_tokens {
+        if is_cancelled_fn() {
             cancelled = true;
             break;
         }
-        if next_token == TOK_EOS {
+        if !ignore_eos && next_token == TOK_EOS {
             eos_emitted = true;
             if keep_session_eos {
                 model.forward_token(TOK_EOS, state, false, None)?;
@@ -748,17 +749,18 @@ fn run_decode<'a, E: ExpertStore>(
         }
 
         generated += 1;
-        if !emit_tok(next_token, &mut parser) {
+        let (ok, stop_hit) = on_token(next_token);
+        if !ok {
             cancelled = true;
             break;
         }
-        if parser.stop_hit() || generated >= sampling.max_tokens {
+        if stop_hit || generated >= max_tokens {
             break;
         }
 
         let mut mtp_kv_already_synced = false;
         if let Some(ref mtp) = model.mtp {
-            let remaining = sampling.max_tokens - generated;
+            let remaining = max_tokens - generated;
             let req_depth = if !seen_depth[0] {
                 0
             } else {
@@ -803,7 +805,7 @@ fn run_decode<'a, E: ExpertStore>(
                     let ms_per_d = t_dr.elapsed().as_secs_f32() * 1000.0 / drafts_run as f32;
                     ema_draft_ms = 0.85 * ema_draft_ms + 0.15 * ms_per_d;
                 }
-                if is_cancelled(tx, shutdown) {
+                if is_cancelled_fn() {
                     cancelled = true;
                     break;
                 }
@@ -844,7 +846,7 @@ fn run_decode<'a, E: ExpertStore>(
                             for i in 0..draft_k {
                                 if target_toks[i] == drafts[i] {
                                     accepted += 1;
-                                    if drafts[i] == TOK_EOS {
+                                    if !ignore_eos && drafts[i] == TOK_EOS {
                                         stopped_at_eos = true;
                                         break;
                                     }
@@ -863,7 +865,7 @@ fn run_decode<'a, E: ExpertStore>(
                                 match sampler.verify_draft_proposal(&proposals[i], &all_logits[i]) {
                                     Ok(_) => {
                                         accepted += 1;
-                                        if drafts[i] == TOK_EOS {
+                                        if !ignore_eos && drafts[i] == TOK_EOS {
                                             stopped_at_eos = true;
                                             break;
                                         }
@@ -953,18 +955,19 @@ fn run_decode<'a, E: ExpertStore>(
 
                     let mut stop_now = false;
                     for &acc_tok in &drafts[..accepted] {
-                        if acc_tok == TOK_EOS {
+                        if !ignore_eos && acc_tok == TOK_EOS {
                             eos_emitted = true;
                             stop_now = true;
                             break;
                         }
                         generated += 1;
-                        if !emit_tok(acc_tok, &mut parser) {
+                        let (ok, stop_hit) = on_token(acc_tok);
+                        if !ok {
                             cancelled = true;
                             stop_now = true;
                             break;
                         }
-                        if parser.stop_hit() || generated >= sampling.max_tokens {
+                        if stop_hit || generated >= max_tokens {
                             stop_now = true;
                             break;
                         }
@@ -1017,6 +1020,55 @@ fn run_decode<'a, E: ExpertStore>(
         }
     }
 
+    Ok(DecodeCoreOutcome {
+        generated,
+        decode_secs: t_decode.elapsed().as_secs_f64(),
+        eos_emitted,
+        cancelled,
+        mtp_steps,
+        mtp_drafted,
+        mtp_accepted,
+    })
+}
+
+/// Decode up to `sampling.max_tokens`, using MTP-3 speculative steps when available.
+#[allow(clippy::too_many_arguments)]
+fn run_decode<'a, E: ExpertStore>(
+    model: &NemoChonkModel<'a, E>,
+    tokenizer: &TekkenTokenizer,
+    state: &mut ModelState,
+    sampler: &mut Sampler,
+    prompt_ids: &[u32],
+    skipped: usize,
+    next_token: u32,
+    prefill_secs: f64,
+    prefill_eval_secs: f64,
+    sampling: &SamplingParams,
+    keep_session_eos: bool,
+    tx: &mpsc::UnboundedSender<GenerateEvent>,
+    shutdown: &AtomicBool,
+) -> Result<GenerateStats> {
+    let mut parser = TokenOutputParser::new(sampling.stop.clone());
+    let outcome = run_decode_core(
+        model,
+        state,
+        sampler,
+        next_token,
+        sampling.max_tokens,
+        keep_session_eos,
+        false,
+        |tok| {
+            for delta in parser.push_token(tokenizer, tok) {
+                if tx.send(GenerateEvent::Delta(delta)).is_err() {
+                    return (false, false);
+                }
+            }
+            (true, parser.stop_hit())
+        },
+        || is_cancelled(tx, shutdown),
+    )?;
+    let mut cancelled = outcome.cancelled;
+
     if !cancelled {
         for delta in parser.finish() {
             if tx.send(GenerateEvent::Delta(delta)).is_err() {
@@ -1027,7 +1079,7 @@ fn run_decode<'a, E: ExpertStore>(
     }
 
     // Keep interactive session aligned on EOS when hitting max_tokens or stop sequence.
-    if keep_session_eos && !eos_emitted && !cancelled {
+    if keep_session_eos && !outcome.eos_emitted && !cancelled {
         let h_before_eos = if model.mtp.is_some() {
             Some(memory::try_clone_slice(
                 &state.scratch.last_hidden_pre_norm,
@@ -1048,12 +1100,11 @@ fn run_decode<'a, E: ExpertStore>(
         }
     }
 
-    let decode_secs = t_decode.elapsed().as_secs_f64();
     let finish_reason = if cancelled {
         FinishReason::Cancelled
     } else if parser.has_tool_calls() {
         FinishReason::ToolCalls
-    } else if eos_emitted || parser.stop_hit() {
+    } else if outcome.eos_emitted || parser.stop_hit() {
         FinishReason::Stop
     } else {
         FinishReason::Length
@@ -1069,15 +1120,15 @@ fn run_decode<'a, E: ExpertStore>(
     Ok(GenerateStats {
         prompt_tokens: prompt_ids.len(),
         cached_prompt_tokens: skipped,
-        completion_tokens: generated,
+        completion_tokens: outcome.generated,
         finish_reason,
         stop_sequence: parser.stop_sequence().map(|s| s.to_string()),
         prefill_secs,
         prefill_eval_secs,
-        decode_secs,
-        mtp_steps,
-        mtp_drafted,
-        mtp_accepted,
+        decode_secs: outcome.decode_secs,
+        mtp_steps: outcome.mtp_steps,
+        mtp_drafted: outcome.mtp_drafted,
+        mtp_accepted: outcome.mtp_accepted,
         expert_hit_pct,
         ssd_read_bytes: es.bytes_ssd_read,
         state_bytes: state.state_memory_bytes(),

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
+use crate::bench::BenchEvent;
 use crate::config::{FfnKind, MistralParams, MixerKind};
 use crate::memory::{self, ClaimClass, MemoryManager};
 use crate::metal;
@@ -18,6 +19,7 @@ use crate::weights::{
     ExpertBlobFile, LoadMode, LruExpertStore, MemoryPlan, SafetensorsStore, ScaleCompressionMode,
 };
 
+use super::bench::execute_bench;
 use super::generate::execute_generate;
 use super::{
     derive_max_context, infer_model_id, EngineConfig, EngineReady, GenerateEvent, ModelInfo,
@@ -327,6 +329,7 @@ pub(super) fn run_engine_worker(
         load_secs: t_load.elapsed().as_secs_f64(),
     };
 
+    let worker_info = info.clone();
     let mut prefix_cache = HiStatePrefixCache::new(cfg.prefix_cache_dir);
     let mut state = match model.new_state(2048, cfg.kv_bf16) {
         Ok(s) => s,
@@ -392,6 +395,54 @@ pub(super) fn run_engine_worker(
                 state.reset();
                 session_started = false;
                 let _ = reply.send(());
+            }
+            WorkerCommand::Bench {
+                cfg: bench_cfg,
+                tx,
+            } => {
+                state.reset();
+                session_started = false;
+                mem_mgr.enforce_pressure();
+                let request_id = next_request_id;
+                next_request_id = next_request_id.wrapping_add(1).max(1);
+                let claim = match mem_mgr.mark_claim(ClaimClass::InService, request_id) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        mem_mgr.maybe_log("bench-denied");
+                        let _ = tx.send(BenchEvent::Error(format!(
+                            "memory reservation denied: {err:#}"
+                        )));
+                        continue;
+                    }
+                };
+                mem_mgr.maybe_log("bench-start");
+                let res = execute_bench(
+                    &model,
+                    &tokenizer,
+                    &worker_info,
+                    cfg.kv_bf16,
+                    &mut state,
+                    &bench_cfg,
+                    &mem_mgr,
+                    request_id,
+                    &tx,
+                    &shutdown,
+                );
+                if shutdown.load(Ordering::Acquire) {
+                    drop(claim);
+                    break;
+                }
+                match res {
+                    Ok(report) => {
+                        let _ = tx.send(BenchEvent::Done(Box::new(report)));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(BenchEvent::Error(format!("{err:#}")));
+                    }
+                }
+                mem_mgr.maybe_log("bench-end");
+                drop(claim);
+                last_activity = Instant::now();
             }
             WorkerCommand::Generate { req, tx } => {
                 if !req.use_session_state {

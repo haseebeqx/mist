@@ -3,6 +3,8 @@ use std::fs;
 use std::path::Path;
 
 fn main() {
+    emit_git_sha();
+
     #[cfg(target_os = "macos")]
     {
         for file in [
@@ -61,4 +63,28 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=ImageIO");
     }
+}
+
+fn emit_git_sha() {
+    let git_dir = Path::new(".git");
+    if git_dir.join("HEAD").exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
+        if let Ok(head) = fs::read_to_string(git_dir.join("HEAD")) {
+            if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
+                let full_ref = git_dir.join(ref_path.trim());
+                if full_ref.exists() {
+                    println!("cargo:rerun-if-changed={}", full_ref.display());
+                }
+            }
+        }
+    }
+    let sha = std::process::Command::new("git")
+        .args(["rev-parse", "--short=10", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("cargo:rustc-env=MIST_GIT_SHA={sha}");
 }

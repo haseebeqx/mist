@@ -1,11 +1,20 @@
-//! `mist` CLI entrypoint: `serve`, `run` and `chat` subcommands.
+//! `mist` CLI entrypoint: `serve`, `run`, `chat`, and `bench` subcommands.
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use mist::bench::format::{
+    format_comparison_table, format_ctx_label, format_markdown, format_table_columns,
+    format_table_header, format_table_row, format_table_summary,
+};
+use mist::bench::{
+    load_report_json, parse_frontiers, save_report_json, BenchConfig, BenchEvent, BenchReport,
+    DEFAULT_FRONTIERS, DEFAULT_PP, DEFAULT_REPS, DEFAULT_SEED, DEFAULT_TG, DEFAULT_WARMUP,
+    DEFAULT_WARMUP_DECODE,
+};
 use mist::engine::{
     default_prefix_cache_dir, EngineConfig, EngineHandle, GenerateEvent, GenerateRequest,
     GenerateStats, PromptInput, SamplingParams,
@@ -35,6 +44,53 @@ impl From<EffortArg> for ReasoningEffort {
             EffortArg::Max => ReasoningEffort::Max,
             EffortArg::None => ReasoningEffort::None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BenchFormatArg {
+    Table,
+    Markdown,
+    Json,
+}
+
+#[derive(Args, Debug, Clone)]
+struct BenchEngineArgs {
+    /// Path to official MXFP4 Mistral checkpoint directory (auto-detected from HF cache if omitted).
+    #[arg(long)]
+    model: Option<PathBuf>,
+
+    /// RAM headroom reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`).
+    #[arg(long, default_value = "auto")]
+    headroom: String,
+
+    /// Force pure CPU backend (NEON + AMX) instead of Direct Metal 3 GPU.
+    #[arg(long)]
+    cpu: bool,
+
+    /// Store DSA K+V in BF16 (2x smaller KV & 2x deeper in-RAM context; Lightning Indexer idx_k stays F32).
+    #[arg(long)]
+    kv_bf16: bool,
+}
+
+impl BenchEngineArgs {
+    fn into_config(self) -> Result<EngineConfig> {
+        let headroom_bytes = if self.headroom.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(
+                parse_byte_size(&self.headroom)
+                    .with_context(|| format!("invalid --headroom '{}'", self.headroom))?,
+            )
+        };
+        Ok(EngineConfig {
+            model_dir: self.model,
+            headroom_bytes,
+            // Never read from or pollute the user's prefix cache during benchmarking.
+            prefix_cache_dir: None,
+            force_cpu: self.cpu,
+            kv_bf16: self.kv_bf16,
+        })
     }
 }
 
@@ -179,6 +235,60 @@ enum Command {
         #[arg(long)]
         stats: bool,
     },
+
+    /// Benchmark instantaneous prefill & decode across context frontiers (for M1–M5 regression tracking).
+    Bench {
+        #[command(flatten)]
+        engine: BenchEngineArgs,
+
+        /// Comma-separated context depths to benchmark (supports K/M suffixes, default `0,2k,4k,8k,16k,32k`).
+        #[arg(long, conflicts_with = "full_context")]
+        frontiers: Option<String>,
+
+        /// Sweep the full power-of-two context ladder all the way up to 1M (`max_context`) tokens (`0, 2K, 4K, ..., 512K, ~1M`).
+        #[arg(long = "1m", visible_alias = "full-context")]
+        full_context: bool,
+
+        /// Prefill probe length (tokens) measured at each frontier `[d, d + pp)`.
+        #[arg(long, default_value_t = DEFAULT_PP)]
+        pp: usize,
+
+        /// Decode probe length (timed generated tokens) measured at each frontier.
+        #[arg(long, default_value_t = DEFAULT_TG)]
+        tg: usize,
+
+        /// Warmup prefill tokens before frontier 0 (`0` = cold start without warmup).
+        #[arg(long, default_value_t = DEFAULT_WARMUP)]
+        warmup: usize,
+
+        /// Decode probe repetitions per frontier (reports median when > 1).
+        #[arg(long, default_value_t = DEFAULT_REPS)]
+        reps: usize,
+
+        /// Sampling temperature (`0` = deterministic greedy `L-Exact`).
+        #[arg(long, default_value_t = 0.0)]
+        temp: f32,
+
+        /// Deterministic RNG seed.
+        #[arg(long, default_value_t = DEFAULT_SEED)]
+        seed: u64,
+
+        /// Optional text file to tokenize as the benchmark prompt corpus (defaults to built-in technical corpus).
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+
+        /// Output format (`table`, `markdown`, or `json`).
+        #[arg(long, value_enum, default_value_t = BenchFormatArg::Table)]
+        format: BenchFormatArg,
+
+        /// Optional path to write the full JSON benchmark report (can be combined with any `--format`).
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+
+        /// Optional baseline JSON report path to compare against for regression tracking.
+        #[arg(long)]
+        compare: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -261,6 +371,64 @@ async fn main() -> Result<()> {
             .await?;
             handle.shutdown();
             Ok(())
+        }
+        Command::Bench {
+            engine,
+            frontiers,
+            full_context,
+            pp,
+            tg,
+            warmup,
+            reps,
+            temp,
+            seed,
+            prompt_file,
+            format,
+            json_out,
+            compare,
+        } => {
+            let frontier_list = if full_context {
+                Vec::new()
+            } else {
+                parse_frontiers(frontiers.as_deref().unwrap_or(DEFAULT_FRONTIERS))?
+            };
+            if pp == 0 {
+                bail!("--pp must be >= 1");
+            }
+            if tg == 0 {
+                bail!("--tg must be >= 1");
+            }
+            if reps == 0 {
+                bail!("--reps must be >= 1");
+            }
+            if let Some(ref p) = prompt_file {
+                if !p.exists() {
+                    bail!("--prompt-file '{}' does not exist", p.display());
+                }
+            }
+            let baseline = match compare {
+                Some(ref path) => Some(load_report_json(path)?),
+                None => None,
+            };
+
+            let engine_cfg = engine.into_config()?;
+            let bench_cfg = BenchConfig {
+                frontiers: frontier_list,
+                full_context,
+                pp,
+                tg,
+                warmup_tokens: warmup,
+                warmup_decode: if warmup > 0 { DEFAULT_WARMUP_DECODE } else { 0 },
+                temperature: temp.max(0.0),
+                seed,
+                reps,
+                prompt_file,
+            };
+
+            let handle = EngineHandle::spawn(engine_cfg)?;
+            let res = run_bench_cli(&handle, bench_cfg, format, json_out, baseline).await;
+            handle.shutdown();
+            res
         }
     }
 }
@@ -491,4 +659,238 @@ fn print_stats(s: &GenerateStats) {
         s.ssd_read_bytes as f64 / GIB,
         s.state_bytes as f64 / MIB
     );
+}
+
+async fn run_bench_cli(
+    handle: &EngineHandle,
+    cfg: BenchConfig,
+    format: BenchFormatArg,
+    json_out: Option<PathBuf>,
+    baseline: Option<BenchReport>,
+) -> Result<()> {
+    let mut rx = handle.bench(cfg)?;
+    let mut stdout = io::stdout();
+    let mut has_mtp = handle.model_info().has_mtp;
+    let mut table_cols_printed = false;
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("\n[mist bench] interrupted; cancelling...");
+                drop(rx);
+                handle.shutdown();
+                return Ok(());
+            }
+            ev = rx.recv() => ev,
+        };
+        let Some(ev) = ev else {
+            bail!("engine benchmark stream terminated unexpectedly");
+        };
+
+        match ev {
+            BenchEvent::Started { system, config } => {
+                has_mtp = system.has_mtp;
+                if format == BenchFormatArg::Table {
+                    writeln!(stdout, "{}", format_table_header(&system, &config))?;
+                    writeln!(stdout)?;
+                    stdout.flush()?;
+                }
+            }
+            BenchEvent::WarmupStarted {
+                tokens,
+                decode_tokens,
+            } => {
+                eprintln!(
+                    "[mist bench] warming up ({tokens} prefill + {decode_tokens} decode tokens)..."
+                );
+            }
+            BenchEvent::WarmupDone { secs } => {
+                eprintln!("[mist bench] warmup complete in {secs:.2}s");
+                if format == BenchFormatArg::Table && !table_cols_printed {
+                    writeln!(stdout, "{}", format_table_columns(has_mtp))?;
+                    stdout.flush()?;
+                    table_cols_printed = true;
+                }
+            }
+            BenchEvent::Filling { from, to } => {
+                if format == BenchFormatArg::Table && !table_cols_printed {
+                    writeln!(stdout, "{}", format_table_columns(has_mtp))?;
+                    stdout.flush()?;
+                    table_cols_printed = true;
+                }
+                eprintln!(
+                    "[mist bench] advancing context {} -> {} ({} tokens)...",
+                    format_ctx_label(from),
+                    format_ctx_label(to),
+                    to.saturating_sub(from),
+                );
+            }
+            BenchEvent::FillProgress {
+                pos,
+                target,
+                chunk_tps,
+            } => {
+                let pct = 100.0 * pos as f64 / target.max(1) as f64;
+                eprintln!(
+                    "[mist bench]   fill progress: {} / {} ({:.1}%, {:.1} tok/s)",
+                    format_ctx_label(pos),
+                    format_ctx_label(target),
+                    pct,
+                    chunk_tps,
+                );
+            }
+            BenchEvent::FrontierDone(metrics) => {
+                if format == BenchFormatArg::Table {
+                    if !table_cols_printed {
+                        writeln!(stdout, "{}", format_table_columns(has_mtp))?;
+                        table_cols_printed = true;
+                    }
+                    writeln!(stdout, "{}", format_table_row(&metrics, has_mtp))?;
+                    stdout.flush()?;
+                } else {
+                    eprintln!(
+                        "[mist bench] ctx={}: prefill={:.1} tok/s | decode={:.1} tok/s",
+                        format_ctx_label(metrics.context_depth),
+                        metrics.prefill_tps,
+                        metrics.decode_tps,
+                    );
+                }
+            }
+            BenchEvent::Done(report) => {
+                if let Some(ref path) = json_out {
+                    save_report_json(path, &report)?;
+                    eprintln!("[mist bench] wrote JSON report to {}", path.display());
+                }
+                match format {
+                    BenchFormatArg::Table => {
+                        writeln!(stdout)?;
+                        writeln!(stdout, "{}", format_table_summary(&report))?;
+                        if let Some(ref base) = baseline {
+                            writeln!(stdout)?;
+                            write!(stdout, "{}", format_comparison_table(&report, base))?;
+                        }
+                    }
+                    BenchFormatArg::Markdown => {
+                        write!(stdout, "{}", format_markdown(&report, baseline.as_ref()))?;
+                    }
+                    BenchFormatArg::Json => {
+                        writeln!(stdout, "{}", serde_json::to_string_pretty(&*report)?)?;
+                    }
+                }
+                stdout.flush()?;
+                return Ok(());
+            }
+            BenchEvent::Error(msg) => bail!(msg),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_bench_defaults_and_options() {
+        let cli = Cli::try_parse_from(["mist", "bench"]).unwrap();
+        match cli.command {
+            Command::Bench {
+                frontiers,
+                full_context,
+                pp,
+                tg,
+                warmup,
+                reps,
+                temp,
+                seed,
+                format,
+                json_out,
+                compare,
+                ..
+            } => {
+                assert!(frontiers.is_none());
+                assert!(!full_context);
+                assert_eq!(pp, DEFAULT_PP);
+                assert_eq!(tg, DEFAULT_TG);
+                assert_eq!(warmup, DEFAULT_WARMUP);
+                assert_eq!(reps, DEFAULT_REPS);
+                assert_eq!(temp, 0.0);
+                assert_eq!(seed, DEFAULT_SEED);
+                assert_eq!(format, BenchFormatArg::Table);
+                assert!(json_out.is_none());
+                assert!(compare.is_none());
+            }
+            other => panic!("expected Bench subcommand, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mist",
+            "bench",
+            "--frontiers",
+            "0,2k,8k,32k,64k",
+            "--pp",
+            "2048",
+            "--tg",
+            "128",
+            "--warmup",
+            "0",
+            "--reps",
+            "3",
+            "--kv-bf16",
+            "--format",
+            "markdown",
+            "--json-out",
+            "/tmp/out.json",
+            "--compare",
+            "/tmp/base.json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Bench {
+                engine,
+                frontiers,
+                full_context,
+                pp,
+                tg,
+                warmup,
+                reps,
+                format,
+                json_out,
+                compare,
+                ..
+            } => {
+                assert!(engine.kv_bf16);
+                assert!(!full_context);
+                assert_eq!(
+                    parse_frontiers(frontiers.as_deref().unwrap()).unwrap(),
+                    vec![0, 2048, 8192, 32768, 65536]
+                );
+                assert_eq!(pp, 2048);
+                assert_eq!(tg, 128);
+                assert_eq!(warmup, 0);
+                assert_eq!(reps, 3);
+                assert_eq!(format, BenchFormatArg::Markdown);
+                assert_eq!(json_out, Some(PathBuf::from("/tmp/out.json")));
+                assert_eq!(compare, Some(PathBuf::from("/tmp/base.json")));
+            }
+            other => panic!("expected Bench subcommand, got {other:?}"),
+        }
+
+        // `--1m` and `--full-context` enable the 1M ladder and conflict with `--frontiers`.
+        for flag in ["--1m", "--full-context"] {
+            let cli = Cli::try_parse_from(["mist", "bench", flag]).unwrap();
+            match cli.command {
+                Command::Bench {
+                    frontiers,
+                    full_context,
+                    ..
+                } => {
+                    assert!(frontiers.is_none());
+                    assert!(full_context);
+                }
+                other => panic!("expected Bench subcommand, got {other:?}"),
+            }
+        }
+        assert!(Cli::try_parse_from(["mist", "bench", "--1m", "--frontiers", "0,4k"]).is_err());
+    }
 }

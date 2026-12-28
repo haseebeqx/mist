@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use crate::bench::{BenchConfig, BenchEvent};
 use crate::config::{MistralParams, VisionEncoderConfig};
 use crate::output::OutputDelta;
 use crate::prompt::RawChatMessage;
@@ -212,6 +213,10 @@ enum WorkerCommand {
         req: GenerateRequest,
         tx: mpsc::UnboundedSender<GenerateEvent>,
     },
+    Bench {
+        cfg: BenchConfig,
+        tx: mpsc::UnboundedSender<BenchEvent>,
+    },
     ResetSession {
         reply: std_mpsc::SyncSender<()>,
     },
@@ -280,6 +285,19 @@ impl EngineHandle {
         let (tx, rx) = mpsc::unbounded_channel();
         self.tx
             .send(WorkerCommand::Generate { req, tx })
+            .map_err(|_| anyhow::anyhow!("mist engine worker is no longer running"))?;
+        Ok(rx)
+    }
+
+    /// Enqueue a context-frontier benchmark sweep and stream live per-frontier events.
+    /// Dropping the returned receiver immediately cancels an in-flight benchmark.
+    pub fn bench(&self, cfg: BenchConfig) -> Result<mpsc::UnboundedReceiver<BenchEvent>> {
+        if self.shutdown.load(Ordering::Acquire) {
+            anyhow::bail!("mist engine is shutting down");
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.tx
+            .send(WorkerCommand::Bench { cfg, tx })
             .map_err(|_| anyhow::anyhow!("mist engine worker is no longer running"))?;
         Ok(rx)
     }
@@ -378,6 +396,7 @@ fn infer_model_id(model_dir: &Path) -> String {
         .to_string()
 }
 
+mod bench;
 mod generate;
 #[cfg(test)]
 mod tests;

@@ -514,3 +514,37 @@ fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn gdp_only_snapshot_and_truncate_roundtrips_frontier_rollback() {
+    let params = tiny_test_params();
+    let mut state = ModelState::new(&params, 1, 1, 64, false, false).unwrap();
+    populate_test_state_to(&mut state, 16);
+    state.gdp[0].q_head = 2;
+    state.gdp[0].ssm[0] = 3.25;
+    state.gdp[0].q_conv[0] = -1.5;
+
+    let gdp_snap = state.snapshot_gdp_only().unwrap();
+    let dsa_lens = state.dsa_lens();
+    let mtp_len = state.mtp_dsa_len();
+    assert_eq!(state.kv_spill_stats(), (false, 0, 0));
+
+    // Mutate state as a decode probe would.
+    populate_test_state_to(&mut state, 24);
+    state.gdp[0].q_head = 0;
+    state.gdp[0].ssm[0] = 999.0;
+    state.gdp[0].q_conv[0] = 42.0;
+
+    // Roll back to frontier checkpoint.
+    state.restore_gdp_only(&gdp_snap);
+    state.truncate_dsa(&dsa_lens);
+    state.truncate_mtp_dsa(mtp_len);
+    state.pos = 16;
+
+    assert_eq!(state.pos, 16);
+    assert_eq!(state.dsa_lens(), vec![16]);
+    assert_eq!(state.mtp_dsa_len(), mtp_len);
+    assert_eq!(state.gdp[0].q_head, 2);
+    assert_eq!(state.gdp[0].ssm[0], 3.25);
+    assert_eq!(state.gdp[0].q_conv[0], -1.5);
+}
