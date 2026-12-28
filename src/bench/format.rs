@@ -37,7 +37,11 @@ fn format_cores(sys: &BenchSystemInfo) -> String {
 
 fn format_kv_tier(sys: &BenchSystemInfo) -> String {
     match sys.kv_ram_tier_tokens {
-        Some(cap) if cap >= 1_048_576 => format!("{} (RAM ~{:.1}M tok)", sys.kv_dtype, cap as f64 / 1_048_576.0),
+        Some(cap) if cap >= 1_048_576 => format!(
+            "{} (RAM ~{:.1}M tok)",
+            sys.kv_dtype,
+            cap as f64 / 1_048_576.0
+        ),
         Some(cap) if cap >= 1024 => format!("{} (RAM ~{}K tok)", sys.kv_dtype, cap / 1024),
         Some(cap) => format!("{} (RAM ~{cap} tok)", sys.kv_dtype),
         None => format!("{} (all-RAM)", sys.kv_dtype),
@@ -55,7 +59,10 @@ fn format_frontiers_list(frontiers: &[usize]) -> String {
 /// Render the multi-line hardware/runtime/config header printed before the live table.
 pub fn format_table_header(sys: &BenchSystemInfo, cfg: &BenchConfig) -> String {
     let gpu_ws = if sys.recommended_gpu_ws_bytes > 0 {
-        format!(" ({:.1} GiB GPU WS)", sys.recommended_gpu_ws_bytes as f64 / GIB)
+        format!(
+            " ({:.1} GiB GPU WS)",
+            sys.recommended_gpu_ws_bytes as f64 / GIB
+        )
     } else {
         String::new()
     };
@@ -64,7 +71,11 @@ pub fn format_table_header(sys: &BenchSystemInfo, cfg: &BenchConfig) -> String {
     } else {
         sys.os_version.clone()
     };
-    let mtp_str = if sys.has_mtp { "MTP-3+Bayes-SVIP" } else { "off" };
+    let mtp_str = if sys.has_mtp {
+        "MTP-3+Bayes-SVIP"
+    } else {
+        "off"
+    };
     let sha_part = if sys.git_sha != "unknown" && !sys.git_sha.is_empty() {
         format!(" ({})", sys.git_sha)
     } else {
@@ -351,7 +362,11 @@ pub fn format_markdown(report: &BenchReport, baseline: Option<&BenchReport>) -> 
         "- **Runtime:** `{}` · KV `{}` · MTP `{}` · Experts `{}/{}` ({:.1}%, `{}`)\n",
         sys.backend,
         format_kv_tier(sys),
-        if sys.has_mtp { "MTP-3+Bayes-SVIP" } else { "off" },
+        if sys.has_mtp {
+            "MTP-3+Bayes-SVIP"
+        } else {
+            "off"
+        },
         sys.est_cached_experts,
         sys.total_experts,
         sys.expert_residency_pct,

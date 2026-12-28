@@ -123,7 +123,11 @@ impl CacheMeta {
     /// Pure frequency-weighted victim selection with fair per-layer cap for scan-resistant prefill.
     /// Prefers evicting the lowest-frequency expert from over-represented layers (`layer_resident > fair_cap`)
     /// so all MoE layers evenly retain their hottest experts across cold prefills and decode!
-    fn pick_victim_freq_fair(&self, salt: usize, fair_cap: usize) -> Option<(usize, usize, f32, bool)> {
+    fn pick_victim_freq_fair(
+        &self,
+        salt: usize,
+        fair_cap: usize,
+    ) -> Option<(usize, usize, f32, bool)> {
         let n = self.cached_keys.len();
         if n == 0 {
             return None;
@@ -157,7 +161,12 @@ impl CacheMeta {
         if let Some(pos) = best_over_pos {
             Some((pos, self.cached_keys[pos], worst_over_score, true))
         } else {
-            Some((best_any_pos, self.cached_keys[best_any_pos], worst_any_score, false))
+            Some((
+                best_any_pos,
+                self.cached_keys[best_any_pos],
+                worst_any_score,
+                false,
+            ))
         }
     }
 

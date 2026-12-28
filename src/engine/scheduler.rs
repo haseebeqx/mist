@@ -29,9 +29,7 @@ use crate::model::{EmbeddingOverrides, NemoChonkModel, VerifyOutput};
 use crate::output::TokenOutputParser;
 use crate::prompt::{build_chat_prompt, build_completion_prompt, RawPart};
 use crate::sampler::{Sampler, SamplerConfig};
-use crate::state::{
-    GdpLayerState, HiStatePrefixCache, MetalBatchDecodeScratch, ModelState,
-};
+use crate::state::{GdpLayerState, HiStatePrefixCache, MetalBatchDecodeScratch, ModelState};
 use crate::tokenizer::{
     ChatMessage, ContentPart, FormattedPrompt, TekkenTokenizer, TOK_BOS, TOK_EOS,
 };
@@ -44,8 +42,8 @@ use super::generate::{
 };
 use super::{
     is_retryable_batch_scratch_error, FinishReason, GenerateEvent, GenerateRequest,
-    GenerateStartInfo, GenerateStats, PromptInput, MAX_CPU_PREFILL_CHUNK,
-    MAX_METAL_PREFILL_CHUNK, MAX_MTP_DEPTH, MIN_PREFILL_CHUNK,
+    GenerateStartInfo, GenerateStats, PromptInput, MAX_CPU_PREFILL_CHUNK, MAX_METAL_PREFILL_CHUNK,
+    MAX_MTP_DEPTH, MIN_PREFILL_CHUNK,
 };
 
 /// Default prefill chunk size when decoding peers are concurrently active (matches `HiState v3`
@@ -343,8 +341,7 @@ impl ConcurrentScheduler {
         model: &NemoChonkModel<'_, E>,
         shutdown: &AtomicBool,
     ) {
-        self.pending
-            .retain(|p| !is_cancelled(&p.tx, shutdown));
+        self.pending.retain(|p| !is_cancelled(&p.tx, shutdown));
 
         let mut retired_any = false;
         let mut i = 0;
@@ -683,9 +680,9 @@ impl ConcurrentScheduler {
                     self.use_metal,
                     req.log_vision,
                 ),
-                PromptInput::InteractiveTurn { .. } => {
-                    Err(anyhow::anyhow!("interactive turn must run via primary session path"))
-                }
+                PromptInput::InteractiveTurn { .. } => Err(anyhow::anyhow!(
+                    "interactive turn must run via primary session path"
+                )),
             };
             match built {
                 Ok(v) => v,
@@ -751,8 +748,7 @@ impl ConcurrentScheduler {
 
         let rem_prefix_len = formatted.token_ids.len().saturating_sub(1 + skipped);
         let chunk_env = std::env::var("MIST_PREFILL_CHUNK").ok();
-        let align_radix =
-            chunk_env.is_none() && use_prefix_cache && prefix_cache.has_disk_cache();
+        let align_radix = chunk_env.is_none() && use_prefix_cache && prefix_cache.has_disk_cache();
         let mut chunk_max = if model.metal_enabled {
             MAX_METAL_PREFILL_CHUNK
         } else {
@@ -1390,8 +1386,8 @@ impl ConcurrentScheduler {
                         let tested = (accepted + 1).min(draft_k).min(3);
                         for d in 0..tested {
                             let obs = if d < accepted { 1.0 } else { 0.0 };
-                            sess.mtp.ema_pred_conf[d] = 0.88 * sess.mtp.ema_pred_conf[d]
-                                + 0.12 * proposals[d].confidence;
+                            sess.mtp.ema_pred_conf[d] =
+                                0.88 * sess.mtp.ema_pred_conf[d] + 0.12 * proposals[d].confidence;
                             sess.mtp.ema_obs_acc[d] = 0.88 * sess.mtp.ema_obs_acc[d] + 0.12 * obs;
                         }
 
@@ -1431,8 +1427,12 @@ impl ConcurrentScheduler {
         };
         let t_s1 = Instant::now();
         let emitted_tok = dec.next_token;
-        dec.next_token =
-            model.forward_token_and_sample(emitted_tok, &mut sess.state, &mut sess.sampler, None)?;
+        dec.next_token = model.forward_token_and_sample(
+            emitted_tok,
+            &mut sess.state,
+            &mut sess.sampler,
+            None,
+        )?;
         let s1_ms = t_s1.elapsed().as_secs_f32() * 1000.0;
         if sess.mtp.synced {
             sess.mtp.depth_obs[0] += 1;
@@ -1560,7 +1560,7 @@ impl ConcurrentScheduler {
 
             match batch_res {
                 Ok(next_toks) => {
-                    for (&idx, nt) in live_indices.iter().zip(next_toks.into_iter()) {
+                    for (&idx, nt) in live_indices.iter().zip(next_toks) {
                         if let SessionPhase::Decoding(ref mut dec) = self.active[idx].phase {
                             dec.next_token = nt;
                         }
@@ -1576,7 +1576,7 @@ impl ConcurrentScheduler {
                     for (idx, reason) in to_retire {
                         all_fail.push((idx, Ok(Some(reason))));
                     }
-                    all_fail.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    all_fail.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                     for (idx, outcome) in all_fail {
                         self.handle_decode_retirement(idx, outcome, model);
                     }
@@ -1586,7 +1586,7 @@ impl ConcurrentScheduler {
         }
 
         // 3. Retire completed/cancelled sessions in descending index order so indices stay valid.
-        to_retire.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        to_retire.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         for (idx, reason) in to_retire {
             self.handle_decode_retirement(idx, Ok(Some(reason)), model);
         }
@@ -1658,9 +1658,7 @@ impl ConcurrentScheduler {
                             mtp_drafted: sess.mtp.drafted,
                             mtp_accepted: sess.mtp.accepted,
                             expert_hit_pct,
-                            ssd_read_bytes: es
-                                .bytes_ssd_read
-                                .saturating_sub(sess.ssd_bytes_start),
+                            ssd_read_bytes: es.bytes_ssd_read.saturating_sub(sess.ssd_bytes_start),
                             state_bytes: sess.state.state_memory_bytes(),
                         };
                         self.retire_session_state(sess, model, Some(GenerateEvent::Done(stats)));
@@ -1720,7 +1718,8 @@ pub(super) fn resolve_max_sessions(
             return n.clamp(1, 32);
         }
     }
-    let deep_nvme = total_experts > 0 && est_cached_experts.saturating_mul(100) < total_experts * 15;
+    let deep_nvme =
+        total_experts > 0 && est_cached_experts.saturating_mul(100) < total_experts * 15;
     let gib = 1024u64 * 1024 * 1024;
     if deep_nvme || total_ram_bytes <= 40 * gib {
         4

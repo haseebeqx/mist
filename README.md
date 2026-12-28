@@ -152,6 +152,71 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=mist \
   claude --model mistralai/NemoChonk-Nano-95B-A7B-Preview
 ```
 
+**Mistral Vibe CLI:**
+
+[Mistral Vibe](https://github.com/mistralai/mistral-vibe) can use `mist` as a local OpenAI-compatible provider (no API key required). First install Vibe and start the `mist` server:
+
+```bash
+curl -LsSf https://mistral.ai/vibe/install.sh | bash
+
+# In another terminal (add --model "$FLASH_MODEL" for Flash-422B)
+mist serve
+```
+
+Add a provider and model preset to `~/.vibe/config.toml` (or `.vibe/config.toml` for a single project). Keep `active_model` above the first `[[...]]` table:
+
+```toml
+active_model = "mist-nano"
+agent_max_output_tokens = 8192
+
+[[providers]]
+name = "mist"
+api_base = "http://127.0.0.1:8080/v1"
+api_style = "openai"
+backend = "generic"
+
+# Use whatever model ID mist serves; keep `temperature` low for coding.
+[[models]]
+name = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+provider = "mist"
+alias = "mist-nano"
+display_name = "NemoChonk Nano 95B (mist)"
+temperature = 0.2
+max_context_length = 1048576
+max_output_tokens = 8192
+thinking = "low"
+thinking_levels = ["off", "low", "high", "max"]
+supports_images = true
+
+# Optional: switch to Flash-422B inside Vibe with /model
+[[models]]
+name = "mistralai/NemoChonk-Flash-422B-A24B-Preview"
+provider = "mist"
+alias = "mist-flash"
+display_name = "NemoChonk Flash 422B (mist)"
+temperature = 0.2
+max_context_length = 1048576
+max_output_tokens = 8192
+thinking = "low"
+thinking_levels = ["off", "low", "high", "max"]
+supports_images = true
+```
+
+Start Vibe from your project directory:
+
+```bash
+vibe
+```
+
+Inside Vibe, use `/model` to switch between `mist-nano` and `mist-flash`, `/thinking` to choose `off`, `low`, `high`, or `max` reasoning effort, and `@path/to/image.png` to attach images. If `mist serve` uses a different host or port, update `api_base` to match.
+
+To keep Vibe fully offline with a local `mist` model, add these keys above the first table as well:
+
+```toml
+enable_telemetry = false
+enable_update_checks = false
+```
+
 **Streaming chat (`curl`):**
 
 ```bash

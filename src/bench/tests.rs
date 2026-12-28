@@ -106,9 +106,7 @@ fn build_full_context_frontiers_reaches_1m_ceiling_and_caps_cleanly() {
     let f = build_full_context_frontiers(1_048_576, 1024, 64, 3).unwrap();
     assert_eq!(
         f,
-        vec![
-            0, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1_046_528
-        ]
+        vec![0, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1_046_528]
     );
     assert!(f.last().unwrap() + 1024 + 64 + 3 <= 1_048_576);
     assert_eq!(format_ctx_label(*f.last().unwrap()), "1022K");

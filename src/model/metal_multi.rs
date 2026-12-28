@@ -69,17 +69,7 @@ unsafe fn encode_moe_group_batch(
                 (blob.metal_raw_ptrs(true), blob.metal_raw_ptrs(false))
             {
                 if *cnt == 1 {
-                    singles.push((
-                        wb1,
-                        wo1,
-                        sb1,
-                        so1,
-                        wb2,
-                        wo2,
-                        sb2,
-                        so2,
-                        *start_slot as u32,
-                    ));
+                    singles.push((wb1, wo1, sb1, so1, wb2, wo2, sb2, so2, *start_slot as u32));
                 } else {
                     smalls.push((
                         wb1,
@@ -261,12 +251,10 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             return Ok(Vec::new());
         }
         #[cfg(target_os = "macos")]
-        if b >= 2
-            && self.metal_enabled
-            && states.iter().all(|s| s.metal.is_some())
-            && batch_sc.is_some()
-        {
-            return self.forward_decode_batch_metal(states, tokens, samplers, batch_sc.unwrap());
+        if b >= 2 && self.metal_enabled && states.iter().all(|s| s.metal.is_some()) {
+            if let Some(batch_sc) = batch_sc {
+                return self.forward_decode_batch_metal(states, tokens, samplers, batch_sc);
+            }
         }
 
         let mut out = Vec::with_capacity(b);
@@ -986,12 +974,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 dim_u32,
                                 b_u32,
                             );
-                            mist_mtl_enc_clamped_sq_relu(
-                                sc.sh_h.raw(),
-                                0,
-                                (b * eh) as u32,
-                                clamp,
-                            );
+                            mist_mtl_enc_clamped_sq_relu(sc.sh_h.raw(), 0, (b * eh) as u32, clamp);
                             mist_mtl_enc_bf16_gemm_off(
                                 w.shared_w2.mtl().unwrap().raw(),
                                 sc.sh_h.raw(),
@@ -1023,8 +1006,9 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                             unsafe {
                                 mist_mtl_flush_async();
                             }
-                            bg_h.join()
-                                .map_err(|_| anyhow::anyhow!("NVMe expert prefetch thread panicked"))?;
+                            bg_h.join().map_err(|_| {
+                                anyhow::anyhow!("NVMe expert prefetch thread panicked")
+                            })?;
 
                             let mut miss_blobs = memory::try_vec_with_capacity(
                                 pr.miss_active.len(),

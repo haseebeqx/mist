@@ -225,7 +225,5 @@ pub fn build_bench_corpus(
 #[cfg(test)]
 pub(crate) fn render_deterministic_sections(count: usize) -> Vec<String> {
     let mut rng = SplitMix64::new(0x4D49_5354_4245_4E43);
-    (1..=count)
-        .map(|i| render_section(i, &mut rng))
-        .collect()
+    (1..=count).map(|i| render_section(i, &mut rng)).collect()
 }

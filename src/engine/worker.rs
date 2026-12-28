@@ -473,10 +473,7 @@ pub(super) fn run_engine_worker(
                 session_started = false;
                 let _ = reply.send(());
             }
-            WorkerCommand::Bench {
-                cfg: bench_cfg,
-                tx,
-            } => {
+            WorkerCommand::Bench { cfg: bench_cfg, tx } => {
                 scheduler.drain_all(
                     &model,
                     &store,

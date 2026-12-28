@@ -1441,11 +1441,7 @@ impl MetalBatchDecodeScratch {
         let need = n_rows.max(1) * vocab_size * 4;
         let cur = self.logits_b.as_ref().map_or(0, MtlBuf::byte_len);
         if cur < need {
-            memory::charge_global(
-                MemoryAccount::Backend,
-                need as u64,
-                "Metal batch logits_b",
-            )?;
+            memory::charge_global(MemoryAccount::Backend, need as u64, "Metal batch logits_b")?;
             let Some(buf) = MtlBuf::alloc(need) else {
                 memory::release_global(MemoryAccount::Backend, need as u64);
                 bail!("MTL batch logits_b alloc failed ({need} bytes)");

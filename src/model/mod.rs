@@ -453,8 +453,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         kv_bf16: bool,
         kv_budget_divisor: usize,
     ) -> Result<ModelState> {
-        let base_cap =
-            crate::state::resolve_kv_ram_pages_per_layer(self.n_dsa + 1, kv_bf16);
+        let base_cap = crate::state::resolve_kv_ram_pages_per_layer(self.n_dsa + 1, kv_bf16);
         let per_slot_cap = if base_cap == usize::MAX {
             usize::MAX
         } else {

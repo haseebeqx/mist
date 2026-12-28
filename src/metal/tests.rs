@@ -78,6 +78,7 @@ fn metal_buffer_drop_fully_releases_device_allocation() {
 
 #[test]
 fn metal_layer_norm_matches_cpu_for_small_and_large_dims() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
     if !init_metal() {
         return;
     }

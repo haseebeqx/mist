@@ -23,17 +23,7 @@ pub const BENCH_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_FRONTIERS: &str = "0,2k,4k,8k,16k,32k";
 /// Power-of-two context ladder up to 1M (`1,048,576`) tokens used by `mist bench --1m`.
 pub const FULL_CONTEXT_LADDER: &[usize] = &[
-    0,
-    2_048,
-    4_096,
-    8_192,
-    16_384,
-    32_768,
-    65_536,
-    131_072,
-    262_144,
-    524_288,
-    1_048_576,
+    0, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576,
 ];
 pub const DEFAULT_PP: usize = 1024;
 pub const DEFAULT_TG: usize = 64;
@@ -374,10 +364,7 @@ pub fn save_report_json(path: &Path, report: &BenchReport) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "failed to create output directory '{}'",
-                    parent.display()
-                )
+                format!("failed to create output directory '{}'", parent.display())
             })?;
         }
     }

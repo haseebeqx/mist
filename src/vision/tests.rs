@@ -95,6 +95,7 @@ fn ppm_decode_and_preprocess_constant_color() {
 #[test]
 fn metal_vision_kernels_match_cpu() {
     use crate::metal::*;
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
     if !init_metal() {
         return;
     }
