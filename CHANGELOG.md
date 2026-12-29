@@ -5,7 +5,7 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.2] - 2026-12-29
 
 ### Added
 - **GGUF sidecar vision (`mmproj`) & MTP-3 (`mtp`) loading + red missing-weight warnings:** Automatically discovers and loads adjacent Pixtral `mmproj-*.gguf` vision towers and NemoChonk `mtp-*.gguf` / `mtp/*.gguf` MTP-3 draft layers (supporting both flat directories and Unsloth quant-subdirectory layouts, preferring higher-precision `BF16` sidecars), adds explicit `--mmproj <PATH>` and `--mtp-model <PATH>` CLI flags, and emits bold red startup warnings with download hints whenever vision or MTP weights are unavailable.
