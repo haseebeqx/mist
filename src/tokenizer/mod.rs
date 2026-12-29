@@ -103,7 +103,131 @@ fn vocab_cache_path(model_dir: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("mist_tekken_v15_{:016x}.bin", h.finish()))
 }
 
+fn gguf_vocab_cache_path(gguf: &crate::weights::GgufStore) -> PathBuf {
+    let mut h = FxHasher::default();
+    h.write(b"gguf:");
+    h.write(gguf.primary_path.to_string_lossy().as_bytes());
+    h.write(&gguf.content_fingerprint().to_le_bytes());
+    if let Ok(md) = std::fs::metadata(&gguf.primary_path) {
+        h.write(&md.len().to_le_bytes());
+        if let Ok(mtime) = md.modified() {
+            if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                h.write(&dur.as_nanos().to_le_bytes());
+            }
+        }
+    }
+    std::env::temp_dir().join(format!("mist_tekken_v15_{:016x}.bin", h.finish()))
+}
+
 impl TekkenTokenizer {
+    /// Load tokenizer from `tekken.json` when present (directory or sibling of a `.gguf` file),
+    /// otherwise decode the embedded Tekken vocabulary from a GGUF checkpoint.
+    pub fn from_source(source: &crate::weights::WeightSource, model_path: &Path) -> Result<Self> {
+        let tekken_dir = if model_path.is_file() {
+            model_path.parent().unwrap_or_else(|| Path::new("."))
+        } else {
+            model_path
+        };
+        if tekken_dir.join("tekken.json").is_file() {
+            return Self::from_dir(tekken_dir);
+        }
+        if let Some(gguf) = source.gguf() {
+            return Self::from_gguf(gguf);
+        }
+        Self::from_dir(tekken_dir)
+    }
+
+    /// Reconstruct a `TekkenTokenizer` directly from GGUF `tokenizer.ggml.tokens` / `token_type`.
+    pub fn from_gguf(gguf: &crate::weights::GgufStore) -> Result<Self> {
+        let cache_path = gguf_vocab_cache_path(gguf);
+        if let Ok(tok) = Self::load_binary_cache(&cache_path) {
+            return Ok(tok);
+        }
+
+        let (tokens, token_types) = gguf.tokenizer_vocab()?;
+        let vocab_size = tokens.len();
+        ensure!(vocab_size > 0, "GGUF tokenizer vocabulary is empty");
+
+        // In Mistral Tekken GGUFs, leading non-NORMAL tokens (UNKNOWN=2, CONTROL=3,
+        // USER_DEFINED=4, UNUSED=5) are the special tokens (1,000 for Tekken v15), followed by
+        // byte-level GPT-2-encoded BPE tokens (type == 1 / NORMAL).
+        let num_special = if let Some(types) = token_types {
+            ensure!(
+                types.len() == vocab_size,
+                "GGUF tokenizer.ggml.token_type len ({}) != tokens len ({vocab_size})",
+                types.len()
+            );
+            types.iter().take_while(|&&t| matches!(t, 2..=5)).count()
+        } else {
+            tokens
+                .iter()
+                .take_while(|s| s.starts_with('<') || s.starts_with('['))
+                .count()
+        };
+        ensure!(
+            num_special < vocab_size,
+            "invalid GGUF Tekken special token count {num_special} (vocab_size={vocab_size})"
+        );
+        let bpe_vocab_size = vocab_size - num_special;
+
+        let mut special_by_id = vec![(String::new(), true); num_special];
+        let mut special_by_str: FxMap<String, u32> = HashMap::default();
+        for (idx, tok_str) in tokens[..num_special].iter().enumerate() {
+            if !tok_str.is_empty() && !tok_str.starts_with("<SPECIAL_") {
+                special_by_str.insert(tok_str.clone(), idx as u32);
+            }
+            let is_user_defined = token_types.is_some_and(|types| types[idx] == 4);
+            let is_think_tag = matches!(tok_str.as_str(), "[THINK]" | "[/THINK]");
+            let is_control = !is_user_defined && !is_think_tag;
+            special_by_id[idx] = (tok_str.clone(), is_control);
+        }
+
+        // Exact inverse of OpenAI GPT-2 `bytes_to_unicode()` used by `MistralVocab._tekken_tokens`.
+        let mut unicode_to_byte: HashMap<char, u8> = HashMap::with_capacity(256);
+        let mut next_extra = 256u32;
+        for b in 0u8..=255u8 {
+            let is_direct = matches!(b, 33..=126 | 161..=172 | 174..=255);
+            let ch = if is_direct {
+                char::from_u32(b as u32).unwrap()
+            } else {
+                let c = char::from_u32(next_extra).unwrap();
+                next_extra += 1;
+                c
+            };
+            unicode_to_byte.insert(ch, b);
+        }
+
+        let mut encoder: FxMap<Vec<u8>, u32> =
+            HashMap::with_capacity_and_hasher(bpe_vocab_size, Default::default());
+        let mut decoder = vec![Vec::new(); bpe_vocab_size];
+
+        for (rank, tok_str) in tokens[num_special..].iter().enumerate() {
+            let mut bytes = Vec::with_capacity(tok_str.len());
+            for ch in tok_str.chars() {
+                if let Some(&b) = unicode_to_byte.get(&ch) {
+                    bytes.push(b);
+                } else {
+                    let mut tmp = [0u8; 4];
+                    bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                }
+            }
+            decoder[rank] = bytes.clone();
+            encoder.insert(bytes, rank as u32);
+        }
+
+        let tok = Self {
+            num_special_tokens: num_special as u32,
+            vocab_size,
+            encoder,
+            decoder,
+            special_by_id,
+            special_by_str,
+            chunk_memo: RwLock::new(HashMap::with_capacity_and_hasher(2048, Default::default())),
+        };
+        let _ = tok.save_binary_cache(&cache_path);
+        Ok(tok)
+    }
+
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
         let cache_path = vocab_cache_path(model_dir);
         if let Ok(tok) = Self::load_binary_cache(&cache_path) {

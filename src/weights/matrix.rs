@@ -10,8 +10,8 @@ use anyhow::{bail, ensure, Context, Result};
 use crate::memory;
 use crate::metal::MtlBuf;
 
-use super::safetensors::SafetensorsStore;
 use super::scales::zstd_decompress_into;
+use super::source::WeightSource;
 
 #[derive(Clone, Copy)]
 pub struct Bf16MatrixView<'a> {
@@ -107,12 +107,22 @@ pub struct EmbeddingTable<'a> {
     stored_bytes: u64,
 }
 
+enum TieredSource<'a> {
+    Safetensors {
+        store: &'a super::safetensors::SafetensorsStore,
+        shard_idx: usize,
+        data_start: usize,
+    },
+    Gguf {
+        store: &'a super::gguf::GgufStore,
+        tensor_name: String,
+    },
+}
+
 struct TieredEmbedding<'a> {
     hot_data: Vec<u8>,
     hot_rows: usize,
-    store: &'a SafetensorsStore,
-    shard_idx: usize,
-    data_start: usize,
+    source: TieredSource<'a>,
     rare_cache: RwLock<HashMap<usize, Vec<u8>>>,
     rare_cap: usize,
 }
@@ -132,29 +142,45 @@ impl<'a> EmbeddingTable<'a> {
     }
 
     pub fn from_store_tiered(
-        store: &'a SafetensorsStore,
+        store: &'a WeightSource,
         name: &str,
         vocab_size: usize,
         cols: usize,
     ) -> Result<Self> {
-        let meta = store.meta(name)?;
-        ensure!(
-            meta.dtype == "BF16",
-            "tensor '{name}' dtype {} != BF16",
-            meta.dtype
-        );
-        ensure!(
-            meta.shape == [vocab_size, cols],
-            "tensor '{name}' shape {:?} != [{vocab_size}, {cols}]",
-            meta.shape
-        );
         let row_bytes = cols * 2;
-        ensure!(meta.end - meta.start == vocab_size * row_bytes);
-
         let hot_rows = vocab_size.min(Self::HOT_PREFIX_ROWS);
         let hot_bytes = hot_rows * row_bytes;
         let mut hot_data = memory::try_vec(hot_bytes, 0u8, "tiered embedding hot prefix")?;
-        store.read_range_into(meta.shard_idx, meta.start, &mut hot_data)?;
+
+        let source = match store {
+            WeightSource::Safetensors(st) => {
+                let meta = st.meta(name)?;
+                ensure!(
+                    meta.dtype == "BF16",
+                    "tensor '{name}' dtype {} != BF16",
+                    meta.dtype
+                );
+                ensure!(
+                    meta.shape == [vocab_size, cols],
+                    "tensor '{name}' shape {:?} != [{vocab_size}, {cols}]",
+                    meta.shape
+                );
+                ensure!(meta.end - meta.start == vocab_size * row_bytes);
+                st.read_range_into(meta.shard_idx, meta.start, &mut hot_data)?;
+                TieredSource::Safetensors {
+                    store: st,
+                    shard_idx: meta.shard_idx,
+                    data_start: meta.start,
+                }
+            }
+            WeightSource::Gguf(g) => {
+                g.read_prefix_bf16(name, vocab_size, cols, hot_rows, &mut hot_data)?;
+                TieredSource::Gguf {
+                    store: g,
+                    tensor_name: name.to_string(),
+                }
+            }
+        };
 
         let rare_cap = vocab_size
             .saturating_sub(hot_rows)
@@ -167,9 +193,7 @@ impl<'a> EmbeddingTable<'a> {
             tiered: Some(TieredEmbedding {
                 hot_data,
                 hot_rows,
-                store,
-                shard_idx: meta.shard_idx,
-                data_start: meta.start,
+                source,
                 rare_cache: RwLock::new(HashMap::with_capacity(rare_cap.min(512))),
                 rare_cap,
             }),
@@ -244,13 +268,38 @@ impl<'a> EmbeddingTable<'a> {
                 }
             }
             let mut row = memory::try_vec(row_bytes, 0u8, "rare token embedding row")?;
-            let off = tiered.data_start + token_id * row_bytes;
-            tiered
-                .store
-                .read_range_into(tiered.shard_idx, off, &mut row)
-                .with_context(|| format!("failed to pread rare tok_embeddings row {token_id}"))?;
-            for d in 0..self.cols {
-                out[d] = crate::kernels::bf16_le_to_f32(row[2 * d], row[2 * d + 1]);
+            match &tiered.source {
+                TieredSource::Safetensors {
+                    store,
+                    shard_idx,
+                    data_start,
+                } => {
+                    let off = data_start + token_id * row_bytes;
+                    store
+                        .read_range_into(*shard_idx, off, &mut row)
+                        .with_context(|| {
+                            format!("failed to pread rare tok_embeddings row {token_id}")
+                        })?;
+                    for d in 0..self.cols {
+                        out[d] = crate::kernels::bf16_le_to_f32(row[2 * d], row[2 * d + 1]);
+                    }
+                }
+                TieredSource::Gguf { store, tensor_name } => {
+                    store
+                        .read_row_f32(tensor_name, token_id, self.cols, out)
+                        .with_context(|| {
+                            format!("failed to read rare GGUF tok_embeddings row {token_id}")
+                        })?;
+                    for d in 0..self.cols {
+                        let bf = half::bf16::from_f32(out[d]);
+                        // Round `out[d]` through BF16 on cache miss so misses and hits (and
+                        // full-resident BF16 embeddings) are bit-identical.
+                        out[d] = bf.to_f32();
+                        let b = bf.to_le_bytes();
+                        row[2 * d] = b[0];
+                        row[2 * d + 1] = b[1];
+                    }
+                }
             }
             if tiered.rare_cap > 0 {
                 let mut cache = tiered.rare_cache.write().unwrap();

@@ -14,7 +14,7 @@ use crate::prompt::{build_chat_prompt, build_completion_prompt, encode_user_part
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::state::{GdpLayerState, HiStatePrefixCache, ModelState};
 use crate::tokenizer::{ChatMessage, FormattedPrompt, TekkenTokenizer, TOK_EOS};
-use crate::weights::{ExpertStore, SafetensorsStore};
+use crate::weights::{ExpertStore, WeightSource};
 
 use super::{
     is_retryable_batch_scratch_error, FinishReason, GenerateEvent, GenerateRequest,
@@ -175,7 +175,7 @@ pub(super) fn maybe_save_radix_boundary(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_generate<E: ExpertStore>(
     model: &NemoChonkModel<'_, E>,
-    store: &SafetensorsStore,
+    store: &WeightSource,
     tokenizer: &TekkenTokenizer,
     state: &mut ModelState,
     prefix_cache: &mut HiStatePrefixCache,

@@ -72,6 +72,9 @@ struct SharedPool {
 pub struct SpinPool {
     shared: std::sync::Arc<SharedPool>,
     handles: Vec<thread::JoinHandle<()>>,
+    /// Serializes concurrent callers to `execute` so `SpinPool` is unconditionally sound as a
+    /// `Sync` type (~8–10 ns uncontended via `os_unfair_lock` on macOS).
+    exec_lock: std::sync::Mutex<()>,
 }
 
 impl Drop for SpinPool {
@@ -141,7 +144,11 @@ impl SpinPool {
             }));
         }
 
-        Self { shared, handles }
+        Self {
+            shared,
+            handles,
+            exec_lock: std::sync::Mutex::new(()),
+        }
     }
 
     #[inline]
@@ -164,6 +171,8 @@ impl SpinPool {
     where
         F: Fn(usize, usize) + Sync,
     {
+        let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         let n = self.shared.n_threads;
         if n <= 1 {
             f(0, 1);
@@ -178,6 +187,19 @@ impl SpinPool {
         let fn_ptr: TaskFn = trampoline::<F>;
         let ctx_ptr = (&f as *const F) as *mut ();
 
+        struct WorkerWaitGuard<'a> {
+            shared: &'a SharedPool,
+            want: usize,
+        }
+        impl Drop for WorkerWaitGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                while self.shared.done.load(Ordering::Acquire) < self.want {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
         self.shared
             .task_fn
             .store(fn_ptr as *mut (), Ordering::Relaxed);
@@ -186,14 +208,14 @@ impl SpinPool {
         let next_gen = self.shared.gen.load(Ordering::Relaxed).wrapping_add(1);
         self.shared.gen.store(next_gen, Ordering::Release);
 
+        // Ensure all `n - 1` workers finish before `f` or `_guard` drops, even if `f(0, n)` unwinds.
+        let _wait = WorkerWaitGuard {
+            shared: &self.shared,
+            want: n - 1,
+        };
+
         // Run slice 0 on the main thread.
         f(0, n);
-
-        // Wait for all `n - 1` workers to finish.
-        let want = n - 1;
-        while self.shared.done.load(Ordering::Acquire) < want {
-            std::hint::spin_loop();
-        }
     }
 }
 
@@ -218,5 +240,27 @@ mod tests {
         });
         let total: u64 = partials.iter().sum();
         assert_eq!(total, 500_500);
+
+        // Concurrent callers sharing one SpinPool must serialize cleanly with exact results.
+        let pool = std::sync::Arc::new(pool);
+        let handles: Vec<_> = (1u64..=4)
+            .map(|mult| {
+                let p = std::sync::Arc::clone(&pool);
+                thread::spawn(move || {
+                    for _ in 0..16 {
+                        let acc = AtomicUsize::new(0);
+                        p.execute(|tid, n| {
+                            let base = (tid + 1) * (mult as usize);
+                            acc.fetch_add(base + n, Ordering::Relaxed);
+                        });
+                        // sum_{tid=0..4} ((tid+1)*mult + 4) = 10*mult + 16
+                        assert_eq!(acc.load(Ordering::Relaxed), (10 * mult as usize) + 16);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

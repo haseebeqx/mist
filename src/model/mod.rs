@@ -28,7 +28,7 @@ use crate::metal::MtlBuf;
 use crate::mtp::MtpHead;
 use crate::sampler::Sampler;
 use crate::state::ModelState;
-use crate::weights::{Bf16Matrix, EmbeddingTable, ExpertBlobFile, ExpertStore, SafetensorsStore};
+use crate::weights::{Bf16Matrix, EmbeddingTable, ExpertBlobFile, ExpertStore, WeightSource};
 
 /// Pre-transformed wide-residual branch weights (`num_streams` = 3).
 struct WideConnection {
@@ -38,27 +38,13 @@ struct WideConnection {
 }
 
 impl WideConnection {
-    fn load(
-        store: &SafetensorsStore,
-        prefix: &str,
-        n_streams: usize,
-        max_forget: f32,
-    ) -> Result<Self> {
-        let read_logit =
-            store.load_f32_vec(&format!("{prefix}.reader.read_logit"), &[n_streams])?;
-        let write_logit =
-            store.load_f32_vec(&format!("{prefix}.writer.write_logit"), &[n_streams])?;
-        let ret_logit = store.load_f32_vec(
-            &format!("{prefix}.writer.discount.retention_logit"),
-            &[n_streams],
-        )?;
+    fn load(store: &WeightSource, prefix: &str, n_streams: usize, max_forget: f32) -> Result<Self> {
+        let (read, write, retain) =
+            store.load_wide_connection_params(prefix, n_streams, max_forget)?;
         Ok(Self {
-            read: read_logit.into_iter().map(sigmoid).collect(),
-            write: write_logit.into_iter().map(|x| 2.0 * sigmoid(x)).collect(),
-            retain: ret_logit
-                .into_iter()
-                .map(|x| 1.0 - max_forget * sigmoid(-x))
-                .collect(),
+            read,
+            write,
+            retain,
         })
     }
 }

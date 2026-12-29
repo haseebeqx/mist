@@ -21,14 +21,14 @@ use crate::memory::{self};
 use crate::metal::MtlBuf;
 use crate::sampler::{DraftProposal, Sampler};
 use crate::state::{DsaLayerState, ModelState};
-use crate::weights::{Bf16Matrix, EmbeddingTable, ExpertBlobFile, Mxfp4Matrix, SafetensorsStore};
+use crate::weights::{Bf16Matrix, EmbeddingTable, ExpertBlobFile, Mxfp4Matrix, WeightSource};
 
 use cache::MtpExpertCache;
 
 /// Complete native NemoChonk MTP-3 module loaded directly from `mtp_layers.0.*`.
 /// Runs 100% on Metal 3 GPU when `metal_enabled` is true (with CPU fallback for `--cpu`).
 pub struct MtpHead<'a> {
-    store: &'a SafetensorsStore,
+    store: &'a WeightSource,
     pub metal_enabled: bool,
     #[allow(dead_code)]
     pub depth: usize,
@@ -105,7 +105,7 @@ pub struct ConfidenceGate {
 
 impl<'a> MtpHead<'a> {
     pub fn try_load(
-        store: &'a SafetensorsStore,
+        store: &'a WeightSource,
         p: &MistralParams,
         to_mtl: bool,
         fr_spec_vocab: usize,

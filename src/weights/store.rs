@@ -17,11 +17,11 @@ use crate::pool::CacheAligned;
 
 use super::expert::{ExpertBacking, ExpertBlob, ExpertStore, ExpertStoreStats, ExpertWeights};
 use super::memory::{enable_nocache, macos_memory_pressure_level, LoadMode};
-use super::safetensors::{build_expert_locs, build_mtp_expert_locs, ExpertLoc, SafetensorsStore};
 use super::scales::{
     compress_scales_zstd, try_zeroed_bytes, Pezzulli3Scales, ScaleCompressionMode, ScaleData,
     WeightStorage,
 };
+use super::source::{SourceExpertLoc, WeightSource};
 // ---------------------------------------------------------------------------
 // Stage 0 & 3 Upgraded ExpertStore:
 // - 128B-Padded Per-Layer Sharded RwLock fast-path lookup (zero global Mutex on hits!)
@@ -200,7 +200,7 @@ impl ExpertBlobFile {
     const MAGIC: &'static [u8; 8] = b"MISTEB01";
     const HEADER_BYTES: usize = 16384; // 1 APFS page
 
-    fn fingerprint(store: &SafetensorsStore) -> u64 {
+    pub(crate) fn fingerprint(store: &WeightSource) -> u64 {
         let mut h = 0xcbf29ce484222325u64;
         for b in store.shard_count().to_le_bytes() {
             h ^= b as u64;
@@ -216,12 +216,18 @@ impl ExpertBlobFile {
                 h = h.wrapping_mul(0x100000001b3);
             }
         }
+        if let Some(g) = store.gguf() {
+            for b in g.content_fingerprint().to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
         h
     }
 
     /// Default persistent cache path for the 1-blob APFS-aligned expert store,
     /// keyed by the checkpoint's exact safetensors fingerprint.
-    pub fn default_path(store: &SafetensorsStore) -> Option<PathBuf> {
+    pub fn default_path(store: &WeightSource) -> Option<PathBuf> {
         let home = std::env::var_os("HOME")?;
         let fp = Self::fingerprint(store);
         Some(
@@ -234,7 +240,7 @@ impl ExpertBlobFile {
     #[allow(clippy::too_many_arguments)]
     pub fn open_or_build(
         path: &Path,
-        store: &SafetensorsStore,
+        store: &WeightSource,
         moe_layer_indices: &[usize],
         num_experts: usize,
         latent_dim: usize,
@@ -305,15 +311,10 @@ impl ExpertBlobFile {
                 fs::create_dir_all(parent)?;
             }
         }
-        let main_locs = build_expert_locs(
-            store,
-            moe_layer_indices,
-            num_experts,
-            latent_dim,
-            hidden_dim,
-        )?;
+        let main_locs =
+            store.build_expert_locs(moe_layer_indices, num_experts, latent_dim, hidden_dim)?;
         let mtp_locs = if num_mtp > 0 {
-            build_mtp_expert_locs(store, num_experts, latent_dim, hidden_dim)?
+            store.build_mtp_expert_locs(num_experts, latent_dim, hidden_dim)?
         } else {
             Vec::new()
         };
@@ -359,20 +360,12 @@ impl ExpertBlobFile {
                     };
                     let mut buf =
                         memory::try_vec(raw_slab_len, 0u8, "expert blob build slot buffer")?;
-                    store.read_range_into(l1.w_shard, l1.w_start, &mut buf[..w1_w_len])?;
-                    store.read_range_into(
-                        l2.w_shard,
-                        l2.w_start,
-                        &mut buf[w1_w_len..w1_w_len + w2_w_len],
-                    )?;
                     let s1_off = w1_w_len + w2_w_len;
-                    let s2_off = s1_off + w1_s_len;
-                    store.read_range_into(l1.s_shard, l1.s_start, &mut buf[s1_off..s2_off])?;
-                    store.read_range_into(
-                        l2.s_shard,
-                        l2.s_start,
-                        &mut buf[s2_off..raw_slab_len],
-                    )?;
+                    let (w_part, s_part) = buf.split_at_mut(s1_off);
+                    let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
+                    let (s1_dst, s2_dst) = s_part.split_at_mut(w1_s_len);
+                    store.read_expert_matrix_into(l1, w1_dst, s1_dst)?;
+                    store.read_expert_matrix_into(l2, w2_dst, s2_dst)?;
                     let off = (Self::HEADER_BYTES + slot * slot_stride) as u64;
                     #[cfg(unix)]
                     out_file.write_all_at(&buf, off)?;
@@ -421,14 +414,14 @@ type ScaleCompSender = Mutex<mpsc::SyncSender<(usize, Arc<ExpertBlob>)>>;
 type ExpertBlobRead = (Arc<ExpertBlob>, Option<(Vec<u8>, Vec<u8>)>);
 
 pub struct LruExpertStore<'a> {
-    store: &'a SafetensorsStore,
+    store: &'a WeightSource,
     blob_file: Option<Arc<ExpertBlobFile>>,
     #[allow(dead_code)]
     n_layers: usize,
     num_experts: usize,
     latent_dim: usize,
     hidden_dim: usize,
-    locs: Vec<ExpertLoc>,
+    locs: Vec<SourceExpertLoc>,
     total_bytes: u64,
     budget_bytes: u64,
     scale_mode: ScaleCompressionMode,
@@ -454,7 +447,7 @@ pub struct LruExpertStore<'a> {
 impl<'a> LruExpertStore<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        store: &'a SafetensorsStore,
+        store: &'a WeightSource,
         moe_layer_indices: &[usize],
         num_experts: usize,
         latent_dim: usize,
@@ -464,15 +457,10 @@ impl<'a> LruExpertStore<'a> {
         metal_enabled: bool,
         blob_file: Option<Arc<ExpertBlobFile>>,
     ) -> Result<Self> {
-        let locs = build_expert_locs(
-            store,
-            moe_layer_indices,
-            num_experts,
-            latent_dim,
-            hidden_dim,
-        )?;
+        let locs =
+            store.build_expert_locs(moe_layer_indices, num_experts, latent_dim, hidden_dim)?;
         let n_layers = moe_layer_indices.len();
-        let total_bytes = locs.iter().map(ExpertLoc::byte_len).sum();
+        let total_bytes = locs.iter().map(SourceExpertLoc::byte_len).sum();
 
         let layer_shards: LayerShards = {
             let mut shards = memory::try_vec_with_capacity(n_layers, "expert cache layer shards")?;
@@ -630,11 +618,11 @@ impl<'a> LruExpertStore<'a> {
         })
     }
 
-    fn read_expert_blob(&self, key: usize, loc: &ExpertLoc) -> Result<ExpertBlobRead> {
-        let w1_w_len = loc.w1.w_end - loc.w1.w_start;
-        let w2_w_len = loc.w2.w_end - loc.w2.w_start;
-        let w1_s_len = loc.w1.s_end - loc.w1.s_start;
-        let w2_s_len = loc.w2.s_end - loc.w2.s_start;
+    fn read_expert_blob(&self, key: usize, loc: &SourceExpertLoc) -> Result<ExpertBlobRead> {
+        let w1_w_len = loc.w1.w_len();
+        let w2_w_len = loc.w2.w_len();
+        let w1_s_len = loc.w1.s_len();
+        let w2_s_len = loc.w2.s_len();
         let total_w = w1_w_len + w2_w_len;
 
         // Fast Path: Single-Slab Recycled UMA MtlBuf (w1_w + w2_w + w1_s + w2_s in ONE MTLBuffer!).
@@ -670,26 +658,13 @@ impl<'a> LruExpertStore<'a> {
                 if let Some(ref bf) = self.blob_file {
                     bf.read_slot_into(key, &mut dst[..total_slab])?;
                 } else {
-                    self.store.read_range_into(
-                        loc.w1.w_shard,
-                        loc.w1.w_start,
-                        &mut dst[..w1_w_len],
-                    )?;
-                    self.store.read_range_into(
-                        loc.w2.w_shard,
-                        loc.w2.w_start,
-                        &mut dst[w1_w_len..total_w],
-                    )?;
-                    self.store.read_range_into(
-                        loc.w1.s_shard,
-                        loc.w1.s_start,
-                        &mut dst[s1_off..s2_off],
-                    )?;
-                    self.store.read_range_into(
-                        loc.w2.s_shard,
-                        loc.w2.s_start,
-                        &mut dst[s2_off..total_slab],
-                    )?;
+                    let (w_part, s_part) = dst[..total_slab].split_at_mut(total_w);
+                    let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
+                    let (s1_dst, s2_dst) = s_part.split_at_mut(w1_s_len);
+                    self.store
+                        .read_expert_matrix_into(&loc.w1, w1_dst, s1_dst)?;
+                    self.store
+                        .read_expert_matrix_into(&loc.w2, w2_dst, s2_dst)?;
                 }
                 let s_stored = (w1_s_len + w2_s_len) as u64;
                 let blob = Arc::new(ExpertBlob {
@@ -755,6 +730,8 @@ impl<'a> LruExpertStore<'a> {
             s2_raw.copy_from_slice(&scratch[s2_off..total_slab]);
             (w, s1_raw, s2_raw)
         } else {
+            let mut w1_s_raw = try_zeroed_bytes(w1_s_len, "expert scale w1 read")?;
+            let mut w2_s_raw = try_zeroed_bytes(w2_s_len, "expert scale w2 read")?;
             let weights = if self.metal_enabled {
                 let recycled = {
                     let mut g = self.slab_pool.lock().unwrap();
@@ -772,34 +749,22 @@ impl<'a> LruExpertStore<'a> {
                         })?
                     }
                 };
-                let dst = mb.as_bytes_mut();
+                let (w1_dst, w2_dst) = mb.as_bytes_mut()[..total_w].split_at_mut(w1_w_len);
                 self.store
-                    .read_range_into(loc.w1.w_shard, loc.w1.w_start, &mut dst[..w1_w_len])?;
-                self.store.read_range_into(
-                    loc.w2.w_shard,
-                    loc.w2.w_start,
-                    &mut dst[w1_w_len..total_w],
-                )?;
+                    .read_expert_matrix_into(&loc.w1, w1_dst, &mut w1_s_raw)?;
+                self.store
+                    .read_expert_matrix_into(&loc.w2, w2_dst, &mut w2_s_raw)?;
                 WeightStorage::Metal(mb)
             } else {
                 let _transient = memory::reserve_transient(total_w as u64, "expert weight read")?;
                 let mut v = try_zeroed_bytes(total_w, "expert weight read")?;
+                let (w1_dst, w2_dst) = v[..total_w].split_at_mut(w1_w_len);
                 self.store
-                    .read_range_into(loc.w1.w_shard, loc.w1.w_start, &mut v[..w1_w_len])?;
-                self.store.read_range_into(
-                    loc.w2.w_shard,
-                    loc.w2.w_start,
-                    &mut v[w1_w_len..total_w],
-                )?;
+                    .read_expert_matrix_into(&loc.w1, w1_dst, &mut w1_s_raw)?;
+                self.store
+                    .read_expert_matrix_into(&loc.w2, w2_dst, &mut w2_s_raw)?;
                 WeightStorage::Cpu(v)
             };
-
-            let mut w1_s_raw = try_zeroed_bytes(w1_s_len, "expert scale w1 read")?;
-            let mut w2_s_raw = try_zeroed_bytes(w2_s_len, "expert scale w2 read")?;
-            self.store
-                .read_range_into(loc.w1.s_shard, loc.w1.s_start, &mut w1_s_raw)?;
-            self.store
-                .read_range_into(loc.w2.s_shard, loc.w2.s_start, &mut w2_s_raw)?;
             (weights, w1_s_raw, w2_s_raw)
         };
 
@@ -1340,11 +1305,11 @@ impl<'a> ExpertStore for LruExpertStore<'a> {
 }
 
 pub struct MmapExpertStore<'a> {
-    store: &'a SafetensorsStore,
+    store: &'a WeightSource,
     num_experts: usize,
     latent_dim: usize,
     hidden_dim: usize,
-    locs: Vec<ExpertLoc>,
+    locs: Vec<SourceExpertLoc>,
     total_bytes: u64,
     fetches: AtomicU64,
     bytes_logical: AtomicU64,
@@ -1352,21 +1317,20 @@ pub struct MmapExpertStore<'a> {
 
 impl<'a> MmapExpertStore<'a> {
     pub fn new(
-        store: &'a SafetensorsStore,
+        store: &'a WeightSource,
         moe_layer_indices: &[usize],
         num_experts: usize,
         latent_dim: usize,
         hidden_dim: usize,
     ) -> Result<Self> {
+        ensure!(
+            !store.is_gguf(),
+            "MmapExpertStore does not support GGUF checkpoints (use LruExpertStore)"
+        );
         ensure!(store.load_mode() == LoadMode::Mmap);
-        let locs = build_expert_locs(
-            store,
-            moe_layer_indices,
-            num_experts,
-            latent_dim,
-            hidden_dim,
-        )?;
-        let total_bytes = locs.iter().map(ExpertLoc::byte_len).sum();
+        let locs =
+            store.build_expert_locs(moe_layer_indices, num_experts, latent_dim, hidden_dim)?;
+        let total_bytes = locs.iter().map(SourceExpertLoc::byte_len).sum();
         Ok(Self {
             store,
             num_experts,

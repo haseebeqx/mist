@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use crate::config::MistralParams;
 use crate::memory::{self, MemoryAccount};
 use crate::metal::MtlBuf;
-use crate::weights::{build_mtp_expert_locs, ExpertBlobFile, Mxfp4Loc, SafetensorsStore};
+use crate::weights::{ExpertBlobFile, ExpertMatrixLoc, WeightSource};
 
 pub(super) enum MtpExpertStorage {
     Cpu(Vec<u8>),
@@ -144,7 +144,7 @@ pub(super) struct MtpCacheShared {
 }
 
 pub(super) struct MtpExpertCache {
-    pub(super) locs: Vec<(Mxfp4Loc, Mxfp4Loc)>,
+    pub(super) locs: Vec<(ExpertMatrixLoc, ExpertMatrixLoc)>,
     pub(super) blob_file: Option<Arc<ExpertBlobFile>>,
     pub(super) shared: Arc<MtpCacheShared>,
     pub(super) latent_dim: usize,
@@ -161,13 +161,12 @@ impl Drop for MtpExpertCache {
 
 impl MtpExpertCache {
     pub(super) fn new(
-        store: &SafetensorsStore,
+        store: &WeightSource,
         p: &MistralParams,
         metal_enabled: bool,
         blob_file: Option<Arc<ExpertBlobFile>>,
     ) -> Result<Self> {
-        let locs = build_mtp_expert_locs(
-            store,
+        let locs = store.build_mtp_expert_locs(
             p.moe.num_experts,
             p.moe.expert_latent_dim,
             p.moe.expert_hidden_dim,
@@ -250,22 +249,15 @@ impl MtpExpertCache {
 
     pub(super) fn blob_bytes(&self, eid: usize) -> u64 {
         let (l1, l2) = &self.locs[eid];
-        ((l1.w_end - l1.w_start)
-            + (l2.w_end - l2.w_start)
-            + (l1.s_end - l1.s_start)
-            + (l2.s_end - l2.s_start)) as u64
+        l1.byte_len() + l2.byte_len()
     }
 
-    pub(super) fn read_blob(
-        &self,
-        store: &SafetensorsStore,
-        eid: usize,
-    ) -> Result<Arc<MtpExpertBlob>> {
+    pub(super) fn read_blob(&self, store: &WeightSource, eid: usize) -> Result<Arc<MtpExpertBlob>> {
         let (l1, l2) = &self.locs[eid];
-        let w1_w_len = l1.w_end - l1.w_start;
-        let w2_w_len = l2.w_end - l2.w_start;
-        let s1_len = l1.s_end - l1.s_start;
-        let s2_len = l2.s_end - l2.s_start;
+        let w1_w_len = l1.w_len();
+        let w2_w_len = l2.w_len();
+        let s1_len = l1.s_len();
+        let s2_len = l2.s_len();
         let s1_off = w1_w_len + w2_w_len;
         let s2_off = s1_off + s1_len;
         let total = s2_off + s2_len;
@@ -281,31 +273,25 @@ impl MtpExpertCache {
                     bf.read_slot_into(bf.num_main_experts + eid, &mut dst[..total])
                         .context("mtp 1-blob read")?;
                 } else {
+                    let (w_part, s_part) = dst[..total].split_at_mut(s1_off);
+                    let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
+                    let (s1_dst, s2_dst) = s_part.split_at_mut(s1_len);
                     store
-                        .read_range_into(l1.w_shard, l1.w_start, &mut dst[..w1_w_len])
+                        .read_expert_matrix_into(l1, w1_dst, s1_dst)
                         .context("mtp expert read")?;
                     store
-                        .read_range_into(l2.w_shard, l2.w_start, &mut dst[w1_w_len..s1_off])
-                        .context("mtp expert read")?;
-                    store
-                        .read_range_into(l1.s_shard, l1.s_start, &mut dst[s1_off..s2_off])
-                        .context("mtp expert read")?;
-                    store
-                        .read_range_into(l2.s_shard, l2.s_start, &mut dst[s2_off..total])
+                        .read_expert_matrix_into(l2, w2_dst, s2_dst)
                         .context("mtp expert read")?;
                 }
             } else {
+                let (w_part, s_part) = dst[..total].split_at_mut(s1_off);
+                let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
+                let (s1_dst, s2_dst) = s_part.split_at_mut(s1_len);
                 store
-                    .read_range_into(l1.w_shard, l1.w_start, &mut dst[..w1_w_len])
+                    .read_expert_matrix_into(l1, w1_dst, s1_dst)
                     .context("mtp expert read")?;
                 store
-                    .read_range_into(l2.w_shard, l2.w_start, &mut dst[w1_w_len..s1_off])
-                    .context("mtp expert read")?;
-                store
-                    .read_range_into(l1.s_shard, l1.s_start, &mut dst[s1_off..s2_off])
-                    .context("mtp expert read")?;
-                store
-                    .read_range_into(l2.s_shard, l2.s_start, &mut dst[s2_off..total])
+                    .read_expert_matrix_into(l2, w2_dst, s2_dst)
                     .context("mtp expert read")?;
             }
             return Ok(Arc::new(MtpExpertBlob {
@@ -328,31 +314,25 @@ impl MtpExpertCache {
                 bf.read_slot_into(bf.num_main_experts + eid, &mut buf[..total])
                     .context("mtp 1-blob read")?;
             } else {
+                let (w_part, s_part) = buf[..total].split_at_mut(s1_off);
+                let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
+                let (s1_dst, s2_dst) = s_part.split_at_mut(s1_len);
                 store
-                    .read_range_into(l1.w_shard, l1.w_start, &mut buf[..w1_w_len])
+                    .read_expert_matrix_into(l1, w1_dst, s1_dst)
                     .context("mtp expert read")?;
                 store
-                    .read_range_into(l2.w_shard, l2.w_start, &mut buf[w1_w_len..s1_off])
-                    .context("mtp expert read")?;
-                store
-                    .read_range_into(l1.s_shard, l1.s_start, &mut buf[s1_off..s2_off])
-                    .context("mtp expert read")?;
-                store
-                    .read_range_into(l2.s_shard, l2.s_start, &mut buf[s2_off..total])
+                    .read_expert_matrix_into(l2, w2_dst, s2_dst)
                     .context("mtp expert read")?;
             }
         } else {
+            let (w_part, s_part) = buf[..total].split_at_mut(s1_off);
+            let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
+            let (s1_dst, s2_dst) = s_part.split_at_mut(s1_len);
             store
-                .read_range_into(l1.w_shard, l1.w_start, &mut buf[..w1_w_len])
+                .read_expert_matrix_into(l1, w1_dst, s1_dst)
                 .context("mtp expert read")?;
             store
-                .read_range_into(l2.w_shard, l2.w_start, &mut buf[w1_w_len..s1_off])
-                .context("mtp expert read")?;
-            store
-                .read_range_into(l1.s_shard, l1.s_start, &mut buf[s1_off..s2_off])
-                .context("mtp expert read")?;
-            store
-                .read_range_into(l2.s_shard, l2.s_start, &mut buf[s2_off..total])
+                .read_expert_matrix_into(l2, w2_dst, s2_dst)
                 .context("mtp expert read")?;
         }
         Ok(Arc::new(MtpExpertBlob {
@@ -366,7 +346,7 @@ impl MtpExpertCache {
         }))
     }
 
-    pub(super) fn get(&self, store: &SafetensorsStore, eid: usize) -> Result<Arc<MtpExpertBlob>> {
+    pub(super) fn get(&self, store: &WeightSource, eid: usize) -> Result<Arc<MtpExpertBlob>> {
         if let Some(ref b) = *self.shared.slots[eid].read().unwrap() {
             if self.shared.max_slots < self.shared.slots.len() {
                 let mut lru = self.shared.lru.lock().unwrap();
@@ -435,7 +415,7 @@ impl MtpExpertCache {
     }
 
     /// Parallel NVMe prefetch of cold MTP experts (overlapped with Metal DSA + shared expert!).
-    pub(super) fn prefetch(&self, store: &SafetensorsStore, eids: &[usize]) {
+    pub(super) fn prefetch(&self, store: &WeightSource, eids: &[usize]) {
         let misses: Vec<usize> = eids
             .iter()
             .copied()

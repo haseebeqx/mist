@@ -14,7 +14,7 @@ use crate::vision::{
     build_image_token_grid, compute_image_token_grid, load_image_source, preprocess_image,
     VisionEncoder,
 };
-use crate::weights::SafetensorsStore;
+use crate::weights::WeightSource;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -649,7 +649,7 @@ pub fn count_prompt_tokens(
 /// so zero RAM is taken from the MoE expert cache during LLM decode.
 pub fn encode_raw_messages(
     params: &MistralParams,
-    store: &SafetensorsStore,
+    store: &WeightSource,
     raw_messages: &[RawChatMessage],
     use_metal: bool,
     log_vision: bool,
@@ -738,7 +738,7 @@ pub fn encode_raw_messages(
 
 pub fn encode_user_parts(
     params: &MistralParams,
-    store: &SafetensorsStore,
+    store: &WeightSource,
     text: &str,
     images: &[String],
     use_metal: bool,
@@ -753,7 +753,7 @@ pub fn encode_user_parts(
 #[allow(clippy::too_many_arguments)]
 pub fn build_chat_prompt(
     params: &MistralParams,
-    store: &SafetensorsStore,
+    store: &WeightSource,
     tokenizer: &TekkenTokenizer,
     settings: &ModelSettings,
     system: Option<&str>,
@@ -771,7 +771,7 @@ pub fn build_chat_prompt(
 #[allow(clippy::too_many_arguments)]
 pub fn build_completion_prompt(
     params: &MistralParams,
-    store: &SafetensorsStore,
+    store: &WeightSource,
     tokenizer: &TekkenTokenizer,
     prompt: &str,
     suffix: Option<&str>,

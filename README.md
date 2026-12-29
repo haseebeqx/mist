@@ -16,7 +16,7 @@ It supports two models:
 - **Mistral 5 Nano:** `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total, 7B active)
 - **Mistral 5 Flash:** `mistralai/NemoChonk-Flash-422B-A24B-Preview` (422B total, 24B active)
 
-Both load the official BF16 + MXFP4 `safetensors` directly, with no GGUF/MLX conversion and no re-quantization. Output is bit-exact and deterministic across single-session decode, MTP-3 verification, and concurrent multi-session batching, and context goes up to 1,048,576 tokens (1M).
+Both load the official BF16 + MXFP4 `safetensors` directly with no conversion and no re-quantization, keeping output bit-exact and deterministic across single-session decode, MTP-3 verification, and concurrent multi-session batching with up to 1,048,576 tokens (1M) of context. NemoChonk GGUF checkpoints that preserve native `MXFP4` routed experts (single or sharded, such as `MXFP4_MOE` or Unsloth `UD-Q4_K_XL`/`UD-Q8_K_XL`) are also supported directly without re-quantizing experts.
 
 ## Quick start
 
@@ -73,6 +73,7 @@ Other entry points:
 - **Native MTP-3 speculative decoding.** Supports both shortcut-MoE MTP-3 (Nano-95B) and post-attention MTP-3 (Flash-422B), with an `FR-Spec` Top-32K draft head and per-step confidence-gated `Bayes-SVIP` (`L-Exact` for deterministic greedy and `L-Dist` for exact residual rejection sampling). An optional bounded MTP expert LRU is available via `MIST_MTP_EXPERT_BUDGET`. Deep-NVMe streaming is disabled automatically when expert residency is below 15%, since RAM is better spent on the main expert cache (`MIST_FORCE_MTP=1` overrides).
 - **BLAKE3 paged radix prefix cache (`HiState v3`).** Automatic model-fingerprinted exact and branching partial-prefix reuse across turns and HTTP requests, with bit-exact `SplitZip` F32 KV compression, RAM-first `write-back` / `selective` SSD write policies, a rolling 24-hour SSD write budget (`--max-cache-disk-writes`), free-space-aware LRU disk quota (`--max-cache-disk`), 14-day TTL expiry, and live SSD write telemetry in `/health` and `--stats`.
 - **Multimodal vision and structured I/O.** The Pixtral ViT vision tower (`3.11 GiB`) loads on demand and is freed right after image encoding, so it doesn't take RAM from MoE experts. Also supports native tool calling (`tools`/`tool_calls`), `reasoning_content` and `reasoning_effort`, JSON Schema conditioning (`response_format` via `[MODEL_SETTINGS]`), and Fill-In-The-Middle (FIM).
+- **Optional GGUF support for MXFP4-expert NemoChonk checkpoints.** Accepts standalone or multi-shard `.gguf` files (`general.architecture = "nemochonk"`) and Hugging Face GGUF cache handles via a clean `WeightSource` backend enum—leaving `SafetensorsStore` and strict official checkpoint validation completely untouched. Routed MoE experts **must** be native `GGML_TYPE_MXFP4` and are de-interleaved bit-exactly (zero floating-point math, zero lossy re-quantization) into `mist`'s native MXFP4 pipeline; non-MXFP4 expert GGUFs are rejected upfront. Quantized trunk tensors (`Q4_0`–`Q8_0`, `Q2_K`–`Q6_K`, `IQ4_NL`/`IQ4_XS`, `F16`, `F32`) are expanded to BF16 at load time with a clear startup notice, and embedded Tekken vocabularies are read from GGUF metadata when no sibling `tekken.json` is present.
 - **Pure CPU fallback.** `--cpu` runs on Apple Silicon P-cores (`SpinPool` NEON + Apple AMX) when you don't want GPU execution.
 
 ---
@@ -157,6 +158,20 @@ hf download mistralai/NemoChonk-Flash-422B-A24B-Preview
 ```
 
 `mist` automatically discovers cached checkpoints under `HF_HUB_CACHE`, `HF_HOME/hub`, `XDG_CACHE_HOME/huggingface/hub`, and `~/.cache/huggingface/hub` (preferring Nano-95B if both are installed, otherwise falling back to Flash-422B). Pass `--model <org/model>` (optionally `org/model@revision`, resolved from the Hugging Face cache) or `--model /path/to/checkpoint` to select a specific model.
+
+### Using MXFP4-Expert NemoChonk GGUFs (Optional)
+
+If you have a NemoChonk GGUF whose routed experts are native `MXFP4` (single file or sharded `*-00001-of-0000N.gguf`, such as `MXFP4_MOE` or Unsloth `UD-Q4_K_XL` / `UD-Q8_K_XL`), pass its path or Hugging Face handle directly to `--model`:
+
+```bash
+# Single or sharded local GGUF file (reads config & Tekken vocab from GGUF metadata)
+mist serve --model /path/to/NemoChonk-Nano-95B-UD-Q4_K_XL.gguf
+
+# Hugging Face cached GGUF directory (when a single model / shard set is present)
+mist run --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF "Hello!"
+```
+
+Only NemoChonk GGUFs with native `MXFP4` routed experts are accepted: other GGUF architectures and non-MXFP4 expert quantizations (such as `Q4_K_M` or `IQ2_XXS` experts) are rejected cleanly at startup rather than lossily re-quantized. Routed `MXFP4` experts unpack bit-exactly with zero overhead on the official path; if the GGUF's dense trunk tensors are quantized (e.g. `Q8_0` or `Q4_K`), they are expanded to `BF16` at load time and logged on startup. Standalone GGUFs do not bundle the Pixtral vision tower (text and embedded MTP work as expected).
 
 > **First run:** For Nano-95B (`3.19 MiB`/expert), `mist` builds a one-time 16 KiB APFS-aligned expert blob at `~/.cache/mist/experts_<fingerprint>.blob` (`46.2 GiB`) so later startups take under a second. For Flash-422B (`11.16 MiB`/expert), `mist` streams directly from the official safetensors shards (`4-pread-shards`), saturating Apple Silicon NVMe without duplicating `206 GiB` on disk (`MIST_FORCE_BLOB=1` overrides).
 
@@ -468,7 +483,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--model <MODEL_OR_PATH>` | Auto-detected | Hugging Face handle (`org/model` or `org/model@revision`, resolved from local HF cache) or path to an official MXFP4 Mistral checkpoint directory |
+| `--model <MODEL_OR_PATH>` | Auto-detected | Hugging Face handle (`org/model` or `org/model@revision`, resolved from local HF cache), official MXFP4 Mistral checkpoint directory, or path to a NemoChonk `.gguf` file with native `MXFP4` experts (single or sharded) |
 | `--headroom <SIZE>` | `auto` | RAM reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`) |
 | `--prefix-cache <DIR>` | `~/.cache/mist/prefix-cache` | Directory for `HiState v3` prefix cache (`none` disables disk writes while keeping RAM cache) |
 | `--max-cache-disk <SIZE>` | `auto` | Max SSD quota for `HiState v3` (`auto` = `min(64 GiB, 25% of free space)`, `0`/`none` = RAM-only, or e.g. `16G`, `32G`) |
@@ -514,7 +529,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | `src/engine/` | Thread-safe engine handle, worker lifecycle, prefill/decode loop (`generate.rs`), and frontier bench runner (`bench.rs`) |
 | `src/model/` | NemoChonk weights, loader, CPU forward, batched kernels and Metal decode/verify/prefill |
 | `src/state/` | Per-sequence KV/GDP state, split-tiered Metal KV slabs, snapshots and `HiState v3` prefix cache |
-| `src/weights/` | BF16/MXFP4 matrix views, scales, memory plan, safetensors indexing and 1-blob expert store |
+| `src/weights/` | `WeightSource` enum, untouched `SafetensorsStore`, MXFP4-expert GGUF v2/v3 loader, BF16/MXFP4 views, scales, memory plan, and 1-blob expert store |
 | `src/memory/` | Central RAM accounting, reservations, pressure watchdog and fallible allocation helpers |
 | `src/kernels/` | Scalar, NEON and AMX math/matrix kernels plus screened LM head |
 | `src/mtp/` | Native MTP-3 expert cache, CPU draft path and Metal draft/prefill path |
@@ -533,7 +548,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 ## Development & Releases
 
 ```bash
-# Run the full unit and integration test suite (60 tests)
+# Run the full unit and integration test suite (102 tests)
 cargo test --release
 
 # Lint with zero warnings allowed

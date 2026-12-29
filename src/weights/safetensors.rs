@@ -374,6 +374,7 @@ pub(super) struct ExpertLoc {
     pub(super) w2: Mxfp4Loc,
 }
 
+#[allow(dead_code)]
 impl ExpertLoc {
     #[inline]
     pub(super) fn weights_byte_len(&self) -> u64 {
@@ -539,7 +540,8 @@ fn parse_hf_handle(raw: &str) -> Option<HfModelHandle<'_>> {
 }
 
 fn is_checkpoint_dir(dir: &Path) -> bool {
-    dir.join("params.json").exists() && dir.join("consolidated.safetensors.index.json").exists()
+    (dir.join("params.json").exists() && dir.join("consolidated.safetensors.index.json").exists())
+        || super::gguf::is_gguf_path(dir)
 }
 
 fn huggingface_hub_cache_dirs_from(
@@ -645,10 +647,16 @@ fn resolve_hf_repo_dir(repo_dir: &Path, revision: Option<&str>) -> Option<PathBu
 
 fn resolve_local_dir(path: &Path) -> Result<PathBuf> {
     if !path.exists() {
-        bail!("model directory '{}' does not exist", path.display());
+        bail!("model path '{}' does not exist", path.display());
     }
-    if !path.is_dir() {
-        bail!("model path '{}' is not a directory", path.display());
+    if path.is_file() {
+        if super::gguf::is_gguf_path(path) {
+            return Ok(path.to_path_buf());
+        }
+        bail!(
+            "model path '{}' is a file, not a checkpoint directory or .gguf file",
+            path.display()
+        );
     }
     if is_checkpoint_dir(path) {
         return Ok(path.to_path_buf());
@@ -658,7 +666,7 @@ fn resolve_local_dir(path: &Path) -> Result<PathBuf> {
             return Ok(snap);
         }
         bail!(
-            "Hugging Face cache directory '{}' has no complete Mistral checkpoint snapshot (expected params.json and consolidated.safetensors.index.json)",
+            "Hugging Face cache directory '{}' has no complete Mistral checkpoint snapshot (expected params.json and consolidated.safetensors.index.json, or .gguf)",
             path.display()
         );
     }
@@ -723,7 +731,9 @@ fn resolve_model_dir_with_env(
     }
 
     let local = Path::new(raw);
-    if local.is_dir() && (is_checkpoint_dir(local) || local.join("snapshots").is_dir()) {
+    if (local.is_file() && super::gguf::is_gguf_path(local))
+        || (local.is_dir() && (is_checkpoint_dir(local) || local.join("snapshots").is_dir()))
+    {
         return resolve_local_dir(local);
     }
 
@@ -743,7 +753,7 @@ fn resolve_model_dir_with_env(
         let searched = format_cache_dirs(hub_dirs);
         if local.exists() {
             bail!(
-                "model '{raw}' not found in Hugging Face cache (searched: {searched}); local path '{raw}' is also not a complete Mistral checkpoint (missing params.json or consolidated.safetensors.index.json)"
+                "model '{raw}' not found in Hugging Face cache (searched: {searched}); local path '{raw}' is also not a complete Mistral checkpoint (missing params.json, consolidated.safetensors.index.json, or .gguf)"
             );
         }
         let dl_cmd = match handle.revision {
@@ -758,7 +768,7 @@ fn resolve_model_dir_with_env(
                 );
             }
             bail!(
-                "model '{}' was found in Hugging Face cache but has no complete Mistral checkpoint snapshot (missing params.json or consolidated.safetensors.index.json; searched: {searched}). Complete the download with:\n  {dl_cmd}",
+                "model '{}' was found in Hugging Face cache but has no complete Mistral checkpoint snapshot (missing params.json, consolidated.safetensors.index.json, or .gguf; searched: {searched}). Complete the download with:\n  {dl_cmd}",
                 handle.repo_id()
             );
         }
@@ -1048,6 +1058,28 @@ mod tests {
             resolve_model_dir_with_env(Some(&missing_abs), std::slice::from_ref(&hub), Some(&root))
                 .unwrap_err();
         assert!(format!("{err:#}").contains("does not exist"));
+
+        // Direct .gguf file and HF GGUF snapshot resolve cleanly.
+        let gguf_file = root.join("NemoChonk-Nano-MXFP4.gguf");
+        fs::write(&gguf_file, b"GGUF").unwrap();
+        assert_eq!(
+            resolve_model_dir_with_env(Some(&gguf_file), std::slice::from_ref(&hub), Some(&root))
+                .unwrap(),
+            gguf_file
+        );
+        let gguf_repo_snap =
+            hub.join("models--unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/snapshots/abc123");
+        fs::create_dir_all(&gguf_repo_snap).unwrap();
+        fs::write(gguf_repo_snap.join("NemoChonk-UD-Q4_K_XL.gguf"), b"GGUF").unwrap();
+        assert_eq!(
+            resolve_model_dir_with_env(
+                Some(Path::new("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF")),
+                std::slice::from_ref(&hub),
+                Some(&root),
+            )
+            .unwrap(),
+            gguf_repo_snap
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

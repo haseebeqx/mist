@@ -9,7 +9,7 @@ use crate::config::{MistralParams, VisionEncoderConfig};
 use crate::kernels::{gemm_bf16_amx, rms_norm, silu};
 use crate::memory::{self, MemoryAccount};
 use crate::metal::MtlBuf;
-use crate::weights::{Bf16Matrix, SafetensorsStore};
+use crate::weights::{Bf16Matrix, WeightSource};
 
 use super::preprocess::{
     apply_rope_2d_cpu, gelu_tanh, patch_merge_permute, precompute_rope_2d, EncodedImage,
@@ -51,11 +51,7 @@ pub struct VisionEncoder<'a> {
 
 impl<'a> VisionEncoder<'a> {
     /// Load all vision weights directly from official Mistral safetensors shards.
-    pub fn load(
-        params: &MistralParams,
-        store: &'a SafetensorsStore,
-        use_metal: bool,
-    ) -> Result<Self> {
+    pub fn load(params: &MistralParams, store: &'a WeightSource, use_metal: bool) -> Result<Self> {
         let cfg = params
             .vision_encoder
             .clone()

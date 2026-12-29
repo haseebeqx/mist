@@ -4,11 +4,11 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 
 use crate::config::{FfnKind, MistralParams, MixerKind};
-use crate::kernels::{sigmoid, ScreenedLmHead};
+use crate::kernels::ScreenedLmHead;
 use crate::memory;
 use crate::metal::MtlBuf;
 use crate::mtp::MtpHead;
-use crate::weights::{Bf16Matrix, EmbeddingTable, SafetensorsStore};
+use crate::weights::{Bf16Matrix, EmbeddingTable, WeightSource};
 
 use super::{
     BlockWeights, DenseFfnWeights, DsaWeights, ExpertStore, FfnWeights, GdpWeights, MixerWeights,
@@ -27,7 +27,7 @@ fn transpose_conv4(w: &[f32], ch: usize) -> Result<Vec<f32>> {
 impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
     pub fn load(
         params: MistralParams,
-        store: &'a SafetensorsStore,
+        store: &'a WeightSource,
         expert_store: E,
         opts: ModelLoadOptions,
     ) -> Result<Self> {
@@ -70,11 +70,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         } else {
             None
         };
-        let readout_read: Vec<f32> = store
-            .load_f32_vec("wide_residual_readout.read_logit", &[n_streams])?
-            .into_iter()
-            .map(sigmoid)
-            .collect();
+        let readout_read = store.load_sigmoid_vec("wide_residual_readout.read_logit", n_streams)?;
 
         let n_gdp = blocks_spec
             .iter()
@@ -152,20 +148,11 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         )?);
                         let w_fused = Bf16Matrix::from_owned(fused_bytes, total_rows, dim, to_mtl)?;
 
-                        let mut neg_exp_a =
-                            store.load_f32_vec(&format!("{p}.decay.A_log"), &[h])?;
-                        for x in &mut neg_exp_a {
-                            *x = -x.exp();
-                        }
+                        let neg_exp_a = store.load_neg_exp_a(&format!("{p}.decay.A_log"), h)?;
                         let dt_bias = store.load_f32_vec(&format!("{p}.decay.dt_bias"), &[h])?;
                         let o_norm = store.load_f32_vec(&format!("{p}.o_norm.weight"), &[h * v])?;
 
-                        let q_c =
-                            store.load_f32_vec(&format!("{p}.q_conv1d.weight"), &[h * d, k])?;
-                        let k_c =
-                            store.load_f32_vec(&format!("{p}.k_conv1d.weight"), &[h * r * d, k])?;
-                        let v_c =
-                            store.load_f32_vec(&format!("{p}.v_conv1d.weight"), &[h * r * v, k])?;
+                        let (q_c, k_c, v_c) = store.load_gdp_conv1d_qkv(ml, h, d, v, r, k)?;
                         let q_conv1d_t = transpose_conv4(&q_c, h * d)?;
                         let k_conv1d_t = transpose_conv4(&k_c, h * r * d)?;
                         let v_conv1d_t = transpose_conv4(&v_c, h * r * v)?;
@@ -391,14 +378,10 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         } else {
                             None
                         };
-                        let shortcut_read: Vec<f32> = store
-                            .load_f32_vec(
-                                &format!("layers.{fl}.shortcut_moe_reader.read_logit"),
-                                &[n_streams],
-                            )?
-                            .into_iter()
-                            .map(sigmoid)
-                            .collect();
+                        let shortcut_read = store.load_sigmoid_vec(
+                            &format!("layers.{fl}.shortcut_moe_reader.read_logit"),
+                            n_streams,
+                        )?;
                         let shortcut_pre_norm = store.load_f32_vec(
                             &format!("layers.{fl}.shortcut_moe_pre_norm.weight"),
                             &[dim],

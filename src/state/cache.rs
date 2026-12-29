@@ -665,10 +665,36 @@ impl HiStatePrefixCache {
         &self.model_fingerprint
     }
 
-    /// Compute a stable 256-bit BLAKE3 fingerprint for a checkpoint directory (`params.json`
-    /// contents + `tekken.json` length + sorted `*.safetensors` names and byte lengths) so
-    /// different models/checkpoints sharing `~/.cache/mist/prefix-cache` can never collide.
+    /// Compute a stable 256-bit BLAKE3 spot fingerprint for a checkpoint (`params.json` contents,
+    /// `tekken.json` length, and sorted `*.safetensors` names/lengths for Safetensors; or sorted
+    /// shard names, lengths, and head/middle/tail 64 KiB samples for GGUF) to isolate different
+    /// models, quant recipes, and fine-tunes sharing `~/.cache/mist/prefix-cache`.
     pub fn compute_model_fingerprint(model_dir: &Path) -> [u8; 32] {
+        if crate::weights::is_gguf_path(model_dir) {
+            let mut buf = Vec::with_capacity(4096);
+            buf.extend_from_slice(b"MIST_GGUF_FP_V1\0");
+            let shards = crate::weights::discover_gguf_shards(model_dir)
+                .unwrap_or_else(|_| vec![model_dir.to_path_buf()]);
+            buf.extend_from_slice(&(shards.len() as u64).to_le_bytes());
+            let mut sample = vec![0u8; 64 * 1024];
+            for sp in shards {
+                let name = sp.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                buf.extend_from_slice(name.as_bytes());
+                if let Ok(mut f) = fs::File::open(&sp) {
+                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                    let _ = crate::weights::feed_shard_spot_samples(
+                        &mut f,
+                        len,
+                        &mut sample,
+                        |chunk| buf.extend_from_slice(chunk),
+                    );
+                }
+            }
+            return blake3_hash(&buf);
+        }
+
         let mut buf = Vec::with_capacity(4096);
         buf.extend_from_slice(b"MIST_MODEL_FP_V1\0");
         if let Ok(params_bytes) = fs::read(model_dir.join("params.json")) {

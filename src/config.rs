@@ -248,6 +248,14 @@ impl MistralParams {
         Ok(params)
     }
 
+    /// Load model parameters from a `WeightSource` (GGUF metadata or official `params.json`).
+    pub fn from_source(source: &crate::weights::WeightSource, model_path: &Path) -> Result<Self> {
+        match source {
+            crate::weights::WeightSource::Gguf(g) => g.extract_params(),
+            crate::weights::WeightSource::Safetensors(_) => Self::from_dir(model_path),
+        }
+    }
+
     /// Enforce that the checkpoint matches the official MXFP4 Mistral (NemoChonk) format.
     pub fn validate(&self) -> Result<()> {
         ensure!(

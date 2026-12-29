@@ -33,7 +33,7 @@ use crate::state::{GdpLayerState, HiStatePrefixCache, MetalBatchDecodeScratch, M
 use crate::tokenizer::{
     ChatMessage, ContentPart, FormattedPrompt, TekkenTokenizer, TOK_BOS, TOK_EOS,
 };
-use crate::weights::{ExpertStore, SafetensorsStore};
+use crate::weights::{ExpertStore, WeightSource};
 
 use super::generate::{
     compute_radix_prev_key, flush_mtp_prefill_hidden, is_cancelled, is_final_radix_boundary,
@@ -402,7 +402,7 @@ impl ConcurrentScheduler {
     fn try_admit_pending<E: ExpertStore>(
         &mut self,
         model: &NemoChonkModel<'_, E>,
-        store: &SafetensorsStore,
+        store: &WeightSource,
         tokenizer: &TekkenTokenizer,
         prefix_cache: &mut HiStatePrefixCache,
         mem_mgr: &Arc<MemoryManager>,
@@ -614,7 +614,7 @@ impl ConcurrentScheduler {
         pending: PendingRequest,
         state: &mut ModelState,
         model: &NemoChonkModel<'_, E>,
-        store: &SafetensorsStore,
+        store: &WeightSource,
         tokenizer: &TekkenTokenizer,
         prefix_cache: &mut HiStatePrefixCache,
         mem_mgr: &Arc<MemoryManager>,
@@ -862,7 +862,7 @@ impl ConcurrentScheduler {
     pub(super) fn step<E: ExpertStore>(
         &mut self,
         model: &NemoChonkModel<'_, E>,
-        store: &SafetensorsStore,
+        store: &WeightSource,
         tokenizer: &TekkenTokenizer,
         prefix_cache: &mut HiStatePrefixCache,
         mem_mgr: &Arc<MemoryManager>,
@@ -1706,7 +1706,7 @@ impl ConcurrentScheduler {
     pub(super) fn drain_all<E: ExpertStore>(
         &mut self,
         model: &NemoChonkModel<'_, E>,
-        store: &SafetensorsStore,
+        store: &WeightSource,
         tokenizer: &TekkenTokenizer,
         prefix_cache: &mut HiStatePrefixCache,
         mem_mgr: &Arc<MemoryManager>,

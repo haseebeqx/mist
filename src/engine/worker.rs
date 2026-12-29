@@ -16,7 +16,7 @@ use crate::state::{HiStatePrefixCache, ModelState};
 use crate::tokenizer::TekkenTokenizer;
 use crate::weights::{
     detect_auto_headroom_bytes, detect_total_ram_bytes, resolve_model_dir, AnyExpertStore,
-    ExpertBlobFile, LoadMode, LruExpertStore, MemoryPlan, SafetensorsStore, ScaleCompressionMode,
+    ExpertBlobFile, LoadMode, LruExpertStore, MemoryPlan, ScaleCompressionMode, WeightSource,
 };
 
 use super::bench::execute_bench;
@@ -51,7 +51,21 @@ pub(super) fn run_engine_worker(
         };
 
         let t_load = Instant::now();
-        let params = MistralParams::from_dir(&model_dir)?;
+        let store = WeightSource::open(&model_dir, LoadMode::RamFNoCache)?;
+        if let Some(gguf) = store.gguf() {
+            let qtrunk = gguf.quantized_trunk_dtypes();
+            if qtrunk.is_empty() {
+                eprintln!(
+                    "[mist] GGUF checkpoint: native bit-exact MXFP4 experts + BF16/float trunk"
+                );
+            } else {
+                eprintln!(
+                    "[mist] GGUF checkpoint: native bit-exact MXFP4 experts; quantized trunk tensors ({}) expanded to BF16 at load time",
+                    qtrunk.join(", ")
+                );
+            }
+        }
+        let params = MistralParams::from_source(&store, &model_dir)?;
         if use_metal
             && !metal::configure_model_shapes(
                 params.gdp.n_qk_heads as u32,
@@ -66,7 +80,6 @@ pub(super) fn run_engine_worker(
                 params.dsa.n_heads
             );
         }
-        let store = SafetensorsStore::open(&model_dir, LoadMode::RamFNoCache)?;
         let blocks_spec = params.parse_blocks()?;
 
         let n_gdp = blocks_spec
@@ -156,7 +169,7 @@ pub(super) fn run_engine_worker(
             use_metal,
         );
 
-        let tokenizer = Arc::new(TekkenTokenizer::from_dir(&model_dir)?);
+        let tokenizer = Arc::new(TekkenTokenizer::from_source(&store, &model_dir)?);
         // Regime-driven 1-blob policy: experts >= 8 MiB (e.g. Flash-422B: 11.16 MiB/expert,
         // 5.25 MiB weight tensors) already saturate Apple Silicon NVMe via direct 4-pread-shards
         // without duplicating >200 GiB on disk. Nano-95B (3.19 MiB/expert) keeps the 1-blob cache.

@@ -422,10 +422,13 @@ fn infer_model_id(model_dir: &Path) -> String {
         }
         cur = p.parent();
     }
-    model_dir
+    let raw = model_dir
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("mist-model")
+        .unwrap_or("mist-model");
+    raw.strip_suffix(".gguf")
+        .or_else(|| raw.strip_suffix(".GGUF"))
+        .unwrap_or(raw)
         .to_string()
 }
 
