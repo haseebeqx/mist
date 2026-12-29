@@ -12,7 +12,7 @@ Guidance for AI coding agents working on `mist`.
 
 ## Build, Test, and Lint
 
-Run these from the repository root. CI runs the same checks on macOS 15 and macOS 26:
+Run these from the repository root. CI runs the same checks on macOS 26 (arm64):
 
 ```bash
 cargo fmt --check

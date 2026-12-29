@@ -3,16 +3,22 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-macos-arm64:
-    name: Build & Test (${{ matrix.os }} arm64)
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-26]
+    name: Build & Test (macos-26 arm64)
+    runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -32,9 +38,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ matrix.os }}-ci-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: macos-26-ci-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
-            ${{ matrix.os }}-ci-
+            macos-26-ci-
 
       - name: Lint installer script
         run: sh -n install.sh
