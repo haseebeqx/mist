@@ -1358,3 +1358,148 @@ fn rejects_unsupported_gguf_architecture_and_metadata_invariants() {
     let _ = fs::remove_dir_all(&unsloth_dir);
     let _ = fs::remove_dir_all(&mtp_dir);
 }
+
+#[test]
+fn gguf_4d_padded_shapes_match_llama_gguf_split() {
+    let dir = temp_dir("gguf_4d_padded");
+    let path = dir.join("padded4d.gguf");
+
+    let (dim, head_dim, n_heads, hidden_dim, vocab_size) = (32, 16, 2, 64, 64);
+    let (h, d, v, r, k) = (24usize, 128usize, 64usize, 3usize, 4usize);
+    let (ne, lat, eh) = (4usize, 32usize, 64usize);
+    let total_conv_ch = h * d + h * r * d + h * r * v;
+
+    let kv = minimal_nemochonk_kvs(dim, head_dim, n_heads, hidden_dim, vocab_size);
+
+    let norm_vals = det_f32(1, dim, 1.0);
+    let mix_vals = vec![0.91f32, 0.0, 0.0, 0.0, 0.92, 0.0, 0.0, 0.0, 0.93];
+    let emb_q8 = to_q8_0_bytes(&det_f32(2, vocab_size * dim, 0.5));
+    let conv_vals = det_f32(3, total_conv_ch * k, 0.25);
+
+    let w1_raw = vec![0x35u8; ne * eh * (lat / 2)];
+    let s1_raw = vec![127u8; ne * eh * (lat / 32)];
+    let w2_raw = vec![0x71u8; ne * lat * (eh / 2)];
+    let s2_raw = vec![128u8; ne * lat * (eh / 32)];
+    let up_mxfp4 = pack_ggml_mxfp4(&w1_raw, &s1_raw, ne * eh, lat);
+    let dn_mxfp4 = pack_ggml_mxfp4(&w2_raw, &s2_raw, ne * lat, eh);
+
+    // Every tensor is serialized with `n_dims = 4` (trailing `ne[i] == 1` padding), matching
+    // `llama-gguf-split` / Unsloth `UD-Q4_K_XL` and `UD-Q8_K_XL` shards.
+    let tensors = vec![
+        RawTensorSpec {
+            name: "output_norm.weight".into(),
+            shape: vec![1, 1, 1, dim],
+            ty: GgmlType::F32,
+            data: to_f32_bytes(&norm_vals),
+        },
+        RawTensorSpec {
+            name: "blk.0.hc_attn_mix.weight".into(),
+            shape: vec![1, 1, 3, 3],
+            ty: GgmlType::F32,
+            data: to_f32_bytes(&mix_vals),
+        },
+        RawTensorSpec {
+            name: "token_embd.weight".into(),
+            shape: vec![1, 1, vocab_size, dim],
+            ty: GgmlType::Q8_0,
+            data: emb_q8,
+        },
+        RawTensorSpec {
+            name: "blk.0.ssm_conv1d.weight".into(),
+            shape: vec![1, 1, total_conv_ch, k],
+            ty: GgmlType::F32,
+            data: to_f32_bytes(&conv_vals),
+        },
+        RawTensorSpec {
+            name: "blk.1.ffn_up_exps.weight".into(),
+            shape: vec![1, ne, eh, lat],
+            ty: GgmlType::MXFP4,
+            data: up_mxfp4,
+        },
+        RawTensorSpec {
+            name: "blk.1.ffn_down_exps.weight".into(),
+            shape: vec![1, ne, lat, eh],
+            ty: GgmlType::MXFP4,
+            data: dn_mxfp4,
+        },
+    ];
+    write_gguf_file(&path, &kv.bytes, kv.count, &tensors);
+
+    let ws = WeightSource::open(&path, LoadMode::RamFNoCache).unwrap();
+    let g = ws.gguf().unwrap();
+
+    // Parsed shapes strip trailing GGUF `ne == 1` padding down to canonical row-major rank.
+    assert_eq!(g.get_tensor("output_norm.weight").unwrap().shape, vec![dim]);
+    assert_eq!(
+        g.get_tensor("blk.0.hc_attn_mix.weight").unwrap().shape,
+        vec![3, 3]
+    );
+    assert_eq!(
+        g.get_tensor("token_embd.weight").unwrap().shape,
+        vec![vocab_size, dim]
+    );
+    assert_eq!(
+        g.get_tensor("blk.1.ffn_up_exps.weight").unwrap().shape,
+        vec![ne, eh, lat]
+    );
+    assert_eq!(
+        g.get_tensor("blk.1.ffn_down_exps.weight").unwrap().shape,
+        vec![ne, lat, eh]
+    );
+
+    // Every loader path succeeds on 4D-padded tensors.
+    assert_eq!(g.load_f32_vec("norm.weight", &[dim]).unwrap(), norm_vals);
+    assert_eq!(
+        g.load_f32_vec(
+            "layers.0.attention_connection.writer.discount.retention_logit",
+            &[3]
+        )
+        .unwrap(),
+        vec![0.91, 0.92, 0.93]
+    );
+    let _ = g
+        .load_bf16_raw("tok_embeddings.weight", vocab_size, dim)
+        .unwrap();
+    let _ = ws
+        .bf16_matrix_shaped(
+            "tok_embeddings.weight",
+            &[vocab_size, dim],
+            vocab_size,
+            dim,
+            false,
+        )
+        .unwrap();
+    let mut row_out = vec![0.0f32; dim];
+    g.read_row_f32("tok_embeddings.weight", vocab_size - 1, dim, &mut row_out)
+        .unwrap();
+    let (q_c, k_c, v_c) = g.load_gdp_conv1d_qkv(0, h, d, v, r, k).unwrap();
+    assert_eq!(q_c.len(), h * d * k);
+    assert_eq!(k_c.len(), h * r * d * k);
+    assert_eq!(v_c.len(), h * r * v * k);
+
+    let (s1, s2) = g.expert_slice_loc(1, 2, ne, lat, eh).unwrap();
+    let mut dst_w1 = vec![0u8; eh * (lat / 2)];
+    let mut dst_s1 = vec![0u8; eh * (lat / 32)];
+    g.read_expert_slice_mxfp4(&s1, &mut dst_w1, &mut dst_s1)
+        .unwrap();
+    assert!(dst_w1.iter().all(|&b| b == 0x35));
+    assert!(dst_s1.iter().all(|&b| b == 127));
+    let mut dst_w2 = vec![0u8; lat * (eh / 2)];
+    let mut dst_s2 = vec![0u8; lat * (eh / 32)];
+    g.read_expert_slice_mxfp4(&s2, &mut dst_w2, &mut dst_s2)
+        .unwrap();
+    assert!(dst_w2.iter().all(|&b| b == 0x71));
+    assert!(dst_s2.iter().all(|&b| b == 128));
+
+    // Genuine leading-1 expected shapes match trimmed tensors, while inner/trailing-1
+    // dimension mismatches are still rejected.
+    let t_1d = g.get_tensor("output_norm.weight").unwrap();
+    assert!(t_1d.shape_matches(&[1, dim]));
+    assert!(t_1d.shape_matches(&[1, 1, dim]));
+    assert!(!t_1d.shape_matches(&[dim, 1]));
+    let t_3d = g.get_tensor("blk.1.ffn_up_exps.weight").unwrap();
+    assert!(t_3d.shape_matches(&[1, ne, eh, lat]));
+    assert!(!t_3d.shape_matches(&[ne, lat, eh]));
+
+    let _ = fs::remove_dir_all(&dir);
+}

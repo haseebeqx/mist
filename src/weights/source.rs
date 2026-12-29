@@ -190,7 +190,7 @@ impl WeightSource {
             Self::Gguf(g) => {
                 let t = g.get_mistral_tensor(name)?;
                 anyhow::ensure!(
-                    t.shape == expected_shape,
+                    t.shape_matches(expected_shape),
                     "GGUF tensor '{name}' shape {:?} != {expected_shape:?}",
                     t.shape
                 );

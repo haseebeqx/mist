@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- Read NemoChonk GGUFs whose writer pads tensor shapes to four dimensions, including Unsloth Nano UD-Q4_K_XL and UD-Q8_K_XL.
+- **4D-padded GGUF tensor shapes (`llama-gguf-split` / Unsloth sharded GGUFs):** Strip GGML's trailing unit padding dimensions (`ne[i] == 1`) when parsing GGUF tensor headers and ignore leading unit outer dimensions during shape checks, fixing load errors such as `blk.3.ffn_up_exps.weight shape [1, 512, 4096, 768] != [512, 4096, 768]` on Unsloth `UD-Q4_K_XL` and `UD-Q8_K_XL` checkpoints.
 
 ### Removed
 - **Pure CPU (`--cpu`) inference backend:** Removed the `--cpu` CLI flag and the unused CPU-only forward pass (`src/model/cpu.rs`, `src/model/batch.rs`), `SpinPool`, `ScreenedLmHead`, CPU MTP/vision fallbacks, and CPU-only ZSTD scale compression modes (`AsyncZstd3`/`SyncZstd12`), streamlining `mist` around Direct Metal 3/4 on Apple Silicon and eliminating duplicate host-side weight buffers.

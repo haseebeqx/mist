@@ -144,12 +144,28 @@ impl GgufValue {
 #[derive(Debug, Clone)]
 pub struct GgufTensor {
     pub shard_idx: usize,
-    /// Row-major dimensions (reversed from GGUF column-major `ne`).
+    /// Row-major dimensions (reversed from GGUF column-major `ne`, with GGML trailing unit
+    /// padding dimensions stripped down to at least 1 dimension).
     pub shape: Vec<usize>,
     pub ggml_type: GgmlType,
     /// Absolute byte offset within the shard file.
     pub offset: u64,
     pub byte_len: usize,
+}
+
+impl GgufTensor {
+    /// Compare row-major shapes ignoring leading unit outer dimensions, matching GGML's
+    /// convention where trailing `ne[i] == 1` padding is semantically indistinguishable from
+    /// a lower-rank tensor with the same inner dimensions.
+    pub fn shape_matches(&self, expected: &[usize]) -> bool {
+        fn strip_leading_ones(mut s: &[usize]) -> &[usize] {
+            while s.len() > 1 && s[0] == 1 {
+                s = &s[1..];
+            }
+            s
+        }
+        strip_leading_ones(&self.shape) == strip_leading_ones(expected)
+    }
 }
 
 /// Byte slice of a single native `MXFP4` expert inside a GGUF stacked 3D expert tensor.
@@ -712,13 +728,12 @@ impl GgufStore {
                     "GGUF tensor '{name}' exceeds file size in {}",
                     sp.display()
                 );
+                // Strip GGML's trailing unit padding dims (e.g. `llama-gguf-split` writing
+                // `n_dims = 4` with `[ne0, ne1, ne2, 1]` / `[ne0, ne1, 1, 1]`) before reversing
+                // column-major `ne` into row-major `shape`, matching `ggml_n_dims()`.
                 let mut shape = ne;
-                // GGML can write a full ne[4] for every tensor, as in Unsloth's Nano GGUFs.
-                // Only the outer unit axes are padding. Keep compact ranks as written.
-                if shape.len() == 4 {
-                    while shape.len() > 1 && shape.last() == Some(&1) {
-                        shape.pop();
-                    }
+                while shape.len() > 1 && shape.last() == Some(&1) {
+                    shape.pop();
                 }
                 shape.reverse(); // GGUF column-major -> row-major
                 tensors.insert(
@@ -987,7 +1002,15 @@ impl GgufStore {
                     }
                 })
             })
-            .or_else(|| self.tensors.get("token_embd.weight").map(|t| t.shape[0]))
+            .or_else(|| {
+                self.tensors
+                    .get("token_embd.weight")
+                    .and_then(|t| match t.shape.as_slice() {
+                        [rows, _cols] => Some(*rows),
+                        [_cols] => Some(1),
+                        _ => None,
+                    })
+            })
             .ok_or_else(|| anyhow!("GGUF missing vocab_size / token_embd.weight"))?;
 
         let norm_eps = self.require_f32("nemochonk.attention.layer_norm_rms_epsilon")?;
@@ -1472,7 +1495,7 @@ impl GgufStore {
     pub fn load_bf16_raw(&self, mistral_name: &str, rows: usize, cols: usize) -> Result<Vec<u8>> {
         let t = self.get_mistral_tensor(mistral_name)?;
         ensure!(
-            t.shape == [rows, cols],
+            t.shape_matches(&[rows, cols]),
             "GGUF tensor '{mistral_name}' shape {:?} != [{rows}, {cols}]",
             t.shape
         );
@@ -1496,7 +1519,7 @@ impl GgufStore {
         ensure!(prefix_rows <= total_rows && dst_bf16.len() == prefix_rows * cols * 2);
         let t = self.get_mistral_tensor(mistral_name)?;
         ensure!(
-            t.shape == [total_rows, cols],
+            t.shape_matches(&[total_rows, cols]),
             "GGUF tensor '{mistral_name}' shape {:?} != [{total_rows}, {cols}]",
             t.shape
         );
@@ -1512,7 +1535,19 @@ impl GgufStore {
         out_f32: &mut [f32],
     ) -> Result<()> {
         let t = self.get_mistral_tensor(mistral_name)?;
-        ensure!(row_idx < t.shape[0] && t.shape[1] == cols);
+        let (rows, t_cols) = match t.shape.as_slice() {
+            [r, c] => (*r, *c),
+            [c] => (1, *c),
+            _ => bail!(
+                "GGUF tensor '{mistral_name}' shape {:?} is not 2D for row read",
+                t.shape
+            ),
+        };
+        ensure!(
+            row_idx < rows && t_cols == cols,
+            "GGUF tensor '{mistral_name}' row {row_idx}/cols {cols} out of bounds for shape {:?}",
+            t.shape
+        );
         let row_src = t.ggml_type.row_bytes(cols)?;
         with_io_buf(row_src, |buf| {
             self.read_range_into(t.shard_idx, t.offset + (row_idx * row_src) as u64, buf)?;
@@ -1528,11 +1563,10 @@ impl GgufStore {
 
         // `hc_attn_mix` / `hc_ffn_mix` is stored as `[n_streams, n_streams]` diagonal!
         let is_diag_mix = expected_shape.len() == 1
-            && t.shape.len() == 2
-            && t.shape[0] == expected_shape[0]
-            && t.shape[1] == expected_shape[0];
+            && expected_shape[0] > 1
+            && t.shape_matches(&[expected_shape[0], expected_shape[0]]);
         ensure!(
-            t.shape == expected_shape || is_diag_mix,
+            t.shape_matches(expected_shape) || is_diag_mix,
             "GGUF tensor '{mistral_name}' shape {:?} != {:?}",
             t.shape,
             expected_shape
@@ -1597,7 +1631,7 @@ impl GgufStore {
         let v_ch = h * r * v;
         let total_ch = q_ch + k_ch + v_ch;
         ensure!(
-            t.shape == [total_ch, k],
+            t.shape_matches(&[total_ch, k]),
             "GGUF '{name}' shape {:?} != [{total_ch}, {k}]",
             t.shape
         );
@@ -1652,12 +1686,12 @@ impl GgufStore {
         let up = self.get_tensor(&up_name)?;
         let dn = self.get_tensor(&dn_name)?;
         ensure!(
-            up.shape == [num_experts, hidden_dim, latent_dim],
+            up.shape_matches(&[num_experts, hidden_dim, latent_dim]),
             "GGUF '{up_name}' shape {:?} != [{num_experts}, {hidden_dim}, {latent_dim}]",
             up.shape
         );
         ensure!(
-            dn.shape == [num_experts, latent_dim, hidden_dim],
+            dn.shape_matches(&[num_experts, latent_dim, hidden_dim]),
             "GGUF '{dn_name}' shape {:?} != [{num_experts}, {latent_dim}, {hidden_dim}]",
             dn.shape
         );
