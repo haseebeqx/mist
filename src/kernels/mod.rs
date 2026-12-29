@@ -1,7 +1,4 @@
-//! Numerically bit-exact scalar math plus NEON/AMX-accelerated quantized kernels.
-//!
-//! Submodules cover matrix-vector / GEMM kernels (`matmul`) and the screened LM head
-//! (`lm_head`).
+//! Numerically bit-exact scalar math, NEON vector helpers, and AMX BF16 GEMM (used by vision `patch_conv`).
 
 use anyhow::{anyhow, Result};
 
@@ -9,25 +6,6 @@ use anyhow::{anyhow, Result};
 pub const E2M1_LUT: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
-
-/// Doubled E2M1 values as exact signed 8-bit integers for NEON `vqtbl1q_s8`.
-#[cfg(target_arch = "aarch64")]
-const E2M1_2X_I8: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
-
-const fn make_e8m0_half_lut() -> [f32; 256] {
-    let mut lut = [0.0f32; 256];
-    lut[0] = f32::from_bits(0x0020_0000);
-    lut[1] = f32::from_bits(0x0040_0000);
-    let mut e = 2usize;
-    while e < 255 {
-        lut[e] = f32::from_bits(((e - 1) as u32) << 23);
-        e += 1;
-    }
-    lut[255] = f32::NAN;
-    lut
-}
-
-pub const E8M0_HALF_LUT: [f32; 256] = make_e8m0_half_lut();
 
 #[inline]
 pub fn e8m0_to_f32(e: u8) -> f32 {
@@ -54,31 +32,6 @@ pub fn sigmoid(x: f32) -> f32 {
 #[inline]
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
-}
-
-#[inline]
-pub fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else if x < -20.0 {
-        x.exp()
-    } else {
-        x.exp().ln_1p()
-    }
-}
-
-/// Clamped Squared ReLU in place: `(relu(limit * tanh(x / limit)))^2`.
-#[inline]
-pub fn clamped_squared_relu_inplace(v: &mut [f32], limit: f32) {
-    let inv = 1.0 / limit;
-    for x in v.iter_mut() {
-        if *x <= 0.0 {
-            *x = 0.0;
-        } else {
-            let c = limit * (*x * inv).tanh();
-            *x = c * c;
-        }
-    }
 }
 
 /// RMSNorm (NEON-vectorized): `out[i] = x[i] * inv_rms * w[i]`.
@@ -140,13 +93,6 @@ pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     }
 }
 
-/// RMSNorm without weight, in-place.
-pub fn rms_norm_inplace(x: &mut [f32], eps: f32) {
-    let sum_sq = dot_f32(x, x);
-    let inv_rms = 1.0 / (sum_sq / (x.len() as f32) + eps).sqrt();
-    scale_f32(x, inv_rms);
-}
-
 /// LayerNorm: `out[i] = ((x[i] - mean) / sqrt(var + eps)) * w[i] + b[i]`.
 pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     debug_assert_eq!(x.len(), w.len());
@@ -167,14 +113,6 @@ pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
     for i in 0..x.len() {
         out[i] = (x[i] - mean) * inv_std * w[i] + b[i];
     }
-}
-
-/// L2 normalization in place: `v /= sqrt(sum(v^2) + eps)`.
-#[inline]
-pub fn l2_norm_inplace(v: &mut [f32], eps: f32) {
-    let sum_sq = dot_f32(v, v);
-    let inv = 1.0 / (sum_sq + eps).sqrt();
-    scale_f32(v, inv);
 }
 
 /// Dot product of two f32 slices (NEON-accelerated on aarch64).
@@ -297,118 +235,15 @@ pub fn axpy_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
     }
 }
 
-/// `dst[i] *= alpha` (NEON-accelerated).
-#[inline]
-pub fn scale_f32(dst: &mut [f32], alpha: f32) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe {
-            use std::arch::aarch64::*;
-            let n = dst.len();
-            let pd = dst.as_mut_ptr();
-            let va = vdupq_n_f32(alpha);
-            let mut i = 0usize;
-            while i + 16 <= n {
-                vst1q_f32(pd.add(i), vmulq_f32(vld1q_f32(pd.add(i)), va));
-                vst1q_f32(pd.add(i + 4), vmulq_f32(vld1q_f32(pd.add(i + 4)), va));
-                vst1q_f32(pd.add(i + 8), vmulq_f32(vld1q_f32(pd.add(i + 8)), va));
-                vst1q_f32(pd.add(i + 12), vmulq_f32(vld1q_f32(pd.add(i + 12)), va));
-                i += 16;
-            }
-            while i + 4 <= n {
-                vst1q_f32(pd.add(i), vmulq_f32(vld1q_f32(pd.add(i)), va));
-                i += 4;
-            }
-            while i < n {
-                *pd.add(i) *= alpha;
-                i += 1;
-            }
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for v in dst.iter_mut() {
-            *v *= alpha;
-        }
-    }
-}
-
-/// Fused 3-stream NEON wide-residual write (Stage 5: 1.93x faster, reads `update` ONCE).
-#[inline]
-pub fn wide_write_fused(
-    streams: &mut [f32],
-    retain: &[f32],
-    write_w: &[f32],
-    update: &[f32],
-    dim: usize,
-) {
-    #[cfg(target_arch = "aarch64")]
-    if retain.len() == 3 {
-        unsafe {
-            use std::arch::aarch64::*;
-            let (r0, r1, r2) = (
-                vdupq_n_f32(retain[0]),
-                vdupq_n_f32(retain[1]),
-                vdupq_n_f32(retain[2]),
-            );
-            let (w0, w1, w2) = (
-                vdupq_n_f32(write_w[0]),
-                vdupq_n_f32(write_w[1]),
-                vdupq_n_f32(write_w[2]),
-            );
-            let pu = update.as_ptr();
-            let ps0 = streams.as_mut_ptr();
-            let ps1 = ps0.add(dim);
-            let ps2 = ps0.add(2 * dim);
-            let mut i = 0;
-            while i + 4 <= dim {
-                let u = vld1q_f32(pu.add(i));
-                vst1q_f32(
-                    ps0.add(i),
-                    vfmaq_f32(vmulq_f32(vld1q_f32(ps0.add(i)), r0), u, w0),
-                );
-                vst1q_f32(
-                    ps1.add(i),
-                    vfmaq_f32(vmulq_f32(vld1q_f32(ps1.add(i)), r1), u, w1),
-                );
-                vst1q_f32(
-                    ps2.add(i),
-                    vfmaq_f32(vmulq_f32(vld1q_f32(ps2.add(i)), r2), u, w2),
-                );
-                i += 4;
-            }
-            while i < dim {
-                let u = *pu.add(i);
-                *ps0.add(i) = *ps0.add(i) * retain[0] + u * write_w[0];
-                *ps1.add(i) = *ps1.add(i) * retain[1] + u * write_w[1];
-                *ps2.add(i) = *ps2.add(i) * retain[2] + u * write_w[2];
-                i += 1;
-            }
-            return;
-        }
-    }
-    for s in 0..retain.len() {
-        let ss = &mut streams[s * dim..(s + 1) * dim];
-        scale_f32(ss, retain[s]);
-        axpy_f32(ss, update, write_w[s]);
-    }
-}
-
-mod lm_head;
 mod matmul;
 #[cfg(test)]
 mod tests;
 
-pub use lm_head::ScreenedLmHead;
-pub use matmul::{
-    gemm_bf16_amx, gemm_mxfp4_amx_serial, matvec_bf16, matvec_bf16_rows, matvec_mxfp4_serial,
-    matvec_mxfp4_serial_presplit, split_even_odd,
-};
+pub use matmul::gemm_bf16_amx;
 
-/// Stage 4: Adaptive Exact Top-K Selection (100% Deterministic, Lowest-Index Tie-Breaking):
-/// Uses Sample-Guided Exact Top-K (`arXiv:2609.08450`, 2.0-3.0x faster!) for `n >= 16384`,
-/// and direct `select_nth_unstable_by` for smaller arrays. Returns selected `(idx, score)`
-/// sorted in strictly ascending `idx` order — bit-identical to GPU deterministic Radix Top-K.
+/// Deterministic Exact Top-K Selection (Lowest-Index Tie-Breaking, `-0.0` normalized to `+0.0`).
+/// Returns selected `(idx, score)` sorted in strictly ascending `idx` order — bit-identical
+/// to GPU deterministic Radix Top-K.
 pub fn select_topk_exact(scores: &[f32], k: usize, out: &mut Vec<(usize, f32)>) -> Result<()> {
     #[inline]
     fn norm_zero(v: f32) -> f32 {

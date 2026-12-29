@@ -12,14 +12,14 @@ use crate::model::{EmbeddingOverrides, NemoChonkModel, VerifyOutput};
 use crate::output::TokenOutputParser;
 use crate::prompt::{build_chat_prompt, build_completion_prompt, encode_user_parts};
 use crate::sampler::{Sampler, SamplerConfig};
-use crate::state::{GdpLayerState, HiStatePrefixCache, ModelState};
+use crate::state::{HiStatePrefixCache, ModelState};
 use crate::tokenizer::{ChatMessage, FormattedPrompt, TekkenTokenizer, TOK_EOS};
 use crate::weights::{ExpertStore, WeightSource};
 
 use super::{
     is_retryable_batch_scratch_error, FinishReason, GenerateEvent, GenerateRequest,
-    GenerateStartInfo, GenerateStats, PromptInput, SamplingParams, MAX_CPU_PREFILL_CHUNK,
-    MAX_METAL_PREFILL_CHUNK, MAX_MTP_DEPTH, MIN_PREFILL_CHUNK,
+    GenerateStartInfo, GenerateStats, PromptInput, SamplingParams, MAX_METAL_PREFILL_CHUNK,
+    MAX_MTP_DEPTH, MIN_PREFILL_CHUNK,
 };
 
 struct PrefillReady {
@@ -181,7 +181,6 @@ pub(super) fn execute_generate<E: ExpertStore>(
     prefix_cache: &mut HiStatePrefixCache,
     session_started: &mut bool,
     req: &GenerateRequest,
-    use_metal: bool,
     mem_mgr: &Arc<MemoryManager>,
     request_id: u64,
     tx: &mpsc::UnboundedSender<GenerateEvent>,
@@ -204,7 +203,6 @@ pub(super) fn execute_generate<E: ExpertStore>(
             system.as_deref(),
             tools_json.as_deref(),
             messages,
-            use_metal,
             req.log_vision,
         )?,
         PromptInput::Completion {
@@ -218,7 +216,6 @@ pub(super) fn execute_generate<E: ExpertStore>(
             prompt,
             suffix.as_deref(),
             images,
-            use_metal,
             req.log_vision,
         )?,
         PromptInput::InteractiveTurn {
@@ -227,14 +224,8 @@ pub(super) fn execute_generate<E: ExpertStore>(
             system,
             settings,
         } => {
-            let (parts, img_table) = encode_user_parts(
-                &model.params,
-                store,
-                text,
-                images,
-                use_metal,
-                req.log_vision,
-            )?;
+            let (parts, img_table) =
+                encode_user_parts(&model.params, store, text, images, req.log_vision)?;
             let prompt = if !*session_started {
                 *session_started = true;
                 tokenizer.format_chat_structured(
@@ -359,11 +350,7 @@ fn run_prefill<'a, E: ExpertStore>(
         && use_prefix_cache
         && !had_prior_state
         && prefix_cache.has_disk_cache();
-    let mut chunk_max = if model.metal_enabled {
-        MAX_METAL_PREFILL_CHUNK
-    } else {
-        MAX_CPU_PREFILL_CHUNK
-    };
+    let mut chunk_max = MAX_METAL_PREFILL_CHUNK;
     if let Some(v) = chunk_env.as_deref().and_then(|v| v.parse::<usize>().ok()) {
         chunk_max = v.clamp(MIN_PREFILL_CHUNK, 16_384);
     }
@@ -418,17 +405,13 @@ fn run_prefill<'a, E: ExpertStore>(
         };
 
         if rem_prefix.len() >= 4 {
-            let mut chunk_sz = if model.metal_enabled {
-                // Balanced split avoids tiny tail chunks with poor GEMM tile fill.
-                let n_chunks = rem_prefix.len().div_ceil(chunk_max.max(1)).max(1);
-                let bal = rem_prefix.len().div_ceil(n_chunks).max(1);
-                if align_radix && bal >= pt {
-                    bal.div_ceil(pt).saturating_mul(pt).min(chunk_max)
-                } else {
-                    bal
-                }
+            // Balanced split avoids tiny tail chunks with poor GEMM tile fill.
+            let n_chunks = rem_prefix.len().div_ceil(chunk_max.max(1)).max(1);
+            let bal = rem_prefix.len().div_ceil(n_chunks).max(1);
+            let mut chunk_sz = if align_radix && bal >= pt {
+                bal.div_ceil(pt).saturating_mul(pt).min(chunk_max)
             } else {
-                chunk_max
+                bal
             };
             let mut chunk_offset = 0usize;
             while chunk_offset < rem_prefix.len() {
@@ -466,7 +449,6 @@ fn run_prefill<'a, E: ExpertStore>(
                     } else {
                         None
                     },
-                    None,
                 ) {
                     Ok(_) => {}
                     Err(e) if is_retryable_batch_scratch_error(&e) && take > MIN_PREFILL_CHUNK => {
@@ -701,7 +683,7 @@ pub(super) struct DecodeCoreOutcome {
 }
 
 /// Core decode loop shared by production generation (`ignore_eos = false`) and `mist bench`
-/// (`ignore_eos = true`) so benchmarks execute the exact same Metal/CPU + MTP-3 path.
+/// (`ignore_eos = true`) so benchmarks execute the exact same Metal + MTP-3 path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_decode_core<'a, E: ExpertStore, FEmit, FCancel>(
     model: &NemoChonkModel<'a, E>,
@@ -734,7 +716,6 @@ where
     let mut depth_obs = [0u32; 4];
     let mut steps_since_k1 = 0usize;
     let mut verify_h: Vec<Vec<f32>> = Vec::with_capacity(4);
-    let mut gdp_snaps: Vec<Vec<GdpLayerState>> = Vec::new();
 
     while generated < max_tokens {
         if is_cancelled_fn() {
@@ -815,7 +796,6 @@ where
                     Some(&gate),
                     &model.tok_embeddings,
                     &model.output,
-                    model.screened_lm.as_ref(),
                     state,
                     sampler,
                 )?;
@@ -846,12 +826,11 @@ where
                     verify_batch.push(next_token);
                     verify_batch.extend_from_slice(&drafts);
                     verify_h.clear();
-                    let (verify_out, used_gpu_snaps) = model.verify_draft_batch(
+                    let verify_out = model.verify_draft_batch(
                         &verify_batch,
                         state,
                         sampler.is_greedy(),
                         &mut verify_h,
-                        &mut gdp_snaps,
                     )?;
                     let step_vf = t_vf.elapsed();
 
@@ -904,11 +883,9 @@ where
                     let t_rb = Instant::now();
                     if accepted < draft_k {
                         #[cfg(target_os = "macos")]
-                        let gpu_ok = used_gpu_snaps && state.restore_gdp_from_metal_snap(accepted);
-                        #[cfg(not(target_os = "macos"))]
-                        let gpu_ok = false;
-                        if !gpu_ok {
-                            state.restore_gdp_only(&gdp_snaps[accepted]);
+                        {
+                            let restored = state.restore_gdp_from_metal_snap(accepted);
+                            debug_assert!(restored, "Metal GDP verify snapshots must be present");
                         }
                         let mut new_lens = memory::try_vec_with_capacity(
                             base_dsa_lens.len(),

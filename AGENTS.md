@@ -42,6 +42,6 @@ Notes:
 - **Metal / Objective-C:** Keep Objective-C memory management under ARC (`-fobjc-arc`). Any new framework must be linked in `build.rs`. Shader/backend changes must preserve the project's **lossless, deterministic** guarantees (strict IEEE-754 math modes; no fast-math, atomics in Top-K, or non-deterministic reductions in decode/verify paths).
 - **Correctness over speed:** `mist` promises bit-exact parity across single-session decode, MTP verification, and multi-session batching. Do not relax precision or determinism semantics for convenience.
 - **Memory sensitivity:** This engine operates under heavy unified-memory constraints and streams MoE experts from NVMe. Avoid unbounded allocations, retain/release leaks in Metal, or extra full-model copies.
-- **Compatibility:** Changes must not regress either supported model (`NemoChonk-Nano-95B-A7B-Preview` and `NemoChonk-Flash-422B-A24B-Preview`) or the pure CPU (`--cpu`) path.
+- **Compatibility:** Changes must not regress either supported model (`NemoChonk-Nano-95B-A7B-Preview` and `NemoChonk-Flash-422B-A24B-Preview`).
 - **Docs:** Update `README.md` for user-visible CLI/API/config changes and `CHANGELOG.md` under an appropriate section when adding notable features or fixes.
 - **Commits / changes:** Keep changes focused; do not commit build artifacts (`target/`, `dist/`) and do not remove existing user work.

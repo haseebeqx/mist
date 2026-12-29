@@ -380,9 +380,9 @@ fn minimal_nemochonk_kvs(
     hidden_dim: usize,
     vocab_size: usize,
 ) -> KvBuilder {
-    let (h, d, v, k) = (2usize, 8usize, 8usize, 4usize);
+    let (h, d, v, k) = (24usize, 128usize, 64usize, 4usize);
     let (ih, id, ne, topk_exp, lat, eh, n_streams) =
-        (2usize, 16usize, 4usize, 2usize, 32usize, 64usize, 3usize);
+        (4usize, 128usize, 4usize, 2usize, 32usize, 64usize, 3usize);
     let mut tok_strings = vec![
         "<unk>".to_string(),
         "<s>".to_string(),
@@ -434,7 +434,7 @@ fn minimal_nemochonk_kvs(
     kv
 }
 
-fn load_cpu_model<'a>(
+fn load_metal_model<'a>(
     store: &'a WeightSource,
     path: &Path,
     ne: usize,
@@ -450,7 +450,6 @@ fn load_cpu_model<'a>(
         eh,
         64 * 1024 * 1024,
         ScaleCompressionMode::Raw,
-        false,
         None,
     )
     .unwrap();
@@ -459,9 +458,7 @@ fn load_cpu_model<'a>(
         store,
         exp,
         ModelLoadOptions {
-            use_metal: false,
             compress_embeddings: false,
-            build_screened_lm_head: false,
             load_mtp: false,
             fr_spec_vocab: 0,
             blob_file: None,
@@ -472,13 +469,14 @@ fn load_cpu_model<'a>(
 
 /// End-to-end verification: construct a tiny valid NemoChonk model (`M-*E`, GDP + Dense + DSA + MoE)
 /// as BOTH a Safetensors checkpoint and a `llama.cpp`-exact GGUF v3 checkpoint (plus a 2-shard
-/// Q8_0-trunk + native MXFP4-expert GGUF), load through `NemoChonkModel::load`, and assert bit-exact
-/// logits parity for BF16+MXFP4 GGUF and tight accuracy for Q8_0-trunk sharded GGUF.
+/// Q8_0-trunk + native MXFP4-expert GGUF), load through `NemoChonkModel::load` on Metal, and assert
+/// bit-exact logits parity for BF16+MXFP4 GGUF and tight accuracy for Q8_0-trunk sharded GGUF.
 #[test]
 fn nemochonk_gguf_end_to_end_matches_safetensors_and_supports_quant_and_sharding() {
-    let (dim, head_dim, n_heads, hidden_dim, vocab_size) = (32, 16, 2, 64, 64);
-    let (h, d, v, r, k) = (2, 8, 8, 3, 4);
-    let (ih, id, ne, topk_exp, lat, eh) = (2, 16, 4, 2, 32, 64);
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let (dim, head_dim, n_heads, hidden_dim, vocab_size) = (64, 256, 16, 64, 64);
+    let (h, d, v, r, k) = (24, 128, 64, 3, 4);
+    let (ih, id, ne, topk_exp, lat, eh) = (4, 128, 4, 2, 32, 64);
     let (n_streams, max_forget) = (3, 0.1f32);
     let pattern = "M-*E";
 
@@ -1028,19 +1026,10 @@ fn nemochonk_gguf_end_to_end_matches_safetensors_and_supports_quant_and_sharding
         "unexpected error for non-diagonal hc_mix: {diag_err:#}"
     );
 
-    // 1. Safetensors reference logits
+    // 1. Open checkpoints and validate metadata, tokenizer, sharding, and store invariants
+    //    (runs everywhere, including headless CI runners without a Metal GPU).
     let st_store = WeightSource::open(&st_dir, LoadMode::RamFNoCache).unwrap();
-    let st_model = load_cpu_model(&st_store, &st_dir, ne, lat, eh);
-    let mut st_state = st_model.new_state(16).unwrap();
-    let st_logits = st_model
-        .forward_token(5, &mut st_state, true, None)
-        .unwrap()
-        .unwrap()
-        .to_vec();
-
-    // 2. Exact BF16+MXFP4 GGUF logits parity + embedded Tekken decode + MmapExpertStore rejection
     let g_store = WeightSource::open(&exact_gguf_path, LoadMode::RamFNoCache).unwrap();
-    let g_model = load_cpu_model(&g_store, &exact_gguf_path, ne, lat, eh);
     assert!(g_store.is_gguf());
     assert!(g_store.gguf().unwrap().quantized_trunk_dtypes().is_empty());
     let mmap_err = MmapExpertStore::new(&g_store, &[2], ne, lat, eh)
@@ -1060,45 +1049,11 @@ fn nemochonk_gguf_end_to_end_matches_safetensors_and_supports_quant_and_sharding
         .expert_slice_loc(1, ne, ne, lat, eh)
         .is_err());
 
-    let mut g_state = g_model.new_state(16).unwrap();
-    let g_logits = g_model
-        .forward_token(5, &mut g_state, true, None)
-        .unwrap()
-        .unwrap()
-        .to_vec();
-    for (i, (&a, &b)) in st_logits.iter().zip(g_logits.iter()).enumerate() {
-        assert!(
-            (a - b).abs() <= 1e-5,
-            "logit mismatch at {i}: safetensors={a} vs gguf={b}"
-        );
-    }
-
-    // 3. 2-shard Q8_0-trunk + MXFP4-expert GGUF directory discovery + accuracy
     let q8_store = WeightSource::open(&sharded_dir, LoadMode::RamFNoCache).unwrap();
-    let q8_model = load_cpu_model(&q8_store, &sharded_dir, ne, lat, eh);
     assert_eq!(q8_store.shard_count(), 2);
     assert_eq!(
         q8_store.gguf().unwrap().quantized_trunk_dtypes(),
         vec!["Q8_0"]
-    );
-    let mut q8_state = q8_model.new_state(16).unwrap();
-    let q8_logits = q8_model
-        .forward_token(5, &mut q8_state, true, None)
-        .unwrap()
-        .unwrap()
-        .to_vec();
-    let max_diff = st_logits
-        .iter()
-        .zip(&q8_logits)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    let dot: f32 = st_logits.iter().zip(&q8_logits).map(|(a, b)| a * b).sum();
-    let n1: f32 = st_logits.iter().map(|a| a * a).sum::<f32>().sqrt();
-    let n2: f32 = q8_logits.iter().map(|b| b * b).sum::<f32>().sqrt();
-    let cos = dot / (n1 * n2).max(1e-12);
-    assert!(
-        cos > 0.995 && max_diff < 0.25,
-        "Q8_0 sharded GGUF diverged too far from reference: cos={cos:.6}, max_diff={max_diff}"
     );
 
     // Some GGML writers pad every tensor to four axes. The payload and logits are identical.
@@ -1110,13 +1065,66 @@ fn nemochonk_gguf_end_to_end_matches_safetensors_and_supports_quant_and_sharding
     }
     write_gguf_file(&padded_path, &kv.bytes, kv.count, &b.q8);
     let padded_store = WeightSource::open(&padded_path, LoadMode::RamFNoCache).unwrap();
-    let padded_model = load_cpu_model(&padded_store, &padded_path, ne, lat, eh);
-    let mut padded_state = padded_model.new_state(16).unwrap();
-    let padded_logits = padded_model
-        .forward_token(5, &mut padded_state, true, None)
-        .unwrap()
-        .unwrap();
-    assert_eq!(padded_logits, q8_logits);
+
+    // 2. End-to-end forward-pass logits parity on Direct Metal 3/4 (when a Metal GPU is available).
+    if crate::metal::init_metal() {
+        assert!(crate::metal::configure_model_shapes(
+            h as u32,
+            n_heads as u32,
+            ih as u32
+        ));
+
+        let st_model = load_metal_model(&st_store, &st_dir, ne, lat, eh);
+        let mut st_state = st_model.new_state(16).unwrap();
+        let st_logits = st_model
+            .forward_token(5, &mut st_state, true, None)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+
+        let g_model = load_metal_model(&g_store, &exact_gguf_path, ne, lat, eh);
+        let mut g_state = g_model.new_state(16).unwrap();
+        let g_logits = g_model
+            .forward_token(5, &mut g_state, true, None)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        for (i, (&a, &b)) in st_logits.iter().zip(g_logits.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5,
+                "logit mismatch at {i}: safetensors={a} vs gguf={b}"
+            );
+        }
+
+        let q8_model = load_metal_model(&q8_store, &sharded_dir, ne, lat, eh);
+        let mut q8_state = q8_model.new_state(16).unwrap();
+        let q8_logits = q8_model
+            .forward_token(5, &mut q8_state, true, None)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let max_diff = st_logits
+            .iter()
+            .zip(&q8_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dot: f32 = st_logits.iter().zip(&q8_logits).map(|(a, b)| a * b).sum();
+        let n1: f32 = st_logits.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let n2: f32 = q8_logits.iter().map(|b| b * b).sum::<f32>().sqrt();
+        let cos = dot / (n1 * n2).max(1e-12);
+        assert!(
+            cos > 0.995 && max_diff < 0.25,
+            "Q8_0 sharded GGUF diverged too far from reference: cos={cos:.6}, max_diff={max_diff}"
+        );
+
+        let padded_model = load_metal_model(&padded_store, &padded_path, ne, lat, eh);
+        let mut padded_state = padded_model.new_state(16).unwrap();
+        let padded_logits = padded_model
+            .forward_token(5, &mut padded_state, true, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(padded_logits, q8_logits);
+    }
 
     // 4. Prefix-cache & 1-blob fingerprints must distinguish different GGUFs (even same name+size).
     let fp_st = HiStatePrefixCache::compute_model_fingerprint(&st_dir);

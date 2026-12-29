@@ -9,17 +9,16 @@ use anyhow::Result;
 use crate::metal::MtlBuf;
 
 use super::matrix::Mxfp4Matrix;
-use super::scales::{decompress_scales_zstd, ScaleData, WeightStorage};
+use super::scales::ScaleData;
 
 pub struct ExpertBlob {
-    pub(super) weights: WeightStorage,
+    pub(super) weights: Option<MtlBuf>,
     pub(super) w1_w_len: usize,
     pub(super) w2_w_len: usize,
     pub(super) w1_scale: RwLock<ScaleData>,
     pub(super) w2_scale: RwLock<ScaleData>,
     pub(super) w1_s_raw_len: usize,
     pub(super) w2_s_raw_len: usize,
-    /// Atomic current stored byte count (updated when async background zstd-3 finishes!).
     pub(super) stored_bytes_atomic: AtomicU64,
     pub(super) scale_stored_atomic: AtomicU64,
     /// Zero-allocation Metal slab recycler: when the last `Arc<ExpertBlob>` drops (strictly AFTER
@@ -31,10 +30,8 @@ pub struct ExpertBlob {
 impl Drop for ExpertBlob {
     fn drop(&mut self) {
         if let Some(ref pool) = self.slab_return {
-            if crate::memory::global().is_none() && matches!(self.weights, WeightStorage::Metal(_))
-            {
-                let old = std::mem::replace(&mut self.weights, WeightStorage::Cpu(Vec::new()));
-                if let WeightStorage::Metal(mb) = old {
+            if crate::memory::global().is_none() {
+                if let Some(mb) = self.weights.take() {
                     if let Ok(mut g) = pool.lock() {
                         if g.len() < 64 {
                             g.push(mb);
@@ -49,16 +46,16 @@ impl Drop for ExpertBlob {
 impl ExpertBlob {
     #[inline]
     pub fn w1_weight(&self) -> &[u8] {
-        &self.weights.as_slice()[..self.w1_w_len]
+        &self.weights.as_ref().unwrap().as_bytes()[..self.w1_w_len]
     }
     #[inline]
     pub fn w2_weight(&self) -> &[u8] {
-        &self.weights.as_slice()[self.w1_w_len..self.w1_w_len + self.w2_w_len]
+        &self.weights.as_ref().unwrap().as_bytes()[self.w1_w_len..self.w1_w_len + self.w2_w_len]
     }
     #[allow(dead_code)]
     #[inline]
     pub fn weights_mtl(&self) -> Option<&MtlBuf> {
-        self.weights.metal_buf()
+        self.weights.as_ref()
     }
     #[allow(dead_code)]
     #[inline]
@@ -86,7 +83,7 @@ impl ExpertBlob {
         &self,
         is_w1: bool,
     ) -> Option<(*mut std::ffi::c_void, u32, *mut std::ffi::c_void, u32)> {
-        let w_mtl = self.weights.metal_buf()?;
+        let w_mtl = self.weights.as_ref()?;
         let w_off = if is_w1 { 0u32 } else { self.w1_w_len as u32 };
         let lock = if is_w1 {
             &self.w1_scale
@@ -99,7 +96,7 @@ impl ExpertBlob {
                 Some((w_mtl.raw(), w_off, w_mtl.raw(), *offset as u32))
             }
             ScaleData::MetalRaw(s_mtl) => Some((w_mtl.raw(), w_off, s_mtl.raw(), 0u32)),
-            _ => None,
+            ScaleData::Pezzulli3(_) => None,
         }
     }
 
@@ -107,19 +104,19 @@ impl ExpertBlob {
     #[cfg(target_os = "macos")]
     #[inline]
     pub fn metal_full_gpu_addrs(&self) -> Option<[u64; 4]> {
-        let w_mtl = self.weights.metal_buf()?;
+        let w_mtl = self.weights.as_ref()?;
         let base = w_mtl.gpu_addr();
         let g1 = self.w1_scale.read().unwrap();
         let s1 = match &*g1 {
             ScaleData::InlineMetalOffset { offset, .. } => base + *offset as u64,
             ScaleData::MetalRaw(b) => b.gpu_addr(),
-            _ => return None,
+            ScaleData::Pezzulli3(_) => return None,
         };
         let g2 = self.w2_scale.read().unwrap();
         let s2 = match &*g2 {
             ScaleData::InlineMetalOffset { offset, .. } => base + *offset as u64,
             ScaleData::MetalRaw(b) => b.gpu_addr(),
-            _ => return None,
+            ScaleData::Pezzulli3(_) => return None,
         };
         Some([base, s1, base + self.w1_w_len as u64, s2])
     }
@@ -139,7 +136,7 @@ impl ExpertBlob {
         k: u32,
         relu_limit: f32,
     ) -> bool {
-        let Some(w_mtl) = self.weights.metal_buf() else {
+        let Some(w_mtl) = self.weights.as_ref() else {
             return false;
         };
         let w_off = if is_w1 { 0u32 } else { self.w1_w_len as u32 };
@@ -206,7 +203,6 @@ impl ExpertBlob {
                 }
                 true
             }
-            _ => false,
         }
     }
 
@@ -228,7 +224,7 @@ impl ExpertBlob {
         if b == 1 {
             return self.encode_metal_gemv(is_w1, x_buf, x_off, out_buf, out_off, m, k, relu_limit);
         }
-        let Some(w_mtl) = self.weights.metal_buf() else {
+        let Some(w_mtl) = self.weights.as_ref() else {
             return false;
         };
         let w_off = if is_w1 { 0u32 } else { self.w1_w_len as u32 };
@@ -298,7 +294,6 @@ impl ExpertBlob {
                 }
                 true
             }
-            _ => false,
         }
     }
 }
@@ -346,15 +341,13 @@ impl<'a> ExpertWeights<'a> {
                         scale_buf.resize(blob.w1_s_raw_len, 0);
                     }
                     match &*guard {
-                        ScaleData::Raw(s) => scale_buf[..blob.w1_s_raw_len].copy_from_slice(s),
                         ScaleData::MetalRaw(b) => {
                             scale_buf[..blob.w1_s_raw_len].copy_from_slice(b.as_bytes())
                         }
                         ScaleData::InlineMetalOffset { offset, len } => scale_buf[..*len]
-                            .copy_from_slice(&blob.weights.as_slice()[*offset..*offset + *len]),
-                        ScaleData::Zstd(frame) => {
-                            decompress_scales_zstd(frame, &mut scale_buf[..blob.w1_s_raw_len])
-                        }
+                            .copy_from_slice(
+                                &blob.weights.as_ref().unwrap().as_bytes()[*offset..*offset + *len],
+                            ),
                         ScaleData::Pezzulli3(p) => p.decode_to(&mut scale_buf[..blob.w1_s_raw_len]),
                     }
                     &scale_buf[..blob.w1_s_raw_len]
@@ -386,15 +379,13 @@ impl<'a> ExpertWeights<'a> {
                         scale_buf.resize(blob.w2_s_raw_len, 0);
                     }
                     match &*guard {
-                        ScaleData::Raw(s) => scale_buf[..blob.w2_s_raw_len].copy_from_slice(s),
                         ScaleData::MetalRaw(b) => {
                             scale_buf[..blob.w2_s_raw_len].copy_from_slice(b.as_bytes())
                         }
                         ScaleData::InlineMetalOffset { offset, len } => scale_buf[..*len]
-                            .copy_from_slice(&blob.weights.as_slice()[*offset..*offset + *len]),
-                        ScaleData::Zstd(frame) => {
-                            decompress_scales_zstd(frame, &mut scale_buf[..blob.w2_s_raw_len])
-                        }
+                            .copy_from_slice(
+                                &blob.weights.as_ref().unwrap().as_bytes()[*offset..*offset + *len],
+                            ),
                         ScaleData::Pezzulli3(p) => p.decode_to(&mut scale_buf[..blob.w2_s_raw_len]),
                     }
                     &scale_buf[..blob.w2_s_raw_len]

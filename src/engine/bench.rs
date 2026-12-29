@@ -22,8 +22,8 @@ use crate::weights::{macos_memory_pressure_level, ExpertStore};
 
 use super::generate::run_decode_core;
 use super::{
-    is_retryable_batch_scratch_error, ModelInfo, MAX_CPU_PREFILL_CHUNK, MAX_METAL_PREFILL_CHUNK,
-    MAX_MTP_DEPTH, MIN_PREFILL_CHUNK,
+    is_retryable_batch_scratch_error, ModelInfo, MAX_METAL_PREFILL_CHUNK, MAX_MTP_DEPTH,
+    MIN_PREFILL_CHUNK,
 };
 
 #[inline]
@@ -101,12 +101,8 @@ fn preflight_bench_growth(
     }
 }
 
-fn resolve_chunk_max(metal_enabled: bool) -> usize {
-    let mut chunk_max = if metal_enabled {
-        MAX_METAL_PREFILL_CHUNK
-    } else {
-        MAX_CPU_PREFILL_CHUNK
-    };
+fn resolve_chunk_max() -> usize {
+    let mut chunk_max = MAX_METAL_PREFILL_CHUNK;
     if let Some(v) = std::env::var("MIST_PREFILL_CHUNK")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -171,7 +167,7 @@ fn prefill_range<E: ExpertStore>(
     let sample_last = sampler.is_some();
     let batch_end = if sample_last { end - 1 } else { end };
     let want_mtp = model.mtp.is_some();
-    let chunk_max = resolve_chunk_max(model.metal_enabled);
+    let chunk_max = resolve_chunk_max();
 
     let batch_len = batch_end.saturating_sub(start);
     let hidden_chunk_max = if want_mtp && batch_len > 0 {
@@ -206,12 +202,8 @@ fn prefill_range<E: ExpertStore>(
     let rem = &tokens[start..batch_end];
     if !rem.is_empty() {
         if rem.len() >= 4 {
-            let mut chunk_sz = if model.metal_enabled {
-                let n_chunks = rem.len().div_ceil(chunk_max.max(1)).max(1);
-                rem.len().div_ceil(n_chunks).max(1)
-            } else {
-                chunk_max
-            };
+            let n_chunks = rem.len().div_ceil(chunk_max.max(1)).max(1);
+            let mut chunk_sz = rem.len().div_ceil(n_chunks).max(1);
             let mut offset = 0usize;
             while offset < rem.len() {
                 if is_bench_cancelled(tx, shutdown) {
@@ -231,7 +223,6 @@ fn prefill_range<E: ExpertStore>(
                     } else {
                         None
                     },
-                    None,
                 ) {
                     Ok(_) => {}
                     Err(e) if is_retryable_batch_scratch_error(&e) && take > MIN_PREFILL_CHUNK => {
@@ -348,7 +339,7 @@ fn build_system_info<E: ExpertStore>(
     info: &ModelInfo,
 ) -> BenchSystemInfo {
     let hw = detect_host_hardware();
-    let kv_ram_tier_tokens = if model.metal_enabled {
+    let kv_ram_tier_tokens = {
         let layers = model.n_dsa.saturating_add(usize::from(model.mtp.is_some()));
         let pages = crate::state::resolve_kv_ram_pages_per_layer(layers.max(1));
         if pages == usize::MAX {
@@ -356,8 +347,6 @@ fn build_system_info<E: ExpertStore>(
         } else {
             Some(pages.saturating_mul(MetalDsaState::PAGE_TOKENS))
         }
-    } else {
-        None
     };
     let expert_residency_pct = if info.total_experts > 0 {
         100.0 * info.est_cached_experts as f64 / info.total_experts as f64

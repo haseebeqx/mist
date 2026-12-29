@@ -5,8 +5,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use crate::memory;
-use crate::pool::global_pool;
-use crate::state::{GdpLayerState, ModelState};
+use crate::state::ModelState;
 use crate::weights::ExpertStore;
 
 use super::{FfnWeights, MixerWeights, NemoChonkModel, VerifyOutput};
@@ -18,27 +17,26 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         state: &mut ModelState,
         greedy: bool,
         out_hidden_pre_norm: &mut Vec<Vec<f32>>,
-        out_gdp_snaps: &mut Vec<Vec<GdpLayerState>>,
-    ) -> Result<(VerifyOutput, bool)> {
+    ) -> Result<VerifyOutput> {
         #[cfg(target_os = "macos")]
-        if self.metal_enabled
-            && state.metal.is_some()
-            && tokens.len() >= 2
-            && tokens.len() <= crate::state::MetalVerifyScratch::MAX_T
         {
-            let out = self.forward_verify_metal(tokens, state, greedy, out_hidden_pre_norm)?;
-            return Ok((out, true));
+            anyhow::ensure!(
+                state.metal.is_some(),
+                "Metal GPU state not initialized on ModelState"
+            );
+            anyhow::ensure!(
+                tokens.len() >= 2 && tokens.len() <= crate::state::MetalVerifyScratch::MAX_T,
+                "verify_draft_batch expects 2..={} tokens, got {}",
+                crate::state::MetalVerifyScratch::MAX_T,
+                tokens.len()
+            );
+            self.forward_verify_metal(tokens, state, greedy, out_hidden_pre_norm)
         }
-
-        let all_logits = self.forward_batch_tokens(
-            tokens,
-            state,
-            false,
-            true,
-            Some(out_hidden_pre_norm),
-            Some(out_gdp_snaps),
-        )?;
-        Ok((VerifyOutput::FullLogits(all_logits), false))
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (tokens, state, greedy, out_hidden_pre_norm);
+            anyhow::bail!("Direct Metal 3/4 inference requires macOS on Apple Silicon")
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -52,7 +50,6 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         use crate::metal::*;
         let t_len = tokens.len();
         debug_assert!((2..=crate::state::MetalVerifyScratch::MAX_T).contains(&t_len));
-        global_pool().set_hot(false);
 
         let dim = self.params.dim;
         let dim_u32 = dim as u32;

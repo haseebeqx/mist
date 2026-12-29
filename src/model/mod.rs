@@ -1,16 +1,13 @@
-//! NemoChonk (Mistral 5) model weights, loading, and forward-pass dispatchers.
+//! NemoChonk (Mistral 5) model weights, loading, and Direct Metal 3/4 forward-pass dispatchers.
 //!
 //! The implementation is split across focused submodules:
 //! - `load`: checkpoint weight loading and layout assembly
-//! - `cpu`: single-token CPU (NEON/AMX) forward pass
-//! - `batch`: batched CPU prefill / verification kernels
 //! - `metal_decode`: single-token Metal GPU forward pass
 //! - `metal_verify`: speculative-draft Metal verification pass
 //! - `metal_batch`: batched Metal prefill engine
-//! - `helpers`: shared numerical and convolution helpers
+//! - `metal_multi`: multi-session continuous batched Metal decode engine
+//! - `helpers`: shared readout helpers
 
-mod batch;
-mod cpu;
 mod helpers;
 mod load;
 mod metal_batch;
@@ -20,10 +17,12 @@ mod metal_verify;
 
 use std::time::Duration;
 
+#[cfg(not(target_os = "macos"))]
+use anyhow::bail;
 use anyhow::{Context, Result};
 
 use crate::config::{BlockSpec, FfnKind, MistralParams, MixerKind};
-use crate::kernels::{sigmoid, ScreenedLmHead};
+use crate::kernels::sigmoid;
 use crate::metal::MtlBuf;
 use crate::mtp::MtpHead;
 use crate::sampler::Sampler;
@@ -50,18 +49,10 @@ impl WideConnection {
 }
 
 struct GdpWeights<'a> {
-    /// Stage 4: Fused 6-way input projection `[wq; wk; wv; w_beta; w_decay; wo_gate]`!
-    /// Eliminates 5 dispatches & 5 input reads per GDP layer (1.43x faster CPU, 1 Metal dispatch!).
+    /// Fused 6-way input projection `[wq; wk; wv; w_beta; w_decay; wo_gate]`.
     w_fused: Bf16Matrix<'a>,
     wo: Bf16Matrix<'a>,
-    /// Transposed `[4, ch]` conv1d weights for contiguous NEON & Metal coalesced loads!
-    q_conv1d_t: Vec<f32>,
-    k_conv1d_t: Vec<f32>,
-    v_conv1d_t: Vec<f32>,
-    neg_exp_a: Vec<f32>,
-    dt_bias: Vec<f32>,
-    o_norm: Vec<f32>,
-    // Optional zero-copy Metal F32 buffers
+    // Zero-copy Metal F32 buffers (transposed `[4, ch]` conv1d weights for coalesced loads).
     m_q_conv_t: Option<MtlBuf>,
     m_k_conv_t: Option<MtlBuf>,
     m_v_conv_t: Option<MtlBuf>,
@@ -75,10 +66,6 @@ struct DsaWeights<'a> {
     wk: Bf16Matrix<'a>,
     wv: Bf16Matrix<'a>,
     wo: Bf16Matrix<'a>,
-    idx_q_norm_w: Vec<f32>,
-    idx_q_norm_b: Vec<f32>,
-    idx_k_norm_w: Vec<f32>,
-    idx_k_norm_b: Vec<f32>,
     idx_wq_b: Bf16Matrix<'a>,
     idx_wk: Bf16Matrix<'a>,
     idx_weights_proj: Bf16Matrix<'a>,
@@ -101,13 +88,11 @@ struct DenseFfnWeights<'a> {
 struct MoeWeights<'a> {
     moe_idx: usize,
     shortcut_read: Vec<f32>,
-    shortcut_pre_norm: Vec<f32>,
     m_shortcut_pre_norm: Option<MtlBuf>,
     gate: Bf16Matrix<'a>,
     router_biases: Vec<f32>,
     m_router_biases: Option<MtlBuf>,
     down_proj: Bf16Matrix<'a>,
-    routed_norm: Vec<f32>,
     m_routed_norm: Option<MtlBuf>,
     up_proj: Bf16Matrix<'a>,
     shared_w1: Bf16Matrix<'a>,
@@ -119,13 +104,11 @@ enum FfnWeights<'a> {
     None,
     Dense {
         conn: WideConnection,
-        norm: Vec<f32>,
         m_norm: Option<MtlBuf>,
         w: DenseFfnWeights<'a>,
     },
     Moe {
         conn: WideConnection,
-        norm: Vec<f32>,
         m_norm: Option<MtlBuf>,
         w: MoeWeights<'a>,
     },
@@ -133,7 +116,6 @@ enum FfnWeights<'a> {
 
 struct BlockWeights<'a> {
     attn_conn: WideConnection,
-    attn_norm: Vec<f32>,
     m_attn_norm: Option<MtlBuf>,
     mixer: MixerWeights<'a>,
     ffn: FfnWeights<'a>,
@@ -202,9 +184,7 @@ pub enum VerifyOutput {
 }
 
 pub struct ModelLoadOptions {
-    pub use_metal: bool,
     pub compress_embeddings: bool,
-    pub build_screened_lm_head: bool,
     pub load_mtp: bool,
     pub fr_spec_vocab: usize,
     pub blob_file: Option<std::sync::Arc<ExpertBlobFile>>,
@@ -218,7 +198,6 @@ pub struct NemoChonkModel<'a, E: ExpertStore> {
     pub n_dsa: usize,
     #[allow(dead_code)]
     pub n_moe: usize,
-    pub metal_enabled: bool,
     mtp_pre_norm: bool,
     prof_verify: bool,
     prof_prefill: bool,
@@ -229,7 +208,6 @@ pub struct NemoChonkModel<'a, E: ExpertStore> {
     output_norm: Vec<f32>,
     m_output_norm: Option<MtlBuf>,
     pub output: Bf16Matrix<'a>,
-    pub screened_lm: Option<ScreenedLmHead>,
     pub mtp: Option<MtpHead<'a>>,
     pub expert_store: E,
 }
@@ -301,9 +279,9 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         total
     }
 
-    /// Estimate total RAM/Metal footprint added when `--speculative` (native MTP-3) is enabled:
+    /// Estimate total RAM/Metal footprint added when native MTP-3 speculative decoding is enabled:
     /// MTP BF16 trunk + F32 norms + full 512-expert MXFP4 cache + Metal verify/GDP-snap scratch.
-    pub fn estimate_mtp_bytes(params: &MistralParams, n_gdp: usize, use_metal: bool) -> u64 {
+    pub fn estimate_mtp_bytes(params: &MistralParams, n_gdp: usize) -> u64 {
         let dim = params.dim as u64;
         let bf16 = 2u64;
         let f32b = 4u64;
@@ -338,46 +316,39 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             .map(|cap| cap.min(full_expert_bytes))
             .unwrap_or(full_expert_bytes);
 
-        let metal_extra = if use_metal {
-            let h = params.gdp.n_qk_heads as u64;
-            let d = params.gdp.qk_head_dim as u64;
-            let v = params.gdp.v_head_dim as u64;
-            let r = params.gdp.num_householder as u64;
-            let conv_len = (params.gdp.conv_kernel_size - 1) as u64;
-            let gdp_snap_one = (conv_len * (h * d + h * r * d + h * r * v) + h * v * d) * f32b * 3;
-            // MetalVerifyScratch + MetalMtpScratch (approx 16 MiB) + 32x MetalGdpSnap
-            gdp_snap_one * (n_gdp as u64) + 16 * 1024 * 1024
-        } else {
-            0
-        };
+        let h = params.gdp.n_qk_heads as u64;
+        let d = params.gdp.qk_head_dim as u64;
+        let v = params.gdp.v_head_dim as u64;
+        let r = params.gdp.num_householder as u64;
+        let conv_len = (params.gdp.conv_kernel_size - 1) as u64;
+        let gdp_snap_one = (conv_len * (h * d + h * r * d + h * r * v) + h * v * d) * f32b * 3;
+        // MetalVerifyScratch + MetalMtpScratch (approx 16 MiB) + MetalGdpSnap buffers
+        let metal_extra = gdp_snap_one * (n_gdp as u64) + 16 * 1024 * 1024;
         mtp_bf16 + mtp_f32 + expert_bytes + metal_extra
     }
 
     pub fn trunk_memory_bytes(&self) -> u64 {
+        let mb_bytes = |m: &Option<MtlBuf>| m.as_ref().map_or(0u64, |b| b.byte_len() as u64);
         let mut total = self.tok_embeddings.byte_len()
             + self.output.byte_len()
             + (self.readout_read.len() + self.output_norm.len()) as u64 * 4;
-        if let Some(ref s) = self.screened_lm {
-            total += s.byte_len();
-        }
         if let Some(ref mtp) = self.mtp {
             total += mtp.trunk_memory_bytes();
         }
         let conn_bytes =
             |c: &WideConnection| (c.read.len() + c.write.len() + c.retain.len()) as u64 * 4;
         for b in &self.blocks {
-            total += conn_bytes(&b.attn_conn) + b.attn_norm.len() as u64 * 4;
+            total += conn_bytes(&b.attn_conn) + mb_bytes(&b.m_attn_norm);
             match &b.mixer {
                 MixerWeights::Gdp { w, .. } => {
                     total += w.w_fused.byte_len()
                         + w.wo.byte_len()
-                        + (w.q_conv1d_t.len()
-                            + w.k_conv1d_t.len()
-                            + w.v_conv1d_t.len()
-                            + w.neg_exp_a.len()
-                            + w.dt_bias.len()
-                            + w.o_norm.len()) as u64
-                            * 4;
+                        + mb_bytes(&w.m_q_conv_t)
+                        + mb_bytes(&w.m_k_conv_t)
+                        + mb_bytes(&w.m_v_conv_t)
+                        + mb_bytes(&w.m_neg_exp_a)
+                        + mb_bytes(&w.m_dt_bias)
+                        + mb_bytes(&w.m_o_norm);
                 }
                 MixerWeights::Dsa { w, .. } => {
                     total += w.wq.byte_len()
@@ -387,34 +358,33 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         + w.idx_wq_b.byte_len()
                         + w.idx_wk.byte_len()
                         + w.idx_weights_proj.byte_len()
-                        + (w.idx_q_norm_w.len()
-                            + w.idx_q_norm_b.len()
-                            + w.idx_k_norm_w.len()
-                            + w.idx_k_norm_b.len()) as u64
-                            * 4;
+                        + mb_bytes(&w.m_idx_q_norm_w)
+                        + mb_bytes(&w.m_idx_q_norm_b)
+                        + mb_bytes(&w.m_idx_k_norm_w)
+                        + mb_bytes(&w.m_idx_k_norm_b);
                 }
             }
             match &b.ffn {
                 FfnWeights::None => {}
-                FfnWeights::Dense { conn, norm, w, .. } => {
-                    total += conn_bytes(conn)
-                        + norm.len() as u64 * 4
-                        + w.w1.byte_len()
-                        + w.w2.byte_len();
+                FfnWeights::Dense {
+                    conn, m_norm, w, ..
+                } => {
+                    total +=
+                        conn_bytes(conn) + mb_bytes(m_norm) + w.w1.byte_len() + w.w2.byte_len();
                 }
-                FfnWeights::Moe { conn, norm, w, .. } => {
+                FfnWeights::Moe {
+                    conn, m_norm, w, ..
+                } => {
                     total += conn_bytes(conn)
-                        + norm.len() as u64 * 4
+                        + mb_bytes(m_norm)
                         + w.gate.byte_len()
                         + w.down_proj.byte_len()
                         + w.up_proj.byte_len()
                         + w.shared_w1.byte_len()
                         + w.shared_w2.byte_len()
-                        + (w.shortcut_read.len()
-                            + w.shortcut_pre_norm.len()
-                            + w.router_biases.len()
-                            + w.routed_norm.len()) as u64
-                            * 4;
+                        + (w.shortcut_read.len() + w.router_biases.len()) as u64 * 4
+                        + mb_bytes(&w.m_shortcut_pre_norm)
+                        + mb_bytes(&w.m_routed_norm);
                 }
             }
         }
@@ -422,13 +392,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
     }
 
     pub fn new_state(&self, reserve_tokens: usize) -> Result<ModelState> {
-        ModelState::new(
-            &self.params,
-            self.n_gdp,
-            self.n_dsa,
-            reserve_tokens,
-            self.metal_enabled,
-        )
+        ModelState::new(&self.params, self.n_gdp, self.n_dsa, reserve_tokens, true)
     }
 
     /// Allocate a lean concurrent session slot (`256`-token initial DSA KV page, KV RAM budget
@@ -445,7 +409,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             self.n_gdp,
             self.n_dsa,
             crate::state::MetalDsaState::PAGE_TOKENS,
-            self.metal_enabled,
+            true,
             Some(per_slot_cap),
         )
     }
@@ -498,9 +462,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
     }
 
     // =========================================================================
-    // Single-Token Forward Pass: Automatically dispatches to Direct Metal 3 GPU
-    // (batched CBs + FlashSampling + Pezzulli-3bit MXFP4 + Exact Pre-Mixer Prefetch)
-    // OR Optimized CPU (SpinPool + Fused 6-way GDP + Split-KV DSA + Screened LM Head)!
+    // Single-Token & Batched Direct Metal 3/4 GPU Forward Pass
     // =========================================================================
 
     pub fn forward_token_and_sample(
@@ -522,13 +484,19 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         prof: Option<&mut ProfileStats>,
     ) -> Result<u32> {
         #[cfg(target_os = "macos")]
-        if self.metal_enabled && state.metal.is_some() {
-            return self
-                .forward_token_metal(token_id, emb_override, state, Some(sampler), prof)?
-                .context("Metal forward produced no token");
+        {
+            anyhow::ensure!(
+                state.metal.is_some(),
+                "Metal GPU state not initialized on ModelState"
+            );
+            self.forward_token_metal(token_id, emb_override, state, Some(sampler), prof)?
+                .context("Metal forward produced no token")
         }
-        self.forward_token_cpu_sample(token_id, emb_override, state, Some(sampler), prof)?
-            .context("CPU forward produced no token")
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (token_id, emb_override, state, sampler, prof);
+            bail!("Direct Metal 3/4 inference requires macOS on Apple Silicon")
+        }
     }
 
     pub fn forward_token<'s>(
@@ -550,18 +518,104 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         prof: Option<&mut ProfileStats>,
     ) -> Result<Option<&'s [f32]>> {
         #[cfg(target_os = "macos")]
-        if self.metal_enabled && state.metal.is_some() {
+        {
+            anyhow::ensure!(
+                state.metal.is_some(),
+                "Metal GPU state not initialized on ModelState"
+            );
             self.forward_token_metal_logits(token_id, emb_override, state, compute_logits, prof)?;
             if compute_logits {
-                return Ok(Some(&state.scratch.logits));
+                Ok(Some(&state.scratch.logits))
             } else {
-                return Ok(None);
+                Ok(None)
             }
         }
-        self.forward_token_cpu(token_id, emb_override, state, compute_logits, prof)
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (token_id, emb_override, state, compute_logits, prof);
+            bail!("Direct Metal 3/4 inference requires macOS on Apple Silicon")
+        }
     }
 
-    // -------------------------------------------------------------------------
-    // Direct Metal 3 GPU Forward Pass (Batched Command Buffers + FlashSampling!)
-    // -------------------------------------------------------------------------
+    pub fn forward_batch_tokens(
+        &self,
+        tokens: &[u32],
+        state: &mut ModelState,
+        return_last_logits: bool,
+        return_all_logits: bool,
+        out_hidden_pre_norm: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.forward_batch_tokens_with_emb(
+            tokens,
+            None,
+            state,
+            return_last_logits,
+            return_all_logits,
+            out_hidden_pre_norm,
+        )
+    }
+
+    pub fn forward_batch_tokens_with_emb(
+        &self,
+        tokens: &[u32],
+        emb_overrides: Option<EmbeddingOverrides<'_>>,
+        state: &mut ModelState,
+        return_last_logits: bool,
+        return_all_logits: bool,
+        mut out_hidden_pre_norm: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let t_len = tokens.len();
+        assert!(t_len >= 1);
+        if t_len == 1 {
+            let need = return_last_logits || return_all_logits;
+            let ov = emb_overrides.and_then(|o| o.get(0));
+            self.forward_token_with_emb(tokens[0], ov, state, need, None)?;
+            if let Some(ref mut h_out) = out_hidden_pre_norm {
+                crate::memory::try_push_f32_slice(
+                    h_out,
+                    &state.scratch.last_hidden_pre_norm,
+                    "batch hidden pre_norm",
+                )?;
+            }
+            return Ok(if return_all_logits {
+                let mut out = crate::memory::try_vec_with_capacity(1, "batch logits rows")?;
+                out.push(crate::memory::try_vec(
+                    state.scratch.logits.len(),
+                    0.0f32,
+                    "batch logits row",
+                )?);
+                out[0].copy_from_slice(&state.scratch.logits);
+                out
+            } else {
+                Vec::new()
+            });
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            anyhow::ensure!(
+                state.metal.is_some(),
+                "Metal GPU state not initialized on ModelState"
+            );
+            self.forward_batch_tokens_metal(
+                tokens,
+                emb_overrides,
+                state,
+                return_last_logits,
+                return_all_logits,
+                out_hidden_pre_norm,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                emb_overrides,
+                state,
+                return_last_logits,
+                return_all_logits,
+                out_hidden_pre_norm,
+            );
+            bail!("Direct Metal 3/4 inference requires macOS on Apple Silicon")
+        }
+    }
 }

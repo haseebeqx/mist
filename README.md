@@ -73,7 +73,6 @@ Other entry points:
 - **BLAKE3 paged radix prefix cache (`HiState v3`).** Automatic model-fingerprinted exact and branching partial-prefix reuse across turns and HTTP requests, with bit-exact `SplitZip` F32 KV compression, RAM-first `write-back` / `selective` SSD write policies, a rolling 24-hour SSD write budget (`--max-cache-disk-writes`), free-space-aware LRU disk quota (`--max-cache-disk`), 14-day TTL expiry, and live SSD write telemetry in `/health` and `--stats`.
 - **Multimodal vision and structured I/O.** The Pixtral ViT vision tower (`3.11 GiB`) loads on demand and is freed right after image encoding, so it doesn't take RAM from MoE experts. Also supports native tool calling (`tools`/`tool_calls`), `reasoning_content` and `reasoning_effort`, JSON Schema conditioning (`response_format` via `[MODEL_SETTINGS]`), and Fill-In-The-Middle (FIM).
 - **Optional GGUF support for MXFP4-expert NemoChonk checkpoints.** Accepts standalone or multi-shard `.gguf` files (`general.architecture = "nemochonk"`) and Hugging Face GGUF cache handles via a clean `WeightSource` backend enum—leaving `SafetensorsStore` and strict official checkpoint validation completely untouched. Routed MoE experts **must** be native `GGML_TYPE_MXFP4` and are de-interleaved bit-exactly (zero floating-point math, zero lossy re-quantization) into `mist`'s native MXFP4 pipeline; non-MXFP4 expert GGUFs are rejected upfront. Quantized trunk tensors (`Q4_0`–`Q8_0`, `Q2_K`–`Q6_K`, `IQ4_NL`/`IQ4_XS`, `F16`, `F32`) are expanded to BF16 at load time with a clear startup notice, and embedded Tekken vocabularies are read from GGUF metadata when no sibling `tekken.json` is present.
-- **Pure CPU fallback.** `--cpu` runs on Apple Silicon P-cores (`SpinPool` NEON + Apple AMX) when you don't want GPU execution.
 
 ---
 
@@ -431,7 +430,6 @@ Have a Mac with the checkpoint? Run `mist bench --format markdown --reps 3` and 
 | **Cold Coding (First Request)** | Metal 3 · `temp=0.0` (cold expert cache) | 29–35 → 256 tok | 2.21–2.41 s | **22.6–25.0 tok/s** | 62–87% | 95.1–95.3% |
 | **Warm Technical Prose** | Metal 3 · `temp=0.0` (`L-Exact`) | 36 → 256 tok | **0.57 s** | **23.8 tok/s** | 54% | 99.6% |
 | **Multimodal Vision (`384×384` PNG)** | Metal 3 · Pixtral ViT (`196` img tok, freed post-encode) | 224 → 96 tok | 3.37 s *(+0.46 s tower load, 1.76 s ViT)* | **22.1 tok/s** | 69% | 83.2% |
-| **Pure CPU Fallback (`--cpu`)** | 8P `SpinPool` NEON + Apple AMX (MTP off) | 29 → 256 tok | 2.81 s | **6.9 tok/s** | — | 95.7% |
 
 ### Context-Length Scaling & KV Precision
 
@@ -488,7 +486,6 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | `--max-cache-disk <SIZE>` | `auto` | Max SSD quota for `HiState v3` (`auto` = `min(64 GiB, 25% of free space)`, `0`/`none` = RAM-only, or e.g. `16G`, `32G`) |
 | `--max-cache-disk-writes <SIZE>` | `auto` | Rolling 24-hour SSD write budget for `HiState v3` (`auto` = `25–200 GiB` by drive capacity, `0`/`none` = RAM-only, `unlimited`, or e.g. `25G`, `50G`) |
 | `--prefix-cache-policy <POLICY>` | `write-back` | Disk write policy: `write-back` (RAM-first exact snapshots, flush only if reused), `selective` (write radix pages only on 2nd hit), or `write-through` |
-| `--cpu` | Off (Metal 3) | Force pure CPU backend (`SpinPool` NEON + Apple AMX) |
 
 ### Subcommand Flags
 
@@ -508,7 +505,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | `MIST_PREFIX_CACHE_POLICY` | `write-back` | Disk write policy for `HiState v3` (`write-back`, `selective`, or `write-through`) |
 | `MIST_PREFIX_CACHE_TTL_DAYS` | `14` | Auto-expire `HiState v3` prefix cache files untouched for longer than `N` days (`0` disables) |
 | `MIST_IDLE_RELEASE_SECS` | `600` | Seconds of server idleness before releasing reclaimable caches back to macOS (`0` disables) |
-| `MIST_PREFILL_CHUNK` | `auto` | Override prefill chunk size (default up to `8192` on Metal, `256` on CPU) |
+| `MIST_PREFILL_CHUNK` | `auto` | Override prefill chunk size (default up to `8192`) |
 | `MIST_FULL_EMBEDDINGS` | Unset | Keep full uncompressed BF16 token embedding table in RAM instead of tiered hot embeddings |
 | `MIST_METAL_BUF_CACHE_MB` | `auto` | Cap for recycled Metal scratch buffers (MiB) |
 | `MIST_FORCE_MTP` / `MIST_NO_MTP` | `auto` | Force MTP-3 speculative decoding on (`MIST_FORCE_MTP=1`) or off (`MIST_NO_MTP=1`), overriding the `<15%` residency Deep-NVMe auto-policy |
@@ -526,14 +523,14 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | :--- | :--- |
 | `src/bench/` | Context-frontier benchmark types, hardware fingerprint, deterministic corpus, and table/Markdown/JSON/diff formatters |
 | `src/engine/` | Thread-safe engine handle, worker lifecycle, prefill/decode loop (`generate.rs`), and frontier bench runner (`bench.rs`) |
-| `src/model/` | NemoChonk weights, loader, CPU forward, batched kernels and Metal decode/verify/prefill |
+| `src/model/` | NemoChonk weights, loader, and Direct Metal 3/4 decode/verify/prefill/batch engines |
 | `src/state/` | Per-sequence KV/GDP state, split-tiered Metal KV slabs, snapshots and `HiState v3` prefix cache |
 | `src/weights/` | `WeightSource` enum, untouched `SafetensorsStore`, MXFP4-expert GGUF v2/v3 loader, BF16/MXFP4 views, scales, memory plan, and 1-blob expert store |
 | `src/memory/` | Central RAM accounting, reservations, pressure watchdog and fallible allocation helpers |
-| `src/kernels/` | Scalar, NEON and AMX math/matrix kernels plus screened LM head |
-| `src/mtp/` | Native MTP-3 expert cache, CPU draft path and Metal draft/prefill path |
+| `src/kernels/` | Scalar/NEON math helpers, exact Top-K, and AMX BF16 GEMM (vision `patch_conv`) |
+| `src/mtp/` | Native MTP-3 expert cache and Direct Metal 3/4 draft/prefill path |
 | `src/server/` | Axum router, OpenAI schemas, handlers, SSE streaming, graceful Ctrl+C shutdown and logging |
-| `src/vision/` | Pixtral preprocessing, image decoding, token grid and Metal/CPU ViT encoder |
+| `src/vision/` | Pixtral preprocessing, image decoding, token grid and Direct Metal 3/4 ViT encoder |
 | `src/tokenizer/` | Tekken v15 BPE tokenizer, parallel pretokenizer, UTF-8 stream decoder and prompt formatting |
 | `src/metal/` | Rust wrapper for Metal buffers, FFI declarations and scratch-buffer pool |
 | `csrc/mist_apple.m` | macOS QoS, 16 KiB RAM/pressure probes, AMX GEMM wrappers and ImageIO decoding |
@@ -547,7 +544,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 ## Development & Releases
 
 ```bash
-# Run the full unit and integration test suite (103 tests)
+# Run the full unit and integration test suite (99 tests)
 cargo test --release
 
 # Lint with zero warnings allowed

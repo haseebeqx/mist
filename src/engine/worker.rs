@@ -38,17 +38,14 @@ pub(super) fn run_engine_worker(
 
         let n_threads = pool::default_perf_threads();
         pool::set_high_qos();
-        pool::init_global_pool(n_threads);
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(n_threads)
             .start_handler(|_| pool::set_high_qos())
             .build_global();
 
-        let use_metal = if cfg.force_cpu {
-            false
-        } else {
-            metal::init_metal()
-        };
+        if !metal::init_metal() {
+            bail!("Metal 3/4 GPU initialization failed; mist requires Apple Silicon with Metal");
+        }
 
         let t_load = Instant::now();
         let store = WeightSource::open(&model_dir, LoadMode::RamFNoCache)?;
@@ -66,13 +63,11 @@ pub(super) fn run_engine_worker(
             }
         }
         let params = MistralParams::from_source(&store, &model_dir)?;
-        if use_metal
-            && !metal::configure_model_shapes(
-                params.gdp.n_qk_heads as u32,
-                params.n_heads as u32,
-                params.dsa.n_heads as u32,
-            )
-        {
+        if !metal::configure_model_shapes(
+            params.gdp.n_qk_heads as u32,
+            params.n_heads as u32,
+            params.dsa.n_heads as u32,
+        ) {
             bail!(
                 "failed to configure Metal 3 kernels for model shapes (gdp_heads={}, n_heads={}, dsa_idx_heads={})",
                 params.gdp.n_qk_heads,
@@ -104,9 +99,7 @@ pub(super) fn run_engine_worker(
         let has_mtp = store.has_tensor("mtp_linear.weight");
         let force_mtp = std::env::var("MIST_FORCE_MTP").as_deref() == Ok("1");
         let disable_mtp = std::env::var("MIST_NO_MTP").as_deref() == Ok("1");
-        // Empirically winning defaults: Metal -> MTP-3 + FR-Spec-32K; CPU -> Screened LM-Head
-        let mut use_speculative = use_metal && has_mtp && !disable_mtp;
-        let use_screened_lm_head = !use_metal;
+        let mut use_speculative = has_mtp && !disable_mtp;
 
         let mut base_trunk_bytes_est =
             NemoChonkModel::<AnyExpertStore<'_>>::estimate_trunk_bytes(&params, &blocks_spec);
@@ -118,9 +111,6 @@ pub(super) fn run_engine_worker(
             );
             base_trunk_bytes_est =
                 base_trunk_bytes_est.saturating_sub(emb_raw.saturating_sub(emb_tiered));
-        }
-        if use_screened_lm_head {
-            base_trunk_bytes_est += (params.vocab_size as u64) * (params.dim as u64 + 12);
         }
         let state_bytes_est = ModelState::estimated_bytes(&params, n_gdp, n_dsa, 2048);
 
@@ -134,7 +124,7 @@ pub(super) fn run_engine_worker(
         // where MTP would steal >25% of the expert cache, e.g. Flash-422B on 64 GiB), auto-disable
         // MTP-3 unless MIST_FORCE_MTP=1 is set. Zero effect on Nano-95B or 128-256+ GiB Macs.
         let mtp_bytes_est = if use_speculative {
-            NemoChonkModel::<AnyExpertStore<'_>>::estimate_mtp_bytes(&params, n_gdp, use_metal)
+            NemoChonkModel::<AnyExpertStore<'_>>::estimate_mtp_bytes(&params, n_gdp)
         } else {
             0
         };
@@ -166,7 +156,6 @@ pub(super) fn run_engine_worker(
             params.moe.expert_hidden_dim,
             total_experts,
             ScaleCompressionMode::Auto,
-            use_metal,
         );
 
         let tokenizer = Arc::new(TekkenTokenizer::from_source(&store, &model_dir)?);
@@ -193,14 +182,10 @@ pub(super) fn run_engine_worker(
             None
         };
 
-        let backend = if use_metal {
-            if metal::is_metal4() {
-                format!("metal4({})", metal::device_name())
-            } else {
-                format!("metal3({})", metal::device_name())
-            }
+        let backend = if metal::is_metal4() {
+            format!("metal4({})", metal::device_name())
         } else {
-            format!("cpu({n_threads}P-spinpool+AMX)")
+            format!("metal3({})", metal::device_name())
         };
 
         Ok((
@@ -211,9 +196,7 @@ pub(super) fn run_engine_worker(
             memory_plan,
             tokenizer,
             blob_file,
-            use_metal,
             use_speculative,
-            use_screened_lm_head,
             backend,
             t_load,
             n_gdp,
@@ -228,9 +211,7 @@ pub(super) fn run_engine_worker(
         memory_plan,
         tokenizer,
         blob_file,
-        use_metal,
         use_speculative,
-        use_screened_lm_head,
         backend,
         t_load,
         n_gdp,
@@ -245,7 +226,7 @@ pub(super) fn run_engine_worker(
     // Central memory budget: reserve persistent trunk weights, cap expert caches, and enable
     // cooperative reclamation when long-context KV/state growth needs RAM.
     let mtp_expert_cap = if use_speculative {
-        NemoChonkModel::<AnyExpertStore<'_>>::estimate_mtp_bytes(&params, n_gdp, use_metal)
+        NemoChonkModel::<AnyExpertStore<'_>>::estimate_mtp_bytes(&params, n_gdp)
     } else {
         0
     };
@@ -286,13 +267,10 @@ pub(super) fn run_engine_worker(
             params.moe.expert_hidden_dim,
             memory_plan.expert_ram_budget_bytes,
             memory_plan.scale_mode,
-            use_metal,
             blob_file.clone(),
         )?);
         let load_opts = ModelLoadOptions {
-            use_metal,
             compress_embeddings: false,
-            build_screened_lm_head: use_screened_lm_head,
             load_mtp: use_speculative,
             fr_spec_vocab: FR_SPEC_VOCAB,
             blob_file,
@@ -316,7 +294,6 @@ pub(super) fn run_engine_worker(
         model.n_gdp,
         model.n_dsa,
         model.mtp.is_some(),
-        model.metal_enabled,
         &memory_plan,
     );
     let max_sessions = resolve_max_sessions(
@@ -365,7 +342,6 @@ pub(super) fn run_engine_worker(
     let mut scheduler = ConcurrentScheduler::new(
         primary_state,
         max_sessions,
-        use_metal,
         Arc::clone(&active_sessions),
         Arc::clone(&queued_sessions),
     );
@@ -586,7 +562,6 @@ pub(super) fn run_engine_worker(
                     &mut prefix_cache,
                     &mut session_started,
                     &req,
-                    use_metal,
                     &mem_mgr,
                     request_id,
                     &tx,

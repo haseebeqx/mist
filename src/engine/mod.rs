@@ -29,14 +29,13 @@ use crate::weights::MemoryPlan;
 const FR_SPEC_VOCAB: usize = 32_768;
 const MAX_MTP_DEPTH: usize = 3;
 const MAX_METAL_PREFILL_CHUNK: usize = 8192;
-const MAX_CPU_PREFILL_CHUNK: usize = 256;
 const MIN_PREFILL_CHUNK: usize = 16;
 
 /// Errors raised by the top-level batched prefill scratch reservation happen before any
 /// sequence-state mutation, so we can safely retry the same tokens with a smaller chunk.
 fn is_retryable_batch_scratch_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}");
-    msg.contains("Metal batch scratch") || msg.contains("CPU batch scratch")
+    msg.contains("Metal batch scratch")
 }
 
 /// Configuration for initializing the `mist` engine.
@@ -52,8 +51,6 @@ pub struct EngineConfig {
     pub prefix_cache_dir: Option<PathBuf>,
     /// SSD endurance & disk persistence policy for `HiState v3` prefix caching.
     pub prefix_cache_disk: PrefixCacheDiskConfig,
-    /// Force pure CPU backend (`SpinPool` NEON + Apple AMX) instead of Direct Metal 3 GPU.
-    pub force_cpu: bool,
     /// Maximum concurrent active sessions (`None` = auto-calibrated by RAM & expert residency:
     /// `4` on Deep-NVMe / `<=40 GiB`, `8` on `48–96 GiB`, `16` on `128+ GiB`).
     pub max_sessions: Option<usize>,
@@ -66,7 +63,6 @@ impl Default for EngineConfig {
             headroom_bytes: None,
             prefix_cache_dir: default_prefix_cache_dir(),
             prefix_cache_disk: PrefixCacheDiskConfig::default(),
-            force_cpu: false,
             max_sessions: None,
         }
     }
@@ -364,7 +360,6 @@ fn derive_max_context(
     n_gdp: usize,
     n_dsa: usize,
     has_mtp: bool,
-    metal_enabled: bool,
     plan: &MemoryPlan,
 ) -> usize {
     let model_max = params.max_position_embeddings.max(1) as u64;
@@ -384,28 +379,23 @@ fn derive_max_context(
         .saturating_sub(MemoryPlan::PROCESS_OVERHEAD_BYTES);
     let variable = state_budget.saturating_sub(fixed_state);
 
-    let tokens = if metal_enabled {
-        let max_kv_pages = crate::state::resolve_kv_ram_pages_per_layer(layers.max(1) as usize);
-        if max_kv_pages == usize::MAX {
-            2048u64.saturating_add(variable / per_token)
-        } else {
-            let kv_pg_bytes = (crate::state::MetalDsaState::KV_FLOATS_PER_PAGE as u64) * kv_elem;
-            let kv_cap_bytes =
-                layers.saturating_mul((max_kv_pages as u64).saturating_mul(kv_pg_bytes));
-            let cap_tokens = (max_kv_pages as u64)
-                .saturating_mul(crate::state::MetalDsaState::PAGE_TOKENS as u64);
-            let ram_needed_at_cap = cap_tokens
-                .saturating_mul(ik_per_token)
-                .saturating_add(kv_cap_bytes);
-            if variable >= ram_needed_at_cap && ik_per_token > 0 {
-                let extra_after_cap = (variable - ram_needed_at_cap) / ik_per_token;
-                cap_tokens.saturating_add(extra_after_cap)
-            } else {
-                2048u64.saturating_add(variable / per_token)
-            }
-        }
-    } else {
+    let max_kv_pages = crate::state::resolve_kv_ram_pages_per_layer(layers.max(1) as usize);
+    let tokens = if max_kv_pages == usize::MAX {
         2048u64.saturating_add(variable / per_token)
+    } else {
+        let kv_pg_bytes = (crate::state::MetalDsaState::KV_FLOATS_PER_PAGE as u64) * kv_elem;
+        let kv_cap_bytes = layers.saturating_mul((max_kv_pages as u64).saturating_mul(kv_pg_bytes));
+        let cap_tokens =
+            (max_kv_pages as u64).saturating_mul(crate::state::MetalDsaState::PAGE_TOKENS as u64);
+        let ram_needed_at_cap = cap_tokens
+            .saturating_mul(ik_per_token)
+            .saturating_add(kv_cap_bytes);
+        if variable >= ram_needed_at_cap && ik_per_token > 0 {
+            let extra_after_cap = (variable - ram_needed_at_cap) / ik_per_token;
+            cap_tokens.saturating_add(extra_after_cap)
+        } else {
+            2048u64.saturating_add(variable / per_token)
+        }
     };
     let floor = 2048u64.min(model_max);
     tokens.min(model_max).max(floor).min(usize::MAX as u64) as usize

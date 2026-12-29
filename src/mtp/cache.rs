@@ -11,68 +11,18 @@ use crate::memory::{self, MemoryAccount};
 use crate::metal::MtlBuf;
 use crate::weights::{ExpertBlobFile, ExpertMatrixLoc, WeightSource};
 
-pub(super) enum MtpExpertStorage {
-    Cpu(Vec<u8>),
-    #[cfg(target_os = "macos")]
-    Metal(MtlBuf),
-}
-
-impl MtpExpertStorage {
-    #[inline]
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Cpu(v) => v.as_slice(),
-            #[cfg(target_os = "macos")]
-            Self::Metal(b) => b.as_bytes(),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[inline]
-    pub(super) fn mtl(&self) -> Option<&MtlBuf> {
-        match self {
-            Self::Metal(b) => Some(b),
-            Self::Cpu(_) => None,
-        }
-    }
-}
-
-/// Single-slab zero-copy MTP expert (`w1_w || w2_w || w1_s || w2_s` in 1 `MtlBuf` on Metal!).
+/// Single-slab zero-copy MTP expert (`w1_w || w2_w || w1_s || w2_s` in 1 `MtlBuf`).
 pub(super) struct MtpExpertBlob {
-    pub(super) slab: MtpExpertStorage,
+    pub(super) slab: MtlBuf,
     pub(super) w1_w_len: usize,
-    pub(super) w2_w_len: usize,
     pub(super) s1_off: usize,
-    pub(super) s1_len: usize,
     pub(super) s2_off: usize,
-    pub(super) s2_len: usize,
 }
 
 impl MtpExpertBlob {
     #[inline]
     pub(super) fn byte_len(&self) -> u64 {
-        match &self.slab {
-            MtpExpertStorage::Cpu(v) => v.len() as u64,
-            #[cfg(target_os = "macos")]
-            MtpExpertStorage::Metal(b) => b.byte_len() as u64,
-        }
-    }
-
-    #[inline]
-    pub(super) fn w1_w(&self) -> &[u8] {
-        &self.slab.as_slice()[..self.w1_w_len]
-    }
-    #[inline]
-    pub(super) fn w2_w(&self) -> &[u8] {
-        &self.slab.as_slice()[self.w1_w_len..self.w1_w_len + self.w2_w_len]
-    }
-    #[inline]
-    pub(super) fn w1_s(&self) -> &[u8] {
-        &self.slab.as_slice()[self.s1_off..self.s1_off + self.s1_len]
-    }
-    #[inline]
-    pub(super) fn w2_s(&self) -> &[u8] {
-        &self.slab.as_slice()[self.s2_off..self.s2_off + self.s2_len]
+        self.slab.byte_len() as u64
     }
 
     #[cfg(target_os = "macos")]
@@ -81,52 +31,12 @@ impl MtpExpertBlob {
         &self,
         is_w1: bool,
     ) -> Option<(*mut std::ffi::c_void, u32, *mut std::ffi::c_void, u32)> {
-        let mb = self.slab.mtl()?;
         let (w_off, s_off) = if is_w1 {
             (0u32, self.s1_off as u32)
         } else {
             (self.w1_w_len as u32, self.s2_off as u32)
         };
-        Some((mb.raw(), w_off, mb.raw(), s_off))
-    }
-
-    #[cfg(target_os = "macos")]
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(super) fn encode_metal_gemv(
-        &self,
-        is_w1: bool,
-        x_buf: &MtlBuf,
-        x_off: usize,
-        out_buf: &MtlBuf,
-        out_off: usize,
-        m: u32,
-        k: u32,
-        relu_limit: f32,
-    ) -> bool {
-        let Some(mb) = self.slab.mtl() else {
-            return false;
-        };
-        let (w_off, s_off) = if is_w1 {
-            (0u32, self.s1_off as u32)
-        } else {
-            (self.w1_w_len as u32, self.s2_off as u32)
-        };
-        unsafe {
-            crate::metal::mist_mtl_enc_mxfp4_gemv(
-                mb.raw(),
-                w_off,
-                mb.raw(),
-                s_off,
-                x_buf.raw(),
-                x_off,
-                out_buf.raw(),
-                out_off,
-                m,
-                k,
-                relu_limit,
-            );
-        }
-        true
+        Some((self.slab.raw(), w_off, self.slab.raw(), s_off))
     }
 }
 
@@ -147,9 +57,6 @@ pub(super) struct MtpExpertCache {
     pub(super) locs: Vec<(ExpertMatrixLoc, ExpertMatrixLoc)>,
     pub(super) blob_file: Option<Arc<ExpertBlobFile>>,
     pub(super) shared: Arc<MtpCacheShared>,
-    pub(super) latent_dim: usize,
-    pub(super) hidden_dim: usize,
-    pub(super) metal_enabled: bool,
     pub(super) io_pool: rayon::ThreadPool,
 }
 
@@ -163,7 +70,6 @@ impl MtpExpertCache {
     pub(super) fn new(
         store: &WeightSource,
         p: &MistralParams,
-        metal_enabled: bool,
         blob_file: Option<Arc<ExpertBlobFile>>,
     ) -> Result<Self> {
         let locs = store.build_mtp_expert_locs(
@@ -235,9 +141,6 @@ impl MtpExpertCache {
             locs,
             blob_file,
             shared,
-            latent_dim: p.moe.expert_latent_dim,
-            hidden_dim: p.moe.expert_hidden_dim,
-            metal_enabled,
             io_pool,
         })
     }
@@ -262,27 +165,14 @@ impl MtpExpertCache {
         let s2_off = s1_off + s1_len;
         let total = s2_off + s2_len;
 
-        #[cfg(target_os = "macos")]
-        if self.metal_enabled {
-            let Some(mut mb) = MtlBuf::alloc(total) else {
-                bail!("MTP expert Metal alloc failed ({total} bytes)");
-            };
-            let dst = mb.as_bytes_mut();
-            if let Some(ref bf) = self.blob_file {
-                if eid < bf.num_mtp_experts {
-                    bf.read_slot_into(bf.num_main_experts + eid, &mut dst[..total])
-                        .context("mtp 1-blob read")?;
-                } else {
-                    let (w_part, s_part) = dst[..total].split_at_mut(s1_off);
-                    let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
-                    let (s1_dst, s2_dst) = s_part.split_at_mut(s1_len);
-                    store
-                        .read_expert_matrix_into(l1, w1_dst, s1_dst)
-                        .context("mtp expert read")?;
-                    store
-                        .read_expert_matrix_into(l2, w2_dst, s2_dst)
-                        .context("mtp expert read")?;
-                }
+        let Some(mut mb) = MtlBuf::alloc(total) else {
+            bail!("MTP expert Metal alloc failed ({total} bytes)");
+        };
+        let dst = mb.as_bytes_mut();
+        if let Some(ref bf) = self.blob_file {
+            if eid < bf.num_mtp_experts {
+                bf.read_slot_into(bf.num_main_experts + eid, &mut dst[..total])
+                    .context("mtp 1-blob read")?;
             } else {
                 let (w_part, s_part) = dst[..total].split_at_mut(s1_off);
                 let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
@@ -294,38 +184,8 @@ impl MtpExpertCache {
                     .read_expert_matrix_into(l2, w2_dst, s2_dst)
                     .context("mtp expert read")?;
             }
-            return Ok(Arc::new(MtpExpertBlob {
-                slab: MtpExpertStorage::Metal(mb),
-                w1_w_len,
-                w2_w_len,
-                s1_off,
-                s1_len,
-                s2_off,
-                s2_len,
-            }));
-        }
-
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(total)
-            .map_err(|_| anyhow::anyhow!("MTP expert CPU alloc failed ({total} bytes)"))?;
-        buf.resize(total, 0u8);
-        if let Some(ref bf) = self.blob_file {
-            if eid < bf.num_mtp_experts {
-                bf.read_slot_into(bf.num_main_experts + eid, &mut buf[..total])
-                    .context("mtp 1-blob read")?;
-            } else {
-                let (w_part, s_part) = buf[..total].split_at_mut(s1_off);
-                let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
-                let (s1_dst, s2_dst) = s_part.split_at_mut(s1_len);
-                store
-                    .read_expert_matrix_into(l1, w1_dst, s1_dst)
-                    .context("mtp expert read")?;
-                store
-                    .read_expert_matrix_into(l2, w2_dst, s2_dst)
-                    .context("mtp expert read")?;
-            }
         } else {
-            let (w_part, s_part) = buf[..total].split_at_mut(s1_off);
+            let (w_part, s_part) = dst[..total].split_at_mut(s1_off);
             let (w1_dst, w2_dst) = w_part.split_at_mut(w1_w_len);
             let (s1_dst, s2_dst) = s_part.split_at_mut(s1_len);
             store
@@ -336,13 +196,10 @@ impl MtpExpertCache {
                 .context("mtp expert read")?;
         }
         Ok(Arc::new(MtpExpertBlob {
-            slab: MtpExpertStorage::Cpu(buf),
+            slab: mb,
             w1_w_len,
-            w2_w_len,
             s1_off,
-            s1_len,
             s2_off,
-            s2_len,
         }))
     }
 

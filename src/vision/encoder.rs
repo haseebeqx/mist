@@ -1,4 +1,4 @@
-//! On-demand Pixtral ViT encoder (Metal GPU with AMX CPU fallback).
+//! On-demand Pixtral ViT encoder on Direct Metal 3/4 GPU.
 
 use std::time::Instant;
 
@@ -6,24 +6,19 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 
 use crate::config::{MistralParams, VisionEncoderConfig};
-use crate::kernels::{gemm_bf16_amx, rms_norm, silu};
+use crate::kernels::gemm_bf16_amx;
 use crate::memory::{self, MemoryAccount};
 use crate::metal::MtlBuf;
 use crate::weights::{Bf16Matrix, WeightSource};
 
-use super::preprocess::{
-    apply_rope_2d_cpu, gelu_tanh, patch_merge_permute, precompute_rope_2d, EncodedImage,
-    PreprocessedImage,
-};
+use super::preprocess::{patch_merge_permute, precompute_rope_2d, EncodedImage, PreprocessedImage};
 
 struct VisionLayerWeights<'a> {
-    attn_norm: Vec<f32>,
     m_attn_norm: Option<MtlBuf>,
     wq: Bf16Matrix<'a>,
     wk: Bf16Matrix<'a>,
     wv: Bf16Matrix<'a>,
     wo: Bf16Matrix<'a>,
-    ffn_norm: Vec<f32>,
     m_ffn_norm: Option<MtlBuf>,
     w1: Bf16Matrix<'a>,
     w2: Bf16Matrix<'a>,
@@ -35,13 +30,10 @@ pub struct VisionEncoder<'a> {
     pub cfg: VisionEncoderConfig,
     pub text_dim: usize,
     pub norm_eps: f32,
-    pub use_metal: bool,
 
     patch_conv: Bf16Matrix<'a>,
-    ln_pre: Vec<f32>,
     m_ln_pre: Option<MtlBuf>,
     layers: Vec<VisionLayerWeights<'a>>,
-    pre_mm_norm: Option<Vec<f32>>,
     m_pre_mm_norm: Option<MtlBuf>,
     patch_merger: Bf16Matrix<'a>,
     adapter_w_in: Bf16Matrix<'a>,
@@ -51,7 +43,7 @@ pub struct VisionEncoder<'a> {
 
 impl<'a> VisionEncoder<'a> {
     /// Load all vision weights directly from official Mistral safetensors shards.
-    pub fn load(params: &MistralParams, store: &'a WeightSource, use_metal: bool) -> Result<Self> {
+    pub fn load(params: &MistralParams, store: &'a WeightSource) -> Result<Self> {
         let cfg = params
             .vision_encoder
             .clone()
@@ -80,82 +72,54 @@ impl<'a> VisionEncoder<'a> {
                 false,
             )?;
             let ln_pre = store.load_f32_vec("vision_encoder.ln_pre.weight", &[d])?;
-            let m_ln_pre = if use_metal {
-                Some(MtlBuf::from_f32(&ln_pre).context("alloc vision ln_pre")?)
-            } else {
-                None
-            };
+            let m_ln_pre = Some(MtlBuf::from_f32(&ln_pre).context("alloc vision ln_pre")?);
 
-            // Load all 30 transformer layers in parallel across P-cores.
+            // Load all transformer layers in parallel across P-cores.
             let layers_res: Result<Vec<VisionLayerWeights<'a>>> = (0..cfg.num_hidden_layers)
                 .into_par_iter()
                 .map(|i| {
                     let pfx = format!("vision_encoder.transformer.layers.{i}");
                     let attn_norm =
                         store.load_f32_vec(&format!("{pfx}.attention_norm.weight"), &[d])?;
-                    let m_attn_norm = if use_metal {
-                        Some(MtlBuf::from_f32(&attn_norm).context("alloc vision attn_norm")?)
-                    } else {
-                        None
-                    };
-                    let wq = store.bf16_matrix(
-                        &format!("{pfx}.attention.wq.weight"),
-                        d,
-                        d,
-                        use_metal,
-                    )?;
-                    let wk = store.bf16_matrix(
-                        &format!("{pfx}.attention.wk.weight"),
-                        d,
-                        d,
-                        use_metal,
-                    )?;
-                    let wv = store.bf16_matrix(
-                        &format!("{pfx}.attention.wv.weight"),
-                        d,
-                        d,
-                        use_metal,
-                    )?;
-                    let wo = store.bf16_matrix(
-                        &format!("{pfx}.attention.wo.weight"),
-                        d,
-                        d,
-                        use_metal,
-                    )?;
+                    let m_attn_norm =
+                        Some(MtlBuf::from_f32(&attn_norm).context("alloc vision attn_norm")?);
+                    let wq =
+                        store.bf16_matrix(&format!("{pfx}.attention.wq.weight"), d, d, true)?;
+                    let wk =
+                        store.bf16_matrix(&format!("{pfx}.attention.wk.weight"), d, d, true)?;
+                    let wv =
+                        store.bf16_matrix(&format!("{pfx}.attention.wv.weight"), d, d, true)?;
+                    let wo =
+                        store.bf16_matrix(&format!("{pfx}.attention.wo.weight"), d, d, true)?;
 
                     let ffn_norm = store.load_f32_vec(&format!("{pfx}.ffn_norm.weight"), &[d])?;
-                    let m_ffn_norm = if use_metal {
-                        Some(MtlBuf::from_f32(&ffn_norm).context("alloc vision ffn_norm")?)
-                    } else {
-                        None
-                    };
+                    let m_ffn_norm =
+                        Some(MtlBuf::from_f32(&ffn_norm).context("alloc vision ffn_norm")?);
                     let w1 = store.bf16_matrix(
                         &format!("{pfx}.feed_forward.w1.weight"),
                         inter,
                         d,
-                        use_metal,
+                        true,
                     )?;
                     let w2 = store.bf16_matrix(
                         &format!("{pfx}.feed_forward.w2.weight"),
                         d,
                         inter,
-                        use_metal,
+                        true,
                     )?;
                     let w3 = store.bf16_matrix(
                         &format!("{pfx}.feed_forward.w3.weight"),
                         inter,
                         d,
-                        use_metal,
+                        true,
                     )?;
 
                     Ok(VisionLayerWeights {
-                        attn_norm,
                         m_attn_norm,
                         wq,
                         wk,
                         wv,
                         wo,
-                        ffn_norm,
                         m_ffn_norm,
                         w1,
                         w2,
@@ -170,32 +134,25 @@ impl<'a> VisionEncoder<'a> {
             } else {
                 None
             };
-            let m_pre_mm_norm = if use_metal {
-                match pre_mm_norm.as_deref() {
-                    Some(v) => Some(MtlBuf::from_f32(v).context("alloc vision pre_mm_norm")?),
-                    None => None,
-                }
-            } else {
-                None
+            let m_pre_mm_norm = match pre_mm_norm.as_deref() {
+                Some(v) => Some(MtlBuf::from_f32(v).context("alloc vision pre_mm_norm")?),
+                None => None,
             };
 
             let patch_merger =
-                store.bf16_matrix("patch_merger.merging_layer.weight", d, d * s * s, use_metal)?;
+                store.bf16_matrix("patch_merger.merging_layer.weight", d, d * s * s, true)?;
             let adapter_w_in =
-                store.bf16_matrix("vision_language_adapter.w_in.weight", td, d, use_metal)?;
+                store.bf16_matrix("vision_language_adapter.w_in.weight", td, d, true)?;
             let adapter_w_out =
-                store.bf16_matrix("vision_language_adapter.w_out.weight", td, td, use_metal)?;
+                store.bf16_matrix("vision_language_adapter.w_out.weight", td, td, true)?;
 
             Ok(Self {
                 cfg,
                 text_dim: td,
                 norm_eps: params.norm_eps,
-                use_metal,
                 patch_conv,
-                ln_pre,
                 m_ln_pre,
                 layers,
-                pre_mm_norm,
                 m_pre_mm_norm,
                 patch_merger,
                 adapter_w_in,
@@ -238,33 +195,18 @@ impl<'a> VisionEncoder<'a> {
             .saturating_add(n_merged.saturating_mul(d))
             .saturating_add(n_merged.saturating_mul(td).saturating_mul(2))
             .saturating_mul(4);
-        let encode_bytes = if self.use_metal && cfg!(target_os = "macos") {
-            let metal_main = n_patches
-                .saturating_mul(d)
-                .saturating_mul(8)
-                .saturating_add(n_patches.saturating_mul(inter).saturating_mul(2))
-                .saturating_mul(4);
-            patches_bytes
-                .saturating_add(x_bytes)
-                .saturating_add(metal_main)
-                .saturating_add(rope_bytes)
-                .saturating_add(tail_bytes)
-                .saturating_add(w_scratch_bytes)
-                .saturating_add(16 * 1024 * 1024)
-        } else {
-            let cpu_main = n_patches
-                .saturating_mul(d)
-                .saturating_mul(6)
-                .saturating_add(n_patches.saturating_mul(inter).saturating_mul(2))
-                .saturating_mul(4);
-            patches_bytes
-                .saturating_add(x_bytes)
-                .saturating_add(cpu_main)
-                .saturating_add(rope_bytes)
-                .saturating_add(tail_bytes)
-                .saturating_add(w_scratch_bytes)
-                .saturating_add(16 * 1024 * 1024)
-        };
+        let metal_main = n_patches
+            .saturating_mul(d)
+            .saturating_mul(8)
+            .saturating_add(n_patches.saturating_mul(inter).saturating_mul(2))
+            .saturating_mul(4);
+        let encode_bytes = patches_bytes
+            .saturating_add(x_bytes)
+            .saturating_add(metal_main)
+            .saturating_add(rope_bytes)
+            .saturating_add(tail_bytes)
+            .saturating_add(w_scratch_bytes)
+            .saturating_add(16 * 1024 * 1024);
         let _transient = memory::reserve_transient(encode_bytes as u64, "vision encode")?;
 
         // 1. Extract non-overlapping [ch, ps, ps] patches into `[n_patches, patch_k]`
@@ -308,11 +250,7 @@ impl<'a> VisionEncoder<'a> {
         )?;
 
         // 4. Run 30-layer ViT + pre_mm_projector_norm + patch_merger + vision_language_adapter
-        let embeddings = if self.use_metal {
-            self.forward_metal(&x, &cos_tab, &sin_tab, prep)?
-        } else {
-            self.forward_cpu(x, &cos_tab, &sin_tab, prep)?
-        };
+        let embeddings = self.forward_metal(&x, &cos_tab, &sin_tab, prep)?;
         let mut token_ids = memory::try_vec(prep.token_ids.len(), 0u32, "vision token ids")?;
         token_ids.copy_from_slice(&prep.token_ids);
 
@@ -329,178 +267,6 @@ impl<'a> VisionEncoder<'a> {
             content_hash: prep.content_hash,
             encode_time: t0.elapsed(),
         })
-    }
-
-    fn forward_cpu(
-        &self,
-        mut x: Vec<f32>,
-        cos_tab: &[f32],
-        sin_tab: &[f32],
-        prep: &PreprocessedImage,
-    ) -> Result<Vec<f32>> {
-        let n = prep.patch_h * prep.patch_w;
-        let d = self.cfg.hidden_size;
-        let inter = self.cfg.intermediate_size;
-        let n_heads = self.cfg.num_attention_heads;
-        let head_dim = self.cfg.head_dim();
-        let eps = self.norm_eps;
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
-
-        // ln_pre RMSNorm
-        let mut x_norm = memory::try_vec(n * d, 0.0f32, "vision x_norm")?;
-        x.par_chunks_mut(d).try_for_each(|row| -> Result<()> {
-            let mut tmp = memory::try_vec(d, 0.0f32, "vision norm tmp")?;
-            rms_norm(row, &self.ln_pre, eps, &mut tmp);
-            row.copy_from_slice(&tmp);
-            Ok(())
-        })?;
-
-        let mut q = memory::try_vec(n * d, 0.0f32, "vision q")?;
-        let mut k = memory::try_vec(n * d, 0.0f32, "vision k")?;
-        let mut v = memory::try_vec(n * d, 0.0f32, "vision v")?;
-        let mut attn_out = memory::try_vec(n * d, 0.0f32, "vision attn_out")?;
-        let mut proj_out = memory::try_vec(n * d, 0.0f32, "vision proj_out")?;
-        let mut ffn_g = memory::try_vec(n * inter, 0.0f32, "vision ffn_g")?;
-        let mut ffn_u = memory::try_vec(n * inter, 0.0f32, "vision ffn_u")?;
-        let mut w_scratch = Vec::new();
-
-        for layer in &self.layers {
-            // Attention norm
-            x_norm.par_chunks_mut(d).enumerate().for_each(|(i, dst)| {
-                rms_norm(&x[i * d..(i + 1) * d], &layer.attn_norm, eps, dst);
-            });
-
-            gemm_bf16_amx(layer.wq.as_view(), &x_norm, n, &mut q, &mut w_scratch)?;
-            gemm_bf16_amx(layer.wk.as_view(), &x_norm, n, &mut k, &mut w_scratch)?;
-            gemm_bf16_amx(layer.wv.as_view(), &x_norm, n, &mut v, &mut w_scratch)?;
-
-            apply_rope_2d_cpu(&mut q, cos_tab, sin_tab, n, n_heads, head_dim);
-            apply_rope_2d_cpu(&mut k, cos_tab, sin_tab, n, n_heads, head_dim);
-
-            // Bidirectional full multi-head attention (online softmax, parallel over query tokens)
-            attn_out
-                .par_chunks_mut(d)
-                .enumerate()
-                .for_each(|(qi, out_row)| {
-                    let q_base = qi * d;
-                    for h in 0..n_heads {
-                        let h_off = h * head_dim;
-                        let qh = &q[q_base + h_off..q_base + h_off + head_dim];
-                        let oh = &mut out_row[h_off..h_off + head_dim];
-                        oh.fill(0.0);
-
-                        let mut m_val = f32::NEG_INFINITY;
-                        let mut l_val = 0.0f32;
-                        for ki in 0..n {
-                            let kh = &k[ki * d + h_off..ki * d + h_off + head_dim];
-                            let mut dot = 0.0f32;
-                            for j in 0..head_dim {
-                                dot += qh[j] * kh[j];
-                            }
-                            let sc = dot * scale;
-                            let m_new = m_val.max(sc);
-                            let alpha = if m_val == f32::NEG_INFINITY {
-                                0.0
-                            } else {
-                                (m_val - m_new).exp()
-                            };
-                            let p = (sc - m_new).exp();
-                            let vh = &v[ki * d + h_off..ki * d + h_off + head_dim];
-                            for j in 0..head_dim {
-                                oh[j] = oh[j] * alpha + p * vh[j];
-                            }
-                            l_val = l_val * alpha + p;
-                            m_val = m_new;
-                        }
-                        if l_val > 0.0 {
-                            let inv = 1.0 / l_val;
-                            for value in oh.iter_mut() {
-                                *value *= inv;
-                            }
-                        }
-                    }
-                });
-
-            gemm_bf16_amx(
-                layer.wo.as_view(),
-                &attn_out,
-                n,
-                &mut proj_out,
-                &mut w_scratch,
-            )?;
-            for i in 0..x.len() {
-                x[i] += proj_out[i];
-            }
-
-            // FFN norm + SwiGLU
-            x_norm.par_chunks_mut(d).enumerate().for_each(|(i, dst)| {
-                rms_norm(&x[i * d..(i + 1) * d], &layer.ffn_norm, eps, dst);
-            });
-
-            gemm_bf16_amx(layer.w1.as_view(), &x_norm, n, &mut ffn_g, &mut w_scratch)?;
-            gemm_bf16_amx(layer.w3.as_view(), &x_norm, n, &mut ffn_u, &mut w_scratch)?;
-            ffn_g
-                .par_iter_mut()
-                .zip(ffn_u.par_iter())
-                .for_each(|(g, &u)| {
-                    *g = silu(*g) * u;
-                });
-            gemm_bf16_amx(layer.w2.as_view(), &ffn_g, n, &mut proj_out, &mut w_scratch)?;
-            for i in 0..x.len() {
-                x[i] += proj_out[i];
-            }
-        }
-
-        // pre_mm_projector_norm
-        if let Some(ref norm_w) = self.pre_mm_norm {
-            x.par_chunks_mut(d).try_for_each(|row| -> Result<()> {
-                let mut tmp = memory::try_vec(d, 0.0f32, "vision norm tmp")?;
-                rms_norm(row, norm_w, eps, &mut tmp);
-                row.copy_from_slice(&tmp);
-                Ok(())
-            })?;
-        }
-
-        // PatchMerger: permute -> merging_layer
-        let s = self.cfg.spatial_merge_size;
-        let n_merged = prep.token_h * prep.token_w;
-        let permuted = patch_merge_permute(&x, prep.patch_h, prep.patch_w, d, s)?;
-        let mut merged = memory::try_vec(n_merged * d, 0.0f32, "vision merged")?;
-        gemm_bf16_amx(
-            self.patch_merger.as_view(),
-            &permuted,
-            n_merged,
-            &mut merged,
-            &mut w_scratch,
-        )?;
-
-        // vision_language_adapter: w_in -> gelu_tanh -> w_out
-        let td = self.text_dim;
-        let mut h_ad = memory::try_vec(n_merged * td, 0.0f32, "vision h_ad")?;
-        gemm_bf16_amx(
-            self.adapter_w_in.as_view(),
-            &merged,
-            n_merged,
-            &mut h_ad,
-            &mut w_scratch,
-        )?;
-        if self.cfg.projector_gelu_tanh_approximate {
-            h_ad.par_iter_mut().for_each(|v| *v = gelu_tanh(*v));
-        } else {
-            // Exact GELU fallback if config flag is false
-            h_ad.par_iter_mut().for_each(|v| {
-                *v = 0.5 * *v * (1.0 + erff_approx(*v * std::f32::consts::FRAC_1_SQRT_2));
-            });
-        }
-        let mut out = memory::try_vec(n_merged * td, 0.0f32, "vision out")?;
-        gemm_bf16_amx(
-            self.adapter_w_out.as_view(),
-            &h_ad,
-            n_merged,
-            &mut out,
-            &mut w_scratch,
-        )?;
-        Ok(out)
     }
 
     #[cfg(target_os = "macos")]
@@ -716,29 +482,13 @@ impl<'a> VisionEncoder<'a> {
     #[cfg(not(target_os = "macos"))]
     fn forward_metal(
         &self,
-        x_in: &[f32],
-        cos_tab: &[f32],
-        sin_tab: &[f32],
-        prep: &PreprocessedImage,
+        _x_in: &[f32],
+        _cos_tab: &[f32],
+        _sin_tab: &[f32],
+        _prep: &PreprocessedImage,
     ) -> Result<Vec<f32>> {
-        let mut x_copy = memory::try_vec(x_in.len(), 0.0f32, "vision metal x copy")?;
-        x_copy.copy_from_slice(x_in);
-        self.forward_cpu(x_copy, cos_tab, sin_tab, prep)
+        anyhow::bail!("Direct Metal 3/4 inference requires macOS on Apple Silicon")
     }
-}
-
-/// Abramowitz & Stegun erf approximation (only used if `projector_gelu_tanh_approximate == false`).
-#[inline]
-fn erff_approx(x: f32) -> f32 {
-    let sign = if x < 0.0 { -1.0f32 } else { 1.0f32 };
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let y = 1.0
-        - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_8) * t - 0.284_496_72) * t
-            + 0.254_829_6)
-            * t
-            * (-ax * ax).exp();
-    sign * y
 }
 
 impl Drop for VisionEncoder<'_> {

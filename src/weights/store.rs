@@ -6,8 +6,7 @@ use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
-use std::thread;
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{ensure, Context, Result};
 
@@ -17,10 +16,7 @@ use crate::pool::CacheAligned;
 
 use super::expert::{ExpertBacking, ExpertBlob, ExpertStore, ExpertStoreStats, ExpertWeights};
 use super::memory::{enable_nocache, macos_memory_pressure_level, LoadMode};
-use super::scales::{
-    compress_scales_zstd, try_zeroed_bytes, Pezzulli3Scales, ScaleCompressionMode, ScaleData,
-    WeightStorage,
-};
+use super::scales::{try_zeroed_bytes, Pezzulli3Scales, ScaleCompressionMode, ScaleData};
 use super::source::{SourceExpertLoc, WeightSource};
 // ---------------------------------------------------------------------------
 // Stage 0 & 3 Upgraded ExpertStore:
@@ -410,7 +406,6 @@ impl ExpertBlobFile {
 }
 
 type LayerShards = Arc<Vec<CacheAligned<RwLock<Vec<Option<Arc<ExpertBlob>>>>>>>;
-type ScaleCompSender = Mutex<mpsc::SyncSender<(usize, Arc<ExpertBlob>)>>;
 type ExpertBlobRead = (Arc<ExpertBlob>, Option<(Vec<u8>, Vec<u8>)>);
 
 pub struct LruExpertStore<'a> {
@@ -425,16 +420,13 @@ pub struct LruExpertStore<'a> {
     total_bytes: u64,
     budget_bytes: u64,
     scale_mode: ScaleCompressionMode,
-    metal_enabled: bool,
-    /// Stage 3 + Stage 8: 128-byte padded per-layer sharded RwLock hit tables!
+    /// 128-byte padded per-layer sharded RwLock hit tables.
     layer_shards: LayerShards,
     meta: Arc<Mutex<CacheMeta>>,
     /// Zero-allocation recycled MtlBuf slab pool (eliminates 5M+ kernel page-reclaim faults!).
     slab_pool: Arc<Mutex<Vec<MtlBuf>>>,
     /// Persistent 8-thread NVMe I/O pool (zero pthread_create/join overhead per MoE layer!).
     io_pool: rayon::ThreadPool,
-    /// Background async ZSTD-3 scale compression channel (0 ms hot-path compression!).
-    async_comp_tx: Option<ScaleCompSender>,
     fetches: AtomicU64,
     cache_hits: AtomicU64,
     ssd_reads: AtomicU64,
@@ -454,7 +446,6 @@ impl<'a> LruExpertStore<'a> {
         hidden_dim: usize,
         budget_bytes: u64,
         scale_mode: ScaleCompressionMode,
-        metal_enabled: bool,
         blob_file: Option<Arc<ExpertBlobFile>>,
     ) -> Result<Self> {
         let locs =
@@ -476,75 +467,6 @@ impl<'a> LruExpertStore<'a> {
             num_experts,
             budget_bytes,
         )?));
-
-        let async_comp_tx = if scale_mode == ScaleCompressionMode::AsyncZstd3 {
-            let (tx, rx) = mpsc::sync_channel::<(usize, Arc<ExpertBlob>)>(64);
-            let meta_bg = Arc::clone(&meta);
-            thread::spawn(move || {
-                while let Ok((key, blob)) = rx.recv() {
-                    // Compress w1_scale and w2_scale off the critical path using ZSTD-3!
-                    let mut saved_total = 0i64;
-                    {
-                        let raw_copy = {
-                            let g = blob.w1_scale.read().unwrap();
-                            if let ScaleData::Raw(ref v) = *g {
-                                Some(v.clone())
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(raw) = raw_copy {
-                            let c = compress_scales_zstd(&raw, 3);
-                            let diff = raw.len() as i64 - c.byte_len() as i64;
-                            if diff > 0 {
-                                *blob.w1_scale.write().unwrap() = c;
-                                saved_total += diff;
-                            }
-                        }
-                    }
-                    {
-                        let raw_copy = {
-                            let g = blob.w2_scale.read().unwrap();
-                            if let ScaleData::Raw(ref v) = *g {
-                                Some(v.clone())
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(raw) = raw_copy {
-                            let c = compress_scales_zstd(&raw, 3);
-                            let diff = raw.len() as i64 - c.byte_len() as i64;
-                            if diff > 0 {
-                                *blob.w2_scale.write().unwrap() = c;
-                                saved_total += diff;
-                            }
-                        }
-                    }
-                    if saved_total > 0 {
-                        let saved = saved_total as u64;
-                        blob.stored_bytes_atomic.fetch_sub(saved, Ordering::Relaxed);
-                        blob.scale_stored_atomic.fetch_sub(saved, Ordering::Relaxed);
-                        // Reconcile CacheMeta accounting if this key is still resident (prevents phantom drift!)
-                        {
-                            let mut m = meta_bg.lock().unwrap();
-                            if m.key_pos[key].is_some() {
-                                let dec_b = saved.min(m.charged_bytes[key]);
-                                m.charged_bytes[key] -= dec_b;
-                                m.resident_bytes = m.resident_bytes.saturating_sub(dec_b);
-                                let dec_s = saved.min(m.charged_scale_stored[key]);
-                                m.charged_scale_stored[key] -= dec_s;
-                                m.resident_scale_stored_bytes =
-                                    m.resident_scale_stored_bytes.saturating_sub(dec_s);
-                            }
-                            memory::set_current_global(MemoryAccount::Experts, m.resident_bytes);
-                        }
-                    }
-                }
-            });
-            Some(Mutex::new(tx))
-        } else {
-            None
-        };
 
         let io_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(8)
@@ -602,12 +524,10 @@ impl<'a> LruExpertStore<'a> {
             total_bytes,
             budget_bytes,
             scale_mode,
-            metal_enabled,
             layer_shards,
             meta,
             slab_pool,
             io_pool,
-            async_comp_tx,
             fetches: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             ssd_reads: AtomicU64::new(0),
@@ -627,14 +547,7 @@ impl<'a> LruExpertStore<'a> {
 
         // Fast Path: Single-Slab Recycled UMA MtlBuf (w1_w + w2_w + w1_s + w2_s in ONE MTLBuffer!).
         // With 1-blob APFS store: ONE single `pread` syscall straight into recycled UMA MtlBuf!
-        if self.metal_enabled
-            && !matches!(
-                self.scale_mode,
-                ScaleCompressionMode::Pezzulli3
-                    | ScaleCompressionMode::SyncZstd12
-                    | ScaleCompressionMode::AsyncZstd3
-            )
-        {
+        if self.scale_mode != ScaleCompressionMode::Pezzulli3 {
             let total_slab = total_w + w1_s_len + w2_s_len;
             let recycled = {
                 let mut g = self.slab_pool.lock().unwrap();
@@ -668,7 +581,7 @@ impl<'a> LruExpertStore<'a> {
                 }
                 let s_stored = (w1_s_len + w2_s_len) as u64;
                 let blob = Arc::new(ExpertBlob {
-                    weights: WeightStorage::Metal(mb),
+                    weights: Some(mb),
                     w1_w_len,
                     w2_w_len,
                     w1_scale: RwLock::new(ScaleData::InlineMetalOffset {
@@ -689,10 +602,9 @@ impl<'a> LruExpertStore<'a> {
             }
         }
 
-        // Zero-copy UMA: when Metal is enabled (Pezzulli3 or fallback), recycle weights MtlBuf too!
-        // When 1-blob APFS cache is active, perform ONE single aligned `pread` instead of 4 shard reads.
+        // Pezzulli3 path: recycle weights MtlBuf + encode 3-bit base+offset+escape Metal scales.
         let total_slab = total_w + w1_s_len + w2_s_len;
-        let (weights, w1_s_raw, w2_s_raw) = if let Some(ref bf) = self.blob_file {
+        let (weights_mb, w1_s_raw, w2_s_raw) = if let Some(ref bf) = self.blob_file {
             let mut s1_raw = try_zeroed_bytes(w1_s_len, "expert scale w1 read")?;
             let mut s2_raw = try_zeroed_bytes(w2_s_len, "expert scale w2 read")?;
             let s1_off = total_w;
@@ -701,127 +613,76 @@ impl<'a> LruExpertStore<'a> {
                 memory::reserve_transient(total_slab as u64, "expert blob read scratch")?;
             let mut scratch = try_zeroed_bytes(total_slab, "expert blob read scratch")?;
             bf.read_slot_into(key, &mut scratch[..total_slab])?;
-            let w = if self.metal_enabled {
-                let recycled = {
-                    let mut g = self.slab_pool.lock().unwrap();
-                    g.iter()
-                        .rposition(|b| b.byte_len() == total_w)
-                        .map(|pos| g.swap_remove(pos))
-                };
-                let mut mb = match recycled {
-                    Some(b) => b,
-                    None => {
-                        let _transient =
-                            memory::reserve_transient(total_w as u64, "expert weight read")?;
-                        MtlBuf::alloc(total_w).with_context(|| {
-                            format!("expert Metal weight alloc failed ({total_w} bytes)")
-                        })?
-                    }
-                };
-                mb.as_bytes_mut()[..total_w].copy_from_slice(&scratch[..total_w]);
-                WeightStorage::Metal(mb)
-            } else {
-                let _transient = memory::reserve_transient(total_w as u64, "expert weight read")?;
-                let mut v = try_zeroed_bytes(total_w, "expert weight read")?;
-                v.copy_from_slice(&scratch[..total_w]);
-                WeightStorage::Cpu(v)
+            let recycled = {
+                let mut g = self.slab_pool.lock().unwrap();
+                g.iter()
+                    .rposition(|b| b.byte_len() == total_w)
+                    .map(|pos| g.swap_remove(pos))
             };
+            let mut mb = match recycled {
+                Some(b) => b,
+                None => {
+                    let _transient =
+                        memory::reserve_transient(total_w as u64, "expert weight read")?;
+                    MtlBuf::alloc(total_w).with_context(|| {
+                        format!("expert Metal weight alloc failed ({total_w} bytes)")
+                    })?
+                }
+            };
+            mb.as_bytes_mut()[..total_w].copy_from_slice(&scratch[..total_w]);
             s1_raw.copy_from_slice(&scratch[s1_off..s2_off]);
             s2_raw.copy_from_slice(&scratch[s2_off..total_slab]);
-            (w, s1_raw, s2_raw)
+            (mb, s1_raw, s2_raw)
         } else {
             let mut w1_s_raw = try_zeroed_bytes(w1_s_len, "expert scale w1 read")?;
             let mut w2_s_raw = try_zeroed_bytes(w2_s_len, "expert scale w2 read")?;
-            let weights = if self.metal_enabled {
-                let recycled = {
-                    let mut g = self.slab_pool.lock().unwrap();
-                    g.iter()
-                        .rposition(|b| b.byte_len() == total_w)
-                        .map(|pos| g.swap_remove(pos))
-                };
-                let mut mb = match recycled {
-                    Some(b) => b,
-                    None => {
-                        let _transient =
-                            memory::reserve_transient(total_w as u64, "expert weight read")?;
-                        MtlBuf::alloc(total_w).with_context(|| {
-                            format!("expert Metal weight alloc failed ({total_w} bytes)")
-                        })?
-                    }
-                };
-                let (w1_dst, w2_dst) = mb.as_bytes_mut()[..total_w].split_at_mut(w1_w_len);
-                self.store
-                    .read_expert_matrix_into(&loc.w1, w1_dst, &mut w1_s_raw)?;
-                self.store
-                    .read_expert_matrix_into(&loc.w2, w2_dst, &mut w2_s_raw)?;
-                WeightStorage::Metal(mb)
-            } else {
-                let _transient = memory::reserve_transient(total_w as u64, "expert weight read")?;
-                let mut v = try_zeroed_bytes(total_w, "expert weight read")?;
-                let (w1_dst, w2_dst) = v[..total_w].split_at_mut(w1_w_len);
-                self.store
-                    .read_expert_matrix_into(&loc.w1, w1_dst, &mut w1_s_raw)?;
-                self.store
-                    .read_expert_matrix_into(&loc.w2, w2_dst, &mut w2_s_raw)?;
-                WeightStorage::Cpu(v)
+            let recycled = {
+                let mut g = self.slab_pool.lock().unwrap();
+                g.iter()
+                    .rposition(|b| b.byte_len() == total_w)
+                    .map(|pos| g.swap_remove(pos))
             };
-            (weights, w1_s_raw, w2_s_raw)
+            let mut mb = match recycled {
+                Some(b) => b,
+                None => {
+                    let _transient =
+                        memory::reserve_transient(total_w as u64, "expert weight read")?;
+                    MtlBuf::alloc(total_w).with_context(|| {
+                        format!("expert Metal weight alloc failed ({total_w} bytes)")
+                    })?
+                }
+            };
+            let (w1_dst, w2_dst) = mb.as_bytes_mut()[..total_w].split_at_mut(w1_w_len);
+            self.store
+                .read_expert_matrix_into(&loc.w1, w1_dst, &mut w1_s_raw)?;
+            self.store
+                .read_expert_matrix_into(&loc.w2, w2_dst, &mut w2_s_raw)?;
+            (mb, w1_s_raw, w2_s_raw)
         };
 
-        let (s1, s2, miss_raw) = match self.scale_mode {
-            ScaleCompressionMode::Pezzulli3 if self.metal_enabled => {
-                if let (Some(p1), Some(p2)) = (
-                    Pezzulli3Scales::encode(&w1_s_raw, self.hidden_dim, self.latent_dim / 32),
-                    Pezzulli3Scales::encode(&w2_s_raw, self.latent_dim, self.hidden_dim / 32),
-                ) {
-                    (
-                        ScaleData::Pezzulli3(p1),
-                        ScaleData::Pezzulli3(p2),
-                        Some((w1_s_raw, w2_s_raw)),
-                    )
-                } else {
-                    let b1 = MtlBuf::from_bytes(&w1_s_raw)
-                        .map(ScaleData::MetalRaw)
-                        .unwrap_or(ScaleData::Raw(w1_s_raw));
-                    let b2 = MtlBuf::from_bytes(&w2_s_raw)
-                        .map(ScaleData::MetalRaw)
-                        .unwrap_or(ScaleData::Raw(w2_s_raw));
-                    (b1, b2, None)
-                }
-            }
-            ScaleCompressionMode::SyncZstd12 => {
-                let c1 = compress_scales_zstd(&w1_s_raw, 12);
-                let c2 = compress_scales_zstd(&w2_s_raw, 12);
-                (c1, c2, Some((w1_s_raw, w2_s_raw)))
-            }
-            ScaleCompressionMode::AsyncZstd3 => {
-                // Store raw immediately -> 0.00 ms critical path; background thread compresses with ZSTD-3!
-                (ScaleData::Raw(w1_s_raw), ScaleData::Raw(w2_s_raw), None)
-            }
-            _ => {
-                if self.metal_enabled {
-                    let b1 = MtlBuf::from_bytes(&w1_s_raw)
-                        .map(ScaleData::MetalRaw)
-                        .unwrap_or(ScaleData::Raw(w1_s_raw));
-                    let b2 = MtlBuf::from_bytes(&w2_s_raw)
-                        .map(ScaleData::MetalRaw)
-                        .unwrap_or(ScaleData::Raw(w2_s_raw));
-                    (b1, b2, None)
-                } else {
-                    (ScaleData::Raw(w1_s_raw), ScaleData::Raw(w2_s_raw), None)
-                }
-            }
+        let (s1, s2, miss_raw) = if let (Some(p1), Some(p2)) = (
+            Pezzulli3Scales::encode(&w1_s_raw, self.hidden_dim, self.latent_dim / 32),
+            Pezzulli3Scales::encode(&w2_s_raw, self.latent_dim, self.hidden_dim / 32),
+        ) {
+            (
+                ScaleData::Pezzulli3(p1),
+                ScaleData::Pezzulli3(p2),
+                Some((w1_s_raw, w2_s_raw)),
+            )
+        } else {
+            let b1 = ScaleData::MetalRaw(
+                MtlBuf::from_bytes(&w1_s_raw).context("expert w1 scale Metal alloc failed")?,
+            );
+            let b2 = ScaleData::MetalRaw(
+                MtlBuf::from_bytes(&w2_s_raw).context("expert w2 scale Metal alloc failed")?,
+            );
+            (b1, b2, None)
         };
 
         let s_stored = (s1.byte_len() + s2.byte_len()) as u64;
-        let tot_stored = weights.len() as u64 + s_stored;
-        let slab_return = if self.metal_enabled {
-            Some(Arc::clone(&self.slab_pool))
-        } else {
-            None
-        };
+        let tot_stored = weights_mb.byte_len() as u64 + s_stored;
         let blob = Arc::new(ExpertBlob {
-            weights,
+            weights: Some(weights_mb),
             w1_w_len,
             w2_w_len,
             w1_scale: RwLock::new(s1),
@@ -830,7 +691,7 @@ impl<'a> LruExpertStore<'a> {
             w2_s_raw_len: w2_s_len,
             stored_bytes_atomic: AtomicU64::new(tot_stored),
             scale_stored_atomic: AtomicU64::new(s_stored),
-            slab_return,
+            slab_return: Some(Arc::clone(&self.slab_pool)),
         });
         Ok((blob, miss_raw))
     }
@@ -900,7 +761,6 @@ impl<'a> LruExpertStore<'a> {
 
         let mut victims: Vec<Arc<ExpertBlob>> = Vec::new();
         let mut evict_cnt = 0u64;
-        let mut inserted = false;
         {
             let mut m = self.meta.lock().unwrap();
             if let Some(ref existing) = self.layer_shards[moe_idx].read().unwrap()[expert_id] {
@@ -940,20 +800,12 @@ impl<'a> LruExpertStore<'a> {
                 m.resident_bytes += need;
                 m.resident_scale_raw_bytes += blob.scale_raw_bytes();
                 m.resident_scale_stored_bytes += scale_stored;
-                inserted = true;
             }
             memory::set_current_global(MemoryAccount::Experts, m.resident_bytes);
         }
         drop(victims);
         if evict_cnt > 0 {
             self.evictions.fetch_add(evict_cnt, Ordering::Relaxed);
-        }
-
-        // Dispatch async background ZSTD-3 compression off the critical path!
-        if inserted {
-            if let Some(ref tx) = self.async_comp_tx {
-                let _ = tx.lock().unwrap().send((key, Arc::clone(&blob)));
-            }
         }
         blob
     }
@@ -979,7 +831,6 @@ impl<'a> LruExpertStore<'a> {
 
         let mut victims: Vec<Arc<ExpertBlob>> = Vec::new();
         let mut evict_cnt = 0u64;
-        let mut inserted = false;
         {
             let mut m = self.meta.lock().unwrap();
             if let Some(ref existing) = self.layer_shards[moe_idx].read().unwrap()[expert_id] {
@@ -1046,7 +897,6 @@ impl<'a> LruExpertStore<'a> {
                     m.resident_bytes += need;
                     m.resident_scale_raw_bytes += blob.scale_raw_bytes();
                     m.resident_scale_stored_bytes += scale_stored;
-                    inserted = true;
                 }
             }
             memory::set_current_global(MemoryAccount::Experts, m.resident_bytes);
@@ -1054,11 +904,6 @@ impl<'a> LruExpertStore<'a> {
         drop(victims);
         if evict_cnt > 0 {
             self.evictions.fetch_add(evict_cnt, Ordering::Relaxed);
-        }
-        if inserted {
-            if let Some(ref tx) = self.async_comp_tx {
-                let _ = tx.lock().unwrap().send((key, Arc::clone(&blob)));
-            }
         }
         blob
     }
@@ -1081,9 +926,6 @@ impl<'a> ExpertStore for LruExpertStore<'a> {
         &self,
         moe_idx: usize,
     ) -> Option<(Vec<Arc<ExpertBlob>>, Vec<[u64; 4]>)> {
-        if !self.metal_enabled {
-            return None;
-        }
         let shard = self.layer_shards[moe_idx].read().unwrap();
         if shard.iter().any(|s| s.is_none()) {
             return None;

@@ -231,7 +231,6 @@ impl MemoryPlan {
         hidden_dim: usize,
         total_experts: usize,
         requested_scale_mode: ScaleCompressionMode,
-        metal_enabled: bool,
     ) -> Self {
         let (weights_bytes, scales_bytes) = routed_expert_region_bytes(latent_dim, hidden_dim);
         let raw_expert_size_bytes = weights_bytes + scales_bytes;
@@ -242,22 +241,15 @@ impl MemoryPlan {
             .saturating_sub(trunk_bytes)
             .saturating_sub(state_reserve_bytes);
 
-        let full_raw_pool = total_experts as u64 * raw_expert_size_bytes;
         let resolved_mode = match requested_scale_mode {
             ScaleCompressionMode::Auto => {
-                if metal_enabled {
-                    // On Metal, Raw single-slab zero-alloc recycler gives maximum tok/s (zero CPU
-                    // encode tax + 1 recycled MTLBuffer/expert vs 7 unrecycled for Pezzulli3!);
-                    // only switch to Pezzulli3 on ultra-tight <8 GiB expert budgets.
-                    if expert_ram_budget_bytes >= 8u64 * 1024 * 1024 * 1024 {
-                        ScaleCompressionMode::Raw
-                    } else {
-                        ScaleCompressionMode::Pezzulli3
-                    }
-                } else if expert_ram_budget_bytes >= full_raw_pool {
+                // On Metal, Raw single-slab zero-alloc recycler gives maximum tok/s (zero CPU
+                // encode tax + 1 recycled MTLBuffer/expert vs 7 unrecycled for Pezzulli3!);
+                // only switch to Pezzulli3 on ultra-tight <8 GiB expert budgets.
+                if expert_ram_budget_bytes >= 8u64 * 1024 * 1024 * 1024 {
                     ScaleCompressionMode::Raw
                 } else {
-                    ScaleCompressionMode::AsyncZstd3
+                    ScaleCompressionMode::Pezzulli3
                 }
             }
             other => other,

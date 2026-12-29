@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Read NemoChonk GGUFs whose writer pads tensor shapes to four dimensions, including Unsloth Nano UD-Q4_K_XL and UD-Q8_K_XL.
 
+### Removed
+- **Pure CPU (`--cpu`) inference backend:** Removed the `--cpu` CLI flag and the unused CPU-only forward pass (`src/model/cpu.rs`, `src/model/batch.rs`), `SpinPool`, `ScreenedLmHead`, CPU MTP/vision fallbacks, and CPU-only ZSTD scale compression modes (`AsyncZstd3`/`SyncZstd12`), streamlining `mist` around Direct Metal 3/4 on Apple Silicon and eliminating duplicate host-side weight buffers.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

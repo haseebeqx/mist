@@ -158,7 +158,7 @@ impl Sampler {
         self.cfg.temperature <= 0.0
     }
 
-    /// Logit margin below max_logit needed for exact screened sampling (`0.0` for greedy,
+    /// Logit margin below max_logit needed for exact filtered sampling (`0.0` for greedy,
     /// `-min_p.ln() * temp` when `min_p in (0, 1)`, or `INFINITY` when no min_p truncation is active).
     pub fn exact_screen_margin(&self) -> f32 {
         if self.cfg.temperature <= 0.0 {
@@ -168,33 +168,6 @@ impl Sampler {
         } else {
             f32::INFINITY
         }
-    }
-
-    /// Sample from a pre-screened exact list of `(token_id, exact_logit)` pairs (Stage 7 Screened LM-Head).
-    pub fn sample_from_candidates(&mut self, exact_cands: &[(u32, f32)]) -> u32 {
-        debug_assert!(!exact_cands.is_empty());
-        if self.cfg.temperature <= 0.0 {
-            return exact_cands
-                .iter()
-                .copied()
-                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .unwrap()
-                .0;
-        }
-        let inv_temp = 1.0 / self.cfg.temperature;
-        let max_logit = exact_cands
-            .iter()
-            .map(|c| c.1)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let logit_floor = max_logit - self.exact_screen_margin();
-        self.candidates.clear();
-        for &(id, v) in exact_cands {
-            if v >= logit_floor {
-                self.candidates
-                    .push((id, ((v - max_logit) * inv_temp).exp()));
-            }
-        }
-        self.finalize_candidates(exact_cands[0].0)
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
@@ -296,78 +269,6 @@ impl Sampler {
             return DraftProposal::greedy_from_logits(draft_logits);
         }
         self.build_filtered_dist(draft_logits);
-        let q_max = self.candidates.first().map(|c| c.1).unwrap_or(1.0);
-        let r: f32 = self.rng.gen::<f32>();
-        let mut cum = 0.0f32;
-        let mut chosen = self.candidates.last().copied().unwrap_or((0, 1.0));
-        for &(id, p) in &self.candidates {
-            cum += p;
-            if cum >= r {
-                chosen = (id, p);
-                break;
-            }
-        }
-        let mut support = self.candidates.clone();
-        support.sort_unstable_by_key(|&(id, _)| id);
-        DraftProposal {
-            token: chosen.0,
-            prob: chosen.1,
-            confidence: q_max,
-            support,
-        }
-    }
-
-    /// Sample an exact draft proposal from pre-screened exact candidates (CPU Screened LM-Head).
-    pub fn sample_draft_from_candidates(&mut self, exact_cands: &[(u32, f32)]) -> DraftProposal {
-        debug_assert!(!exact_cands.is_empty());
-        if self.cfg.temperature <= 0.0 {
-            let max_v = exact_cands
-                .iter()
-                .map(|c| c.1)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let floor = max_v - 8.0;
-            let mut best = exact_cands[0].0;
-            let mut found = false;
-            let mut sum_exp = 0.0f32;
-            for &(id, v) in exact_cands {
-                if v >= floor {
-                    if !found && v == max_v {
-                        best = id;
-                        found = true;
-                    }
-                    sum_exp += (v - max_v).exp();
-                }
-            }
-            return DraftProposal {
-                token: best,
-                prob: 1.0,
-                confidence: (1.0 / sum_exp.max(1.0)).clamp(0.0, 1.0),
-                support: Vec::new(),
-            };
-        }
-        let inv_temp = 1.0 / self.cfg.temperature;
-        let max_logit = exact_cands
-            .iter()
-            .map(|c| c.1)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let logit_floor = max_logit - self.exact_screen_margin();
-        self.candidates.clear();
-        for &(id, v) in exact_cands {
-            if v >= logit_floor {
-                self.candidates
-                    .push((id, ((v - max_logit) * inv_temp).exp()));
-            }
-        }
-        if self.candidates.is_empty() {
-            let best = exact_cands
-                .iter()
-                .copied()
-                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .unwrap()
-                .0;
-            return DraftProposal::greedy(best);
-        }
-        self.normalize_candidates();
         let q_max = self.candidates.first().map(|c| c.1).unwrap_or(1.0);
         let r: f32 = self.rng.gen::<f32>();
         let mut cum = 0.0f32;

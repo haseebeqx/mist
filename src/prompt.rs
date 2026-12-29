@@ -651,7 +651,6 @@ pub fn encode_raw_messages(
     params: &MistralParams,
     store: &WeightSource,
     raw_messages: &[RawChatMessage],
-    use_metal: bool,
     log_vision: bool,
 ) -> Result<(Vec<ChatMessage>, Vec<f32>)> {
     let total_imgs: usize = raw_messages
@@ -663,21 +662,17 @@ pub fn encode_raw_messages(
     let mut emb_table: Vec<f32> = Vec::new();
     let mut vision_opt = if total_imgs > 0 {
         let t_vload = Instant::now();
-        let enc = VisionEncoder::load(params, store, use_metal)?;
+        let enc = VisionEncoder::load(params, store)?;
         if log_vision {
             eprintln!(
                 "[mist] loaded Pixtral vision encoder ({} layers, {:.2} GiB) in {:.2}s ({})",
                 enc.cfg.num_hidden_layers,
                 enc.cfg.estimate_bytes(params.dim) as f64 / GIB,
                 t_vload.elapsed().as_secs_f64(),
-                if use_metal {
-                    if crate::metal::is_metal4() {
-                        "Metal 4"
-                    } else {
-                        "Metal 3"
-                    }
+                if crate::metal::is_metal4() {
+                    "Metal 4"
                 } else {
-                    "CPU AMX"
+                    "Metal 3"
                 }
             );
         }
@@ -741,12 +736,11 @@ pub fn encode_user_parts(
     store: &WeightSource,
     text: &str,
     images: &[String],
-    use_metal: bool,
     log_vision: bool,
 ) -> Result<(Vec<ContentPart>, Vec<f32>)> {
     let raw_parts = split_prompt_with_images(text, images)?;
     let msg = RawChatMessage::user(raw_parts);
-    let (mut msgs, emb_table) = encode_raw_messages(params, store, &[msg], use_metal, log_vision)?;
+    let (mut msgs, emb_table) = encode_raw_messages(params, store, &[msg], log_vision)?;
     Ok((msgs.remove(0).parts, emb_table))
 }
 
@@ -759,11 +753,9 @@ pub fn build_chat_prompt(
     system: Option<&str>,
     tools_json: Option<&str>,
     raw_messages: &[RawChatMessage],
-    use_metal: bool,
     log_vision: bool,
 ) -> Result<(FormattedPrompt, Vec<f32>)> {
-    let (msgs, emb_table) =
-        encode_raw_messages(params, store, raw_messages, use_metal, log_vision)?;
+    let (msgs, emb_table) = encode_raw_messages(params, store, raw_messages, log_vision)?;
     let formatted = tokenizer.format_chat_structured(settings, system, tools_json, &msgs);
     Ok((formatted, emb_table))
 }
@@ -776,7 +768,6 @@ pub fn build_completion_prompt(
     prompt: &str,
     suffix: Option<&str>,
     images: &[String],
-    use_metal: bool,
     log_vision: bool,
 ) -> Result<(FormattedPrompt, Vec<f32>)> {
     if let Some(suf) = suffix {
@@ -787,8 +778,7 @@ pub fn build_completion_prompt(
         ids.extend(tokenizer.encode_ordinary(prompt));
         return Ok((FormattedPrompt::text_only(ids), Vec::new()));
     }
-    let (parts, img_table) =
-        encode_user_parts(params, store, prompt, images, use_metal, log_vision)?;
+    let (parts, img_table) = encode_user_parts(params, store, prompt, images, log_vision)?;
     let mut ids = vec![TOK_BOS];
     let mut emb_rows = vec![None];
     for part in &parts {

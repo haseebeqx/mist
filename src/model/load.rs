@@ -4,7 +4,6 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 
 use crate::config::{FfnKind, MistralParams, MixerKind};
-use crate::kernels::ScreenedLmHead;
 use crate::memory;
 use crate::metal::MtlBuf;
 use crate::mtp::MtpHead;
@@ -35,7 +34,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         let dim = params.dim;
         let n_streams = params.num_streams();
         let max_forget = params.max_forget();
-        let to_mtl = opts.use_metal;
+        let to_mtl = true;
 
         let use_tiered_emb =
             !opts.compress_embeddings && std::env::var("MIST_FULL_EMBEDDINGS").is_err();
@@ -65,11 +64,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         let tok_embeddings = tok_embeddings?;
         let output = output?;
         let output_norm = store.load_f32_vec("norm.weight", &[dim])?;
-        let m_output_norm = if to_mtl {
-            Some(MtlBuf::from_f32(&output_norm).context("alloc Metal norm buffer")?)
-        } else {
-            None
-        };
+        let m_output_norm =
+            Some(MtlBuf::from_f32(&output_norm).context("alloc Metal norm buffer")?);
         let readout_read = store.load_sigmoid_vec("wide_residual_readout.read_logit", n_streams)?;
 
         let n_gdp = blocks_spec
@@ -94,11 +90,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                 )?;
                 let attn_norm =
                     store.load_f32_vec(&format!("layers.{ml}.attention_norm.weight"), &[dim])?;
-                let m_attn_norm = if to_mtl {
-                    Some(MtlBuf::from_f32(&attn_norm).context("alloc Metal norm buffer")?)
-                } else {
-                    None
-                };
+                let m_attn_norm =
+                    Some(MtlBuf::from_f32(&attn_norm).context("alloc Metal norm buffer")?);
 
                 let mixer = match spec.mixer {
                     MixerKind::Gdp => {
@@ -167,60 +160,29 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     h * v,
                                     to_mtl,
                                 )?,
-                                m_q_conv_t: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&q_conv1d_t)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                m_k_conv_t: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&k_conv1d_t)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                m_v_conv_t: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&v_conv1d_t)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                m_neg_exp_a: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&neg_exp_a)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                m_dt_bias: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&dt_bias)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                m_o_norm: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&o_norm)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                q_conv1d_t,
-                                k_conv1d_t,
-                                v_conv1d_t,
-                                neg_exp_a,
-                                dt_bias,
-                                o_norm,
+                                m_q_conv_t: Some(
+                                    MtlBuf::from_f32(&q_conv1d_t)
+                                        .context("alloc Metal norm buffer")?,
+                                ),
+                                m_k_conv_t: Some(
+                                    MtlBuf::from_f32(&k_conv1d_t)
+                                        .context("alloc Metal norm buffer")?,
+                                ),
+                                m_v_conv_t: Some(
+                                    MtlBuf::from_f32(&v_conv1d_t)
+                                        .context("alloc Metal norm buffer")?,
+                                ),
+                                m_neg_exp_a: Some(
+                                    MtlBuf::from_f32(&neg_exp_a)
+                                        .context("alloc Metal norm buffer")?,
+                                ),
+                                m_dt_bias: Some(
+                                    MtlBuf::from_f32(&dt_bias)
+                                        .context("alloc Metal norm buffer")?,
+                                ),
+                                m_o_norm: Some(
+                                    MtlBuf::from_f32(&o_norm).context("alloc Metal norm buffer")?,
+                                ),
                             },
                         }
                     }
@@ -265,42 +227,22 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     params.n_heads * params.head_dim,
                                     to_mtl,
                                 )?,
-                                m_idx_q_norm_w: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&idx_q_norm_w)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                m_idx_q_norm_b: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&idx_q_norm_b)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                m_idx_k_norm_w: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&idx_k_norm_w)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                m_idx_k_norm_b: if to_mtl {
-                                    Some(
-                                        MtlBuf::from_f32(&idx_k_norm_b)
-                                            .context("alloc Metal norm buffer")?,
-                                    )
-                                } else {
-                                    None
-                                },
-                                idx_q_norm_w,
-                                idx_q_norm_b,
-                                idx_k_norm_w,
-                                idx_k_norm_b,
+                                m_idx_q_norm_w: Some(
+                                    MtlBuf::from_f32(&idx_q_norm_w)
+                                        .context("alloc Metal norm buffer")?,
+                                ),
+                                m_idx_q_norm_b: Some(
+                                    MtlBuf::from_f32(&idx_q_norm_b)
+                                        .context("alloc Metal norm buffer")?,
+                                ),
+                                m_idx_k_norm_w: Some(
+                                    MtlBuf::from_f32(&idx_k_norm_w)
+                                        .context("alloc Metal norm buffer")?,
+                                ),
+                                m_idx_k_norm_b: Some(
+                                    MtlBuf::from_f32(&idx_k_norm_b)
+                                        .context("alloc Metal norm buffer")?,
+                                ),
                                 idx_wq_b: store.bf16_matrix(
                                     &format!("{p}.indexer.wq_b.weight"),
                                     ih * id,
@@ -336,11 +278,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         )?;
                         let norm =
                             store.load_f32_vec(&format!("layers.{fl}.ffn_norm.weight"), &[dim])?;
-                        let m_norm = if to_mtl {
-                            Some(MtlBuf::from_f32(&norm).context("alloc Metal norm buffer")?)
-                        } else {
-                            None
-                        };
+                        let m_norm =
+                            Some(MtlBuf::from_f32(&norm).context("alloc Metal norm buffer")?);
                         let w = DenseFfnWeights {
                             w1: store.bf16_matrix(
                                 &format!("layers.{fl}.ffn.ffn.w1.weight"),
@@ -355,12 +294,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 to_mtl,
                             )?,
                         };
-                        FfnWeights::Dense {
-                            conn,
-                            norm,
-                            m_norm,
-                            w,
-                        }
+                        FfnWeights::Dense { conn, m_norm, w }
                     }
                     FfnKind::Moe => {
                         let fl = spec.ffn_layer_idx.unwrap();
@@ -373,11 +307,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         )?;
                         let norm =
                             store.load_f32_vec(&format!("layers.{fl}.ffn_norm.weight"), &[dim])?;
-                        let m_norm = if to_mtl {
-                            Some(MtlBuf::from_f32(&norm).context("alloc Metal norm buffer")?)
-                        } else {
-                            None
-                        };
+                        let m_norm =
+                            Some(MtlBuf::from_f32(&norm).context("alloc Metal norm buffer")?);
                         let shortcut_read = store.load_sigmoid_vec(
                             &format!("layers.{fl}.shortcut_moe_reader.read_logit"),
                             n_streams,
@@ -399,29 +330,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         let w = MoeWeights {
                             moe_idx,
                             shortcut_read,
-                            m_shortcut_pre_norm: if to_mtl {
-                                Some(
-                                    MtlBuf::from_f32(&shortcut_pre_norm)
-                                        .context("alloc Metal norm buffer")?,
-                                )
-                            } else {
-                                None
-                            },
-                            shortcut_pre_norm,
+                            m_shortcut_pre_norm: Some(
+                                MtlBuf::from_f32(&shortcut_pre_norm)
+                                    .context("alloc Metal norm buffer")?,
+                            ),
                             gate: store.bf16_matrix(
                                 &format!("layers.{fl}.gate.weight"),
                                 ne,
                                 dim,
                                 to_mtl,
                             )?,
-                            m_router_biases: if to_mtl {
-                                Some(
-                                    MtlBuf::from_f32(&router_biases)
-                                        .context("alloc Metal norm buffer")?,
-                                )
-                            } else {
-                                None
-                            },
+                            m_router_biases: Some(
+                                MtlBuf::from_f32(&router_biases)
+                                    .context("alloc Metal norm buffer")?,
+                            ),
                             router_biases,
                             down_proj: store.bf16_matrix(
                                 &format!("layers.{fl}.routed_expert_down_proj.weight"),
@@ -429,15 +351,10 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 dim,
                                 to_mtl,
                             )?,
-                            m_routed_norm: if to_mtl {
-                                Some(
-                                    MtlBuf::from_f32(&routed_norm)
-                                        .context("alloc Metal norm buffer")?,
-                                )
-                            } else {
-                                None
-                            },
-                            routed_norm,
+                            m_routed_norm: Some(
+                                MtlBuf::from_f32(&routed_norm)
+                                    .context("alloc Metal norm buffer")?,
+                            ),
                             up_proj: store.bf16_matrix(
                                 &format!("layers.{fl}.routed_expert_up_proj.weight"),
                                 dim,
@@ -457,18 +374,12 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 to_mtl,
                             )?,
                         };
-                        FfnWeights::Moe {
-                            conn,
-                            norm,
-                            m_norm,
-                            w,
-                        }
+                        FfnWeights::Moe { conn, m_norm, w }
                     }
                 };
 
                 Ok(BlockWeights {
                     attn_conn,
-                    attn_norm,
                     m_attn_norm,
                     mixer,
                     ffn,
@@ -476,14 +387,8 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let screened_lm = if opts.build_screened_lm_head && !to_mtl {
-            Some(ScreenedLmHead::build(output.as_view()))
-        } else {
-            None
-        };
-
         let mtp = if opts.load_mtp {
-            MtpHead::try_load(store, &params, to_mtl, opts.fr_spec_vocab, opts.blob_file)?
+            MtpHead::try_load(store, &params, opts.fr_spec_vocab, opts.blob_file)?
         } else {
             None
         };
@@ -494,7 +399,6 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             n_gdp,
             n_dsa,
             n_moe,
-            metal_enabled: to_mtl,
             mtp_pre_norm: std::env::var("MIST_MTP_PRE_NORM").is_ok(),
             prof_verify: std::env::var("MIST_PROFILE_VERIFY").is_ok(),
             prof_prefill: std::env::var("MIST_PROFILE_PREFILL").is_ok(),
@@ -504,7 +408,6 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             output_norm,
             m_output_norm,
             output,
-            screened_lm,
             mtp,
             expert_store,
         })

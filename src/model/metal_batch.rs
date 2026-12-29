@@ -5,8 +5,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use crate::memory;
-use crate::pool::global_pool;
-use crate::state::{GdpLayerState, ModelState};
+use crate::state::ModelState;
 use crate::weights::ExpertStore;
 
 use super::helpers::*;
@@ -14,14 +13,12 @@ use super::{EmbeddingOverrides, FfnWeights, MixerWeights, NemoChonkModel};
 
 impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
     // =========================================================================
-    // Metal 3 GPU Batched Prefill & Speculative Verification Engine!
+    // Metal 3/4 GPU Batched Prefill Engine!
     // - Hardware simdgroup_float8x8 BF16 GEMM (100% L-Exact F32 MMA, zero F32 unpack!)
     // - Concurrent Token-Grouped Metal MXFP4 GEMM (reads each expert weight ONCE per 8 tokens!)
-    // - Zero-Copy UMA In-Place Log-Space Chunked-WY GDP (5,400 tok/s AMX, zero copy!)
-    // - Parallel Batched Causal Metal DSA MQA Attention!
+    // - 100% On-GPU Metal GDP Prefill & Batched Causal Metal DSA MQA Attention!
     // =========================================================================
     #[cfg(target_os = "macos")]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_batch_tokens_metal(
         &self,
         tokens: &[u32],
@@ -30,24 +27,10 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         return_last_logits: bool,
         return_all_logits: bool,
         mut out_hidden_pre_norm: Option<&mut Vec<Vec<f32>>>,
-        mut out_gdp_snaps: Option<&mut Vec<Vec<GdpLayerState>>>,
     ) -> Result<Vec<Vec<f32>>> {
         use crate::metal::*;
         let t_len = tokens.len();
         let t_wall_start = Instant::now();
-        global_pool().set_hot(false);
-
-        if let Some(ref mut snaps) = out_gdp_snaps {
-            snaps.clear();
-            for _ in 0..t_len.saturating_sub(1) {
-                let mut layer_snaps =
-                    memory::try_vec_with_capacity(self.n_gdp, "Metal batch snapshot layers")?;
-                for _ in 0..self.n_gdp {
-                    layer_snaps.push(GdpLayerState::new(&self.params)?);
-                }
-                snaps.push(layer_snaps);
-            }
-        }
 
         let dim = self.params.dim;
         let n_streams = self.params.num_streams();
@@ -231,158 +214,153 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             let mut pre_routed: Option<PreRoutedBatch> = None;
 
             if let FfnWeights::Moe { w, .. } = &block.ffn {
-                if out_gdp_snaps.is_none() {
-                    let t_ms = Instant::now();
-                    unsafe {
-                        if !batch_open {
-                            mist_mtl_begin_batch();
-                        }
-                        mist_mtl_enc_wide_read_batch(
-                            streams_m.raw(),
-                            block.m_attn_norm.as_ref().unwrap().raw(),
-                            cur_m.raw(),
-                            std::ptr::null_mut(),
-                            block.attn_conn.read[0],
-                            block.attn_conn.read[1],
-                            block.attn_conn.read[2],
-                            eps,
-                            dim_u32,
-                            0,
-                            t_u32,
-                        );
-                        mist_mtl_enc_wide_read_batch(
-                            streams_m.raw(),
-                            w.m_shortcut_pre_norm.as_ref().unwrap().raw(),
-                            shortcut_m.raw(),
-                            std::ptr::null_mut(),
-                            w.shortcut_read[0],
-                            w.shortcut_read[1],
-                            w.shortcut_read[2],
-                            eps,
-                            dim_u32,
-                            0,
-                            t_u32,
-                        );
-                        mist_mtl_enc_bf16_gemm(
-                            w.gate.mtl().unwrap().raw(),
-                            shortcut_m.raw(),
-                            rlogits_m.raw(),
-                            ne as u32,
-                            dim_u32,
-                            t_u32,
-                        );
-                        mist_mtl_commit_and_wait();
-                    }
-
-                    // Parallel P-core exact top-k routing + ascending-eid deterministic bucket tables!
-                    for b in &mut buckets {
-                        b.clear();
-                    }
-                    let rl_s = rlogits_m.as_f32();
-                    if t_len >= 128 {
-                        use rayon::prelude::*;
-                        let routed: Vec<_> = (0..t_len)
-                            .into_par_iter()
-                            .map(|ti| {
-                                self.select_moe_topk(
-                                    &rl_s[ti * ne..(ti + 1) * ne],
-                                    &w.router_biases,
-                                )
-                            })
-                            .collect();
-                        for (ti, (top_ids, weights, tk)) in routed.into_iter().enumerate() {
-                            for k in 0..tk {
-                                let bucket = &mut buckets[top_ids[k]];
-                                bucket.try_reserve(1).map_err(|e| {
-                                    anyhow::anyhow!("failed to reserve MoE bucket entry: {e}")
-                                })?;
-                                bucket.push((ti, k, weights[k]));
-                            }
-                        }
-                    } else {
-                        for ti in 0..t_len {
-                            let (top_ids, weights, tk) = self
-                                .select_moe_topk(&rl_s[ti * ne..(ti + 1) * ne], &w.router_biases);
-                            for k in 0..tk {
-                                let bucket = &mut buckets[top_ids[k]];
-                                bucket.try_reserve(1).map_err(|e| {
-                                    anyhow::anyhow!("failed to reserve MoE bucket entry: {e}")
-                                })?;
-                                bucket.push((ti, k, weights[k]));
-                            }
-                        }
-                    }
-
-                    let mut hit_active: Vec<(usize, usize, usize)> = Vec::new();
-                    let mut miss_active: Vec<(usize, usize, usize)> = Vec::new();
-                    let mut misses: Vec<usize> = Vec::new();
-                    let mut tok_cursor = 0usize;
-                    {
-                        let st_u32 = slot_tok_m.as_u32_mut();
-                        let ts_u32 = tok_slots_m.as_u32_mut();
-                        let tw_f32 = tok_wts_m.as_f32_mut();
-                        for (eid, items) in buckets.iter().enumerate() {
-                            if items.is_empty() {
-                                continue;
-                            }
-                            let start_tok = tok_cursor;
-                            for &(ti, k, wt) in items {
-                                st_u32[tok_cursor] = ti as u32;
-                                ts_u32[ti * topk_moe + k] = tok_cursor as u32;
-                                tw_f32[ti * topk_moe + k] = wt;
-                                tok_cursor += 1;
-                            }
-                            let entry = (eid, start_tok, items.len());
-                            if self.expert_store.is_cached(w.moe_idx, eid) {
-                                hit_active.push(entry);
-                            } else {
-                                misses.push(eid);
-                                miss_active.push(entry);
-                            }
-                        }
-                    }
-
-                    let mut hit_blobs =
-                        memory::try_vec_with_capacity(hit_active.len(), "Metal prefill hit blobs")?;
-                    if use_scan_resist && !hit_active.is_empty() {
-                        let hit_counts: Vec<(usize, usize)> =
-                            hit_active.iter().map(|&(eid, _, cnt)| (eid, cnt)).collect();
-                        self.expert_store
-                            .record_prefill_hits(w.moe_idx, &hit_counts);
-                    }
-                    for &(eid, start_tok, cnt) in &hit_active {
-                        let ew = self.expert_store.get_expert(w.moe_idx, eid)?;
-                        if let Some(blob) = ew.blob() {
-                            hit_blobs.push((std::sync::Arc::clone(blob), start_tok, cnt));
-                        }
-                    }
-
-                    miss_active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-                    let wave_vecs: Vec<Vec<(usize, usize, usize)>> =
-                        if use_scan_resist && !miss_active.is_empty() {
-                            let mut wv = Vec::new();
-                            let n0 = wave0_sz.min(miss_active.len());
-                            wv.push(miss_active[..n0].to_vec());
-                            for c in miss_active[n0..].chunks(pre_wave_sz) {
-                                wv.push(c.to_vec());
-                            }
-                            wv
-                        } else {
-                            Vec::new()
-                        };
-
-                    dt_moe_sh += t_ms.elapsed().as_secs_f64() * 1000.0;
-                    pre_routed = Some(PreRoutedBatch {
-                        total_slots: tok_cursor,
-                        hit_blobs,
-                        miss_active,
-                        misses,
-                        wave_vecs,
-                    });
-                    unsafe {
+                let t_ms = Instant::now();
+                unsafe {
+                    if !batch_open {
                         mist_mtl_begin_batch();
-                        batch_open = true;
                     }
+                    mist_mtl_enc_wide_read_batch(
+                        streams_m.raw(),
+                        block.m_attn_norm.as_ref().unwrap().raw(),
+                        cur_m.raw(),
+                        std::ptr::null_mut(),
+                        block.attn_conn.read[0],
+                        block.attn_conn.read[1],
+                        block.attn_conn.read[2],
+                        eps,
+                        dim_u32,
+                        0,
+                        t_u32,
+                    );
+                    mist_mtl_enc_wide_read_batch(
+                        streams_m.raw(),
+                        w.m_shortcut_pre_norm.as_ref().unwrap().raw(),
+                        shortcut_m.raw(),
+                        std::ptr::null_mut(),
+                        w.shortcut_read[0],
+                        w.shortcut_read[1],
+                        w.shortcut_read[2],
+                        eps,
+                        dim_u32,
+                        0,
+                        t_u32,
+                    );
+                    mist_mtl_enc_bf16_gemm(
+                        w.gate.mtl().unwrap().raw(),
+                        shortcut_m.raw(),
+                        rlogits_m.raw(),
+                        ne as u32,
+                        dim_u32,
+                        t_u32,
+                    );
+                    mist_mtl_commit_and_wait();
+                }
+
+                // Parallel P-core exact top-k routing + ascending-eid deterministic bucket tables!
+                for b in &mut buckets {
+                    b.clear();
+                }
+                let rl_s = rlogits_m.as_f32();
+                if t_len >= 128 {
+                    use rayon::prelude::*;
+                    let routed: Vec<_> = (0..t_len)
+                        .into_par_iter()
+                        .map(|ti| {
+                            self.select_moe_topk(&rl_s[ti * ne..(ti + 1) * ne], &w.router_biases)
+                        })
+                        .collect();
+                    for (ti, (top_ids, weights, tk)) in routed.into_iter().enumerate() {
+                        for k in 0..tk {
+                            let bucket = &mut buckets[top_ids[k]];
+                            bucket.try_reserve(1).map_err(|e| {
+                                anyhow::anyhow!("failed to reserve MoE bucket entry: {e}")
+                            })?;
+                            bucket.push((ti, k, weights[k]));
+                        }
+                    }
+                } else {
+                    for ti in 0..t_len {
+                        let (top_ids, weights, tk) =
+                            self.select_moe_topk(&rl_s[ti * ne..(ti + 1) * ne], &w.router_biases);
+                        for k in 0..tk {
+                            let bucket = &mut buckets[top_ids[k]];
+                            bucket.try_reserve(1).map_err(|e| {
+                                anyhow::anyhow!("failed to reserve MoE bucket entry: {e}")
+                            })?;
+                            bucket.push((ti, k, weights[k]));
+                        }
+                    }
+                }
+
+                let mut hit_active: Vec<(usize, usize, usize)> = Vec::new();
+                let mut miss_active: Vec<(usize, usize, usize)> = Vec::new();
+                let mut misses: Vec<usize> = Vec::new();
+                let mut tok_cursor = 0usize;
+                {
+                    let st_u32 = slot_tok_m.as_u32_mut();
+                    let ts_u32 = tok_slots_m.as_u32_mut();
+                    let tw_f32 = tok_wts_m.as_f32_mut();
+                    for (eid, items) in buckets.iter().enumerate() {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let start_tok = tok_cursor;
+                        for &(ti, k, wt) in items {
+                            st_u32[tok_cursor] = ti as u32;
+                            ts_u32[ti * topk_moe + k] = tok_cursor as u32;
+                            tw_f32[ti * topk_moe + k] = wt;
+                            tok_cursor += 1;
+                        }
+                        let entry = (eid, start_tok, items.len());
+                        if self.expert_store.is_cached(w.moe_idx, eid) {
+                            hit_active.push(entry);
+                        } else {
+                            misses.push(eid);
+                            miss_active.push(entry);
+                        }
+                    }
+                }
+
+                let mut hit_blobs =
+                    memory::try_vec_with_capacity(hit_active.len(), "Metal prefill hit blobs")?;
+                if use_scan_resist && !hit_active.is_empty() {
+                    let hit_counts: Vec<(usize, usize)> =
+                        hit_active.iter().map(|&(eid, _, cnt)| (eid, cnt)).collect();
+                    self.expert_store
+                        .record_prefill_hits(w.moe_idx, &hit_counts);
+                }
+                for &(eid, start_tok, cnt) in &hit_active {
+                    let ew = self.expert_store.get_expert(w.moe_idx, eid)?;
+                    if let Some(blob) = ew.blob() {
+                        hit_blobs.push((std::sync::Arc::clone(blob), start_tok, cnt));
+                    }
+                }
+
+                miss_active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+                let wave_vecs: Vec<Vec<(usize, usize, usize)>> =
+                    if use_scan_resist && !miss_active.is_empty() {
+                        let mut wv = Vec::new();
+                        let n0 = wave0_sz.min(miss_active.len());
+                        wv.push(miss_active[..n0].to_vec());
+                        for c in miss_active[n0..].chunks(pre_wave_sz) {
+                            wv.push(c.to_vec());
+                        }
+                        wv
+                    } else {
+                        Vec::new()
+                    };
+
+                dt_moe_sh += t_ms.elapsed().as_secs_f64() * 1000.0;
+                pre_routed = Some(PreRoutedBatch {
+                    total_slots: tok_cursor,
+                    hit_blobs,
+                    miss_active,
+                    misses,
+                    wave_vecs,
+                });
+                unsafe {
+                    mist_mtl_begin_batch();
+                    batch_open = true;
                 }
             }
 
@@ -405,21 +383,6 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         0,
                         t_u32,
                     );
-                    if let FfnWeights::Moe { w, .. } = &block.ffn {
-                        mist_mtl_enc_wide_read_batch(
-                            streams_m.raw(),
-                            w.m_shortcut_pre_norm.as_ref().unwrap().raw(),
-                            shortcut_m.raw(),
-                            std::ptr::null_mut(),
-                            w.shortcut_read[0],
-                            w.shortcut_read[1],
-                            w.shortcut_read[2],
-                            eps,
-                            dim_u32,
-                            0,
-                            t_u32,
-                        );
-                    }
                 }
             }
 
@@ -466,230 +429,157 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         let gdp_k_conv_m = &x_pack_m;
                         let gdp_v_conv_m = &out_pack_m;
                         let gdp_out_m = &mut sh_out_m;
-                        if out_gdp_snaps.is_none() {
-                            // Experiment 2: 100% On-GPU Metal GDP Prefill (ZERO CPU AMX round-trips!)
-                            let t_g0 = Instant::now();
+                        // 100% On-GPU Metal GDP Prefill
+                        let t_g0 = Instant::now();
+                        unsafe {
+                            mist_mtl_enc_bf16_gemm(
+                                w.w_fused.mtl().unwrap().raw(),
+                                cur_m.raw(),
+                                gdp_fused_m.raw(),
+                                w.w_fused.rows as u32,
+                                dim_u32,
+                                t_u32,
+                            );
+                        }
+                        if prof_pf {
                             unsafe {
-                                mist_mtl_enc_bf16_gemm(
-                                    w.w_fused.mtl().unwrap().raw(),
-                                    cur_m.raw(),
-                                    gdp_fused_m.raw(),
-                                    w.w_fused.rows as u32,
-                                    dim_u32,
-                                    t_u32,
-                                );
-                            }
-                            if prof_pf {
-                                unsafe {
-                                    mist_mtl_commit_and_wait();
-                                    dt_gdp_gemm += t_g0.elapsed().as_secs_f64() * 1000.0;
-                                    mist_mtl_begin_batch();
-                                }
-                            }
-
-                            let t_g1 = Instant::now();
-                            {
-                                let mg = &mut state.metal.as_mut().unwrap().gdp[*gdp_idx];
-                                unsafe {
-                                    mist_mtl_enc_gdp_conv1d_batch(
-                                        gdp_fused_m.raw(),
-                                        mg.q_conv.raw(),
-                                        w.m_q_conv_t.as_ref().unwrap().raw(),
-                                        gdp_q_conv_m.raw(),
-                                        std::ptr::null_mut(),
-                                        q_len as u32,
-                                        mg.q_head,
-                                        t_u32,
-                                        gdp_fused_rows as u32,
-                                        q_off,
-                                        0,
-                                    );
-                                    mist_mtl_enc_gdp_conv1d_batch(
-                                        gdp_fused_m.raw(),
-                                        mg.k_conv.raw(),
-                                        w.m_k_conv_t.as_ref().unwrap().raw(),
-                                        gdp_k_conv_m.raw(),
-                                        std::ptr::null_mut(),
-                                        k_len as u32,
-                                        mg.k_head,
-                                        t_u32,
-                                        gdp_fused_rows as u32,
-                                        k_off,
-                                        0,
-                                    );
-                                    mist_mtl_enc_gdp_conv1d_batch(
-                                        gdp_fused_m.raw(),
-                                        mg.v_conv.raw(),
-                                        w.m_v_conv_t.as_ref().unwrap().raw(),
-                                        gdp_v_conv_m.raw(),
-                                        std::ptr::null_mut(),
-                                        v_len as u32,
-                                        mg.v_head,
-                                        t_u32,
-                                        gdp_fused_rows as u32,
-                                        v_off,
-                                        0,
-                                    );
-                                    mg.q_head = 0;
-                                    mg.k_head = 0;
-                                    mg.v_head = 0;
-                                    if t_len >= 64 {
-                                        // 4-way row-split recurrence -> 96 TGs
-                                        // (3 full 32-core waves) + exact-order output RMSNorm.
-                                        mist_mtl_enc_gdp_recurrent_batch_split(
-                                            mg.ssm.raw(),
-                                            gdp_q_conv_m.raw(),
-                                            gdp_k_conv_m.raw(),
-                                            gdp_v_conv_m.raw(),
-                                            gdp_fused_m.raw(),
-                                            w.m_neg_exp_a.as_ref().unwrap().raw(),
-                                            w.m_dt_bias.as_ref().unwrap().raw(),
-                                            w.m_o_norm.as_ref().unwrap().raw(),
-                                            gdp_out_m.raw(),
-                                            std::ptr::null_mut(),
-                                            t_u32,
-                                            gdp_fused_rows as u32,
-                                            b_off,
-                                            dec_off,
-                                            gate_off,
-                                            eps,
-                                            lower_bnd,
-                                        );
-                                        mist_mtl_enc_gdp_out_norm_batch(
-                                            gdp_out_m.raw(),
-                                            w.m_o_norm.as_ref().unwrap().raw(),
-                                            t_u32,
-                                            eps,
-                                        );
-                                    } else {
-                                        mist_mtl_enc_gdp_recurrent_batch(
-                                            mg.ssm.raw(),
-                                            gdp_q_conv_m.raw(),
-                                            gdp_k_conv_m.raw(),
-                                            gdp_v_conv_m.raw(),
-                                            gdp_fused_m.raw(),
-                                            w.m_neg_exp_a.as_ref().unwrap().raw(),
-                                            w.m_dt_bias.as_ref().unwrap().raw(),
-                                            w.m_o_norm.as_ref().unwrap().raw(),
-                                            gdp_out_m.raw(),
-                                            std::ptr::null_mut(),
-                                            t_u32,
-                                            gdp_fused_rows as u32,
-                                            b_off,
-                                            dec_off,
-                                            gate_off,
-                                            eps,
-                                            lower_bnd,
-                                            0,
-                                        );
-                                    }
-                                }
-                            }
-                            if prof_pf {
-                                unsafe {
-                                    mist_mtl_commit_and_wait();
-                                    dt_gdp_wy += t_g1.elapsed().as_secs_f64() * 1000.0;
-                                    mist_mtl_begin_batch();
-                                }
-                            }
-
-                            let t_g2 = Instant::now();
-                            unsafe {
-                                mist_mtl_enc_bf16_gemm(
-                                    w.wo.mtl().unwrap().raw(),
-                                    gdp_out_m.raw(),
-                                    update_m.raw(),
-                                    dim_u32,
-                                    (h * v) as u32,
-                                    t_u32,
-                                );
-                                mist_mtl_enc_wide_write_batch(
-                                    streams_m.raw(),
-                                    update_m.raw(),
-                                    block.attn_conn.retain[0],
-                                    block.attn_conn.retain[1],
-                                    block.attn_conn.retain[2],
-                                    block.attn_conn.write[0],
-                                    block.attn_conn.write[1],
-                                    block.attn_conn.write[2],
-                                    dim_u32,
-                                    t_u32,
-                                );
-                            }
-                            if prof_pf {
-                                unsafe {
-                                    mist_mtl_commit_and_wait();
-                                }
-                                batch_open = false;
-                                dt_gdp_gemm += t_g2.elapsed().as_secs_f64() * 1000.0;
-                            }
-                        } else {
-                            // Snapshot-capture fallback (only if out_gdp_snaps is requested)
-                            let t_g0 = Instant::now();
-                            unsafe {
-                                mist_mtl_enc_bf16_gemm(
-                                    w.w_fused.mtl().unwrap().raw(),
-                                    cur_m.raw(),
-                                    gdp_fused_m.raw(),
-                                    w.w_fused.rows as u32,
-                                    dim_u32,
-                                    t_u32,
-                                );
                                 mist_mtl_commit_and_wait();
-                            }
-                            dt_gdp_gemm += t_g0.elapsed().as_secs_f64() * 1000.0;
-
-                            let t_g1 = Instant::now();
-                            {
-                                let mg = &mut state.metal.as_mut().unwrap().gdp[*gdp_idx];
-                                let mut qh = mg.q_head as usize;
-                                let mut kh = mg.k_head as usize;
-                                let mut vh = mg.v_head as usize;
-                                let layer_snaps =
-                                    out_gdp_snaps.as_deref_mut().map(|all| (all, *gdp_idx));
-                                self.run_gdp_batch_wy_core(
-                                    w,
-                                    &mut qh,
-                                    &mut kh,
-                                    &mut vh,
-                                    mg.q_conv.as_f32_mut(),
-                                    mg.k_conv.as_f32_mut(),
-                                    mg.v_conv.as_f32_mut(),
-                                    mg.ssm.as_f32_mut(),
-                                    &gdp_fused_m.as_f32()[..t_len * w.w_fused.rows],
-                                    t_len,
-                                    &mut gdp_out_m.as_f32_mut()[..t_len * h * v],
-                                    layer_snaps,
-                                )?;
-                                mg.q_head = qh as u32;
-                                mg.k_head = kh as u32;
-                                mg.v_head = vh as u32;
-                            }
-                            dt_gdp_wy += t_g1.elapsed().as_secs_f64() * 1000.0;
-
-                            let t_g2 = Instant::now();
-                            unsafe {
+                                dt_gdp_gemm += t_g0.elapsed().as_secs_f64() * 1000.0;
                                 mist_mtl_begin_batch();
-                                mist_mtl_enc_bf16_gemm(
-                                    w.wo.mtl().unwrap().raw(),
-                                    gdp_out_m.raw(),
-                                    update_m.raw(),
-                                    dim_u32,
-                                    (h * v) as u32,
+                            }
+                        }
+
+                        let t_g1 = Instant::now();
+                        {
+                            let mg = &mut state.metal.as_mut().unwrap().gdp[*gdp_idx];
+                            unsafe {
+                                mist_mtl_enc_gdp_conv1d_batch(
+                                    gdp_fused_m.raw(),
+                                    mg.q_conv.raw(),
+                                    w.m_q_conv_t.as_ref().unwrap().raw(),
+                                    gdp_q_conv_m.raw(),
+                                    std::ptr::null_mut(),
+                                    q_len as u32,
+                                    mg.q_head,
                                     t_u32,
+                                    gdp_fused_rows as u32,
+                                    q_off,
+                                    0,
                                 );
-                                mist_mtl_enc_wide_write_batch(
-                                    streams_m.raw(),
-                                    update_m.raw(),
-                                    block.attn_conn.retain[0],
-                                    block.attn_conn.retain[1],
-                                    block.attn_conn.retain[2],
-                                    block.attn_conn.write[0],
-                                    block.attn_conn.write[1],
-                                    block.attn_conn.write[2],
-                                    dim_u32,
+                                mist_mtl_enc_gdp_conv1d_batch(
+                                    gdp_fused_m.raw(),
+                                    mg.k_conv.raw(),
+                                    w.m_k_conv_t.as_ref().unwrap().raw(),
+                                    gdp_k_conv_m.raw(),
+                                    std::ptr::null_mut(),
+                                    k_len as u32,
+                                    mg.k_head,
                                     t_u32,
+                                    gdp_fused_rows as u32,
+                                    k_off,
+                                    0,
                                 );
+                                mist_mtl_enc_gdp_conv1d_batch(
+                                    gdp_fused_m.raw(),
+                                    mg.v_conv.raw(),
+                                    w.m_v_conv_t.as_ref().unwrap().raw(),
+                                    gdp_v_conv_m.raw(),
+                                    std::ptr::null_mut(),
+                                    v_len as u32,
+                                    mg.v_head,
+                                    t_u32,
+                                    gdp_fused_rows as u32,
+                                    v_off,
+                                    0,
+                                );
+                                mg.q_head = 0;
+                                mg.k_head = 0;
+                                mg.v_head = 0;
+                                if t_len >= 64 {
+                                    // 4-way row-split recurrence -> 96 TGs
+                                    // (3 full 32-core waves) + exact-order output RMSNorm.
+                                    mist_mtl_enc_gdp_recurrent_batch_split(
+                                        mg.ssm.raw(),
+                                        gdp_q_conv_m.raw(),
+                                        gdp_k_conv_m.raw(),
+                                        gdp_v_conv_m.raw(),
+                                        gdp_fused_m.raw(),
+                                        w.m_neg_exp_a.as_ref().unwrap().raw(),
+                                        w.m_dt_bias.as_ref().unwrap().raw(),
+                                        w.m_o_norm.as_ref().unwrap().raw(),
+                                        gdp_out_m.raw(),
+                                        std::ptr::null_mut(),
+                                        t_u32,
+                                        gdp_fused_rows as u32,
+                                        b_off,
+                                        dec_off,
+                                        gate_off,
+                                        eps,
+                                        lower_bnd,
+                                    );
+                                    mist_mtl_enc_gdp_out_norm_batch(
+                                        gdp_out_m.raw(),
+                                        w.m_o_norm.as_ref().unwrap().raw(),
+                                        t_u32,
+                                        eps,
+                                    );
+                                } else {
+                                    mist_mtl_enc_gdp_recurrent_batch(
+                                        mg.ssm.raw(),
+                                        gdp_q_conv_m.raw(),
+                                        gdp_k_conv_m.raw(),
+                                        gdp_v_conv_m.raw(),
+                                        gdp_fused_m.raw(),
+                                        w.m_neg_exp_a.as_ref().unwrap().raw(),
+                                        w.m_dt_bias.as_ref().unwrap().raw(),
+                                        w.m_o_norm.as_ref().unwrap().raw(),
+                                        gdp_out_m.raw(),
+                                        std::ptr::null_mut(),
+                                        t_u32,
+                                        gdp_fused_rows as u32,
+                                        b_off,
+                                        dec_off,
+                                        gate_off,
+                                        eps,
+                                        lower_bnd,
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+                        if prof_pf {
+                            unsafe {
+                                mist_mtl_commit_and_wait();
+                                dt_gdp_wy += t_g1.elapsed().as_secs_f64() * 1000.0;
+                                mist_mtl_begin_batch();
+                            }
+                        }
+
+                        let t_g2 = Instant::now();
+                        unsafe {
+                            mist_mtl_enc_bf16_gemm(
+                                w.wo.mtl().unwrap().raw(),
+                                gdp_out_m.raw(),
+                                update_m.raw(),
+                                dim_u32,
+                                (h * v) as u32,
+                                t_u32,
+                            );
+                            mist_mtl_enc_wide_write_batch(
+                                streams_m.raw(),
+                                update_m.raw(),
+                                block.attn_conn.retain[0],
+                                block.attn_conn.retain[1],
+                                block.attn_conn.retain[2],
+                                block.attn_conn.write[0],
+                                block.attn_conn.write[1],
+                                block.attn_conn.write[2],
+                                dim_u32,
+                                t_u32,
+                            );
+                        }
+                        if prof_pf {
+                            unsafe {
                                 mist_mtl_commit_and_wait();
                             }
                             batch_open = false;
@@ -1011,102 +901,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     FfnWeights::Moe {
                         conn, m_norm, w, ..
                     } => {
-                        // Fallback post-mixer routing ONLY when out_gdp_snaps was requested
-                        let mut pr = if let Some(pr) = pre_routed.take() {
-                            pr
-                        } else {
-                            let t_ms = Instant::now();
-                            unsafe {
-                                if !batch_open {
-                                    mist_mtl_begin_batch();
-                                }
-                                mist_mtl_enc_bf16_gemm(
-                                    w.gate.mtl().unwrap().raw(),
-                                    shortcut_m.raw(),
-                                    rlogits_m.raw(),
-                                    ne as u32,
-                                    dim_u32,
-                                    t_u32,
-                                );
-                                mist_mtl_commit_and_wait();
-                                batch_open = false;
-                            }
-                            for b in &mut buckets {
-                                b.clear();
-                            }
-                            let rl_s = rlogits_m.as_f32();
-                            for ti in 0..t_len {
-                                let (top_ids, weights, tk) = self.select_moe_topk(
-                                    &rl_s[ti * ne..(ti + 1) * ne],
-                                    &w.router_biases,
-                                );
-                                for k in 0..tk {
-                                    let bucket = &mut buckets[top_ids[k]];
-                                    bucket.try_reserve(1).map_err(|e| {
-                                        anyhow::anyhow!("failed to reserve MoE bucket entry: {e}")
-                                    })?;
-                                    bucket.push((ti, k, weights[k]));
-                                }
-                            }
-                            let mut hit_active = Vec::new();
-                            let mut miss_active = Vec::new();
-                            let mut misses = Vec::new();
-                            let mut tok_cursor = 0usize;
-                            {
-                                let st_u32 = slot_tok_m.as_u32_mut();
-                                let ts_u32 = tok_slots_m.as_u32_mut();
-                                let tw_f32 = tok_wts_m.as_f32_mut();
-                                for (eid, items) in buckets.iter().enumerate() {
-                                    if items.is_empty() {
-                                        continue;
-                                    }
-                                    let start_tok = tok_cursor;
-                                    for &(ti, k, wt) in items {
-                                        st_u32[tok_cursor] = ti as u32;
-                                        ts_u32[ti * topk_moe + k] = tok_cursor as u32;
-                                        tw_f32[ti * topk_moe + k] = wt;
-                                        tok_cursor += 1;
-                                    }
-                                    let entry = (eid, start_tok, items.len());
-                                    if self.expert_store.is_cached(w.moe_idx, eid) {
-                                        hit_active.push(entry);
-                                    } else {
-                                        misses.push(eid);
-                                        miss_active.push(entry);
-                                    }
-                                }
-                            }
-                            let mut hit_blobs = memory::try_vec_with_capacity(
-                                hit_active.len(),
-                                "Metal prefill hit blobs",
-                            )?;
-                            for &(eid, start_tok, cnt) in &hit_active {
-                                let ew = self.expert_store.get_expert(w.moe_idx, eid)?;
-                                if let Some(blob) = ew.blob() {
-                                    hit_blobs.push((std::sync::Arc::clone(blob), start_tok, cnt));
-                                }
-                            }
-                            miss_active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-                            let wave_vecs = if use_scan_resist && !miss_active.is_empty() {
-                                let mut wv = Vec::new();
-                                let n0 = wave0_sz.min(miss_active.len());
-                                wv.push(miss_active[..n0].to_vec());
-                                for c in miss_active[n0..].chunks(pre_wave_sz) {
-                                    wv.push(c.to_vec());
-                                }
-                                wv
-                            } else {
-                                Vec::new()
-                            };
-                            dt_moe_sh += t_ms.elapsed().as_secs_f64() * 1000.0;
-                            PreRoutedBatch {
-                                total_slots: tok_cursor,
-                                hit_blobs,
-                                miss_active,
-                                misses,
-                                wave_vecs,
-                            }
-                        };
+                        let mut pr = pre_routed.take().unwrap();
 
                         // PHASE A (TRUE GPU + NVMe OVERLAP): Encode FFN wide_read + down_proj + GPU
                         // moe_gather + shared_expert + ALL cached hit experts right onto the active

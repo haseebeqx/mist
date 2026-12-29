@@ -10,7 +10,6 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use crate::memory;
-use crate::pool::global_pool;
 use crate::sampler::Sampler;
 use crate::state::{MetalBatchDecodeScratch, ModelState};
 use crate::weights::{ExpertBlob, ExpertStore};
@@ -277,7 +276,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             return Ok(Vec::new());
         }
         #[cfg(target_os = "macos")]
-        if b >= 2 && self.metal_enabled && states.iter().all(|s| s.metal.is_some()) {
+        if b >= 2 && states.iter().all(|s| s.metal.is_some()) {
             if let Some(batch_sc) = batch_sc {
                 return self.forward_decode_batch_metal(states, tokens, samplers, batch_sc);
             }
@@ -307,7 +306,6 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             "batch size {b} out of bounds for MetalBatchDecodeScratch (max={})",
             sc.max_batch
         );
-        global_pool().set_hot(false);
 
         let dim = self.params.dim;
         let dim_u32 = dim as u32;

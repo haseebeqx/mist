@@ -98,10 +98,6 @@ struct BenchEngineArgs {
     /// RAM headroom reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`).
     #[arg(long, default_value = "auto")]
     headroom: String,
-
-    /// Force pure CPU backend (NEON + AMX) instead of Direct Metal 3 GPU.
-    #[arg(long)]
-    cpu: bool,
 }
 
 impl BenchEngineArgs {
@@ -120,7 +116,6 @@ impl BenchEngineArgs {
             // Never read from or pollute the user's prefix cache during benchmarking.
             prefix_cache_dir: None,
             prefix_cache_disk: PrefixCacheDiskConfig::default(),
-            force_cpu: self.cpu,
             max_sessions: Some(1),
         })
     }
@@ -151,10 +146,6 @@ struct EngineArgs {
     /// Disk write policy for `HiState v3` prefix cache (`write-back` [default], `selective`, `write-through`).
     #[arg(long, value_enum)]
     prefix_cache_policy: Option<CachePolicyArg>,
-
-    /// Force pure CPU backend (NEON + AMX) instead of Direct Metal 3 GPU.
-    #[arg(long)]
-    cpu: bool,
 }
 
 impl EngineArgs {
@@ -192,7 +183,6 @@ impl EngineArgs {
             headroom_bytes,
             prefix_cache_dir,
             prefix_cache_disk,
-            force_cpu: self.cpu,
             max_sessions: None,
         })
     }

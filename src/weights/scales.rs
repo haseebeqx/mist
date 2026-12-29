@@ -6,31 +6,23 @@ use anyhow::Result;
 
 use crate::metal::MtlBuf;
 
-/// Stage 0 winning compression mode for E8M0 routed-expert scales.
+/// Compression mode for E8M0 routed-expert scales on Metal GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleCompressionMode {
-    /// Automatically pick Raw if full raw pool fits in budget, else AsyncZstd3 (CPU) or Pezzulli3 (Metal).
+    /// Automatically pick Raw single-slab recycler (>= 8 GiB expert budget), else Pezzulli3.
     Auto,
-    /// Uncompressed raw E8M0 scales (zero encode/decode tax).
+    /// Uncompressed raw E8M0 scales inline in the expert Metal slab (zero encode/decode tax).
     Raw,
-    /// Stage 0 winner for tight RAM: background async ZSTD-3 compression (79.1% scale savings,
-    /// 68x faster compression than ZSTD-12, 0.00 ms critical-path miss penalty!).
-    AsyncZstd3,
-    /// Stage 0 winner for Metal GPU: fixed-width 3-bit base+offset+escape register-fused scales
-    /// (+15.9% faster Metal MXFP4 GEMV, zero scratch RAM, ~28% scale savings).
+    /// Fixed-width 3-bit base+offset+escape register-fused Metal scales (~28% scale savings).
     Pezzulli3,
-    /// Legacy synchronous ZSTD-12 (kept for A/B benchmarking against baseline mist).
-    SyncZstd12,
 }
 
 impl ScaleCompressionMode {
     pub fn est_scale_ratio(self) -> f64 {
         match self {
             Self::Raw => 1.0,
-            Self::AsyncZstd3 => 0.209,
             Self::Pezzulli3 => 0.718,
-            Self::SyncZstd12 => 0.167,
-            Self::Auto => 0.209,
+            Self::Auto => 1.0,
         }
     }
 
@@ -38,9 +30,7 @@ impl ScaleCompressionMode {
         match self {
             Self::Auto => "auto",
             Self::Raw => "scales-raw",
-            Self::AsyncZstd3 => "scales-async-zstd3",
             Self::Pezzulli3 => "scales-pezzulli3",
-            Self::SyncZstd12 => "scales-zstd12",
         }
     }
 }
@@ -54,18 +44,12 @@ pub(super) fn try_zeroed_bytes(len: usize, what: &str) -> Result<Vec<u8>> {
 }
 
 thread_local! {
-    static ZSTD_COMP_3: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new(
-        zstd::bulk::Compressor::new(3).expect("zstd-3 compressor"),
-    );
-    static ZSTD_COMP_12: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new(
-        zstd::bulk::Compressor::new(12).expect("zstd-12 compressor"),
-    );
     static ZSTD_DECOMP: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(
         zstd::bulk::Decompressor::new().expect("zstd decompressor"),
     );
 }
 
-/// Pezzulli 3-bit fixed-width base+offset+escape scale encoding (Stage 0 Metal GPU winner).
+/// Pezzulli 3-bit fixed-width base+offset+escape scale encoding for Metal GPU.
 pub struct Pezzulli3Scales {
     pub base_scale: u32,
     pub packed: MtlBuf,
@@ -175,16 +159,11 @@ impl Pezzulli3Scales {
 }
 
 pub(super) enum ScaleData {
-    Raw(Vec<u8>),
-    Zstd(Vec<u8>),
     /// Zero-copy UMA Metal buffer holding raw E8M0 scales.
     MetalRaw(MtlBuf),
     /// Single-slab zero-copy offset inside `ExpertBlob.weights` MtlBuf (1 MTLBuffer per expert!).
-    InlineMetalOffset {
-        offset: usize,
-        len: usize,
-    },
-    /// Stage 0 Metal winner: Pezzulli 3-bit register-fused scales.
+    InlineMetalOffset { offset: usize, len: usize },
+    /// Pezzulli 3-bit register-fused Metal scales.
     Pezzulli3(Pezzulli3Scales),
 }
 
@@ -192,63 +171,11 @@ impl ScaleData {
     #[inline]
     pub(super) fn byte_len(&self) -> usize {
         match self {
-            Self::Raw(v) | Self::Zstd(v) => v.len(),
             Self::MetalRaw(b) => b.byte_len(),
             Self::InlineMetalOffset { len, .. } => *len,
             Self::Pezzulli3(p) => p.byte_len(),
         }
     }
-}
-
-pub(super) enum WeightStorage {
-    Cpu(Vec<u8>),
-    /// Zero-copy UMA Metal buffer (`MTLResourceStorageModeShared`): CPU `pread` writes directly here!
-    Metal(MtlBuf),
-}
-
-impl WeightStorage {
-    #[inline]
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Cpu(v) => v.as_slice(),
-            Self::Metal(b) => b.as_bytes(),
-        }
-    }
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        match self {
-            Self::Cpu(v) => v.len(),
-            Self::Metal(b) => b.byte_len(),
-        }
-    }
-    #[inline]
-    pub(super) fn metal_buf(&self) -> Option<&MtlBuf> {
-        match self {
-            Self::Metal(b) => Some(b),
-            Self::Cpu(_) => None,
-        }
-    }
-}
-
-pub(super) fn compress_scales_zstd(raw: &[u8], level: i32) -> ScaleData {
-    let res = if level <= 3 {
-        ZSTD_COMP_3.with(|c| c.borrow_mut().compress(raw))
-    } else {
-        ZSTD_COMP_12.with(|c| c.borrow_mut().compress(raw))
-    };
-    match res {
-        Ok(compressed) if compressed.len() < raw.len() => ScaleData::Zstd(compressed),
-        _ => ScaleData::Raw(raw.to_vec()),
-    }
-}
-
-pub(super) fn decompress_scales_zstd(frame: &[u8], dst: &mut [u8]) {
-    let decoded = ZSTD_DECOMP.with(|d| {
-        d.borrow_mut()
-            .decompress_to_buffer(frame, dst)
-            .expect("zstd scale decompression failed")
-    });
-    debug_assert_eq!(decoded, dst.len());
 }
 
 /// Decompress `frame` into `dst` using a thread-local zstd decompressor.

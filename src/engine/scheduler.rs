@@ -29,7 +29,7 @@ use crate::model::{EmbeddingOverrides, NemoChonkModel, VerifyOutput};
 use crate::output::TokenOutputParser;
 use crate::prompt::{build_chat_prompt, build_completion_prompt, RawPart};
 use crate::sampler::{Sampler, SamplerConfig};
-use crate::state::{GdpLayerState, HiStatePrefixCache, MetalBatchDecodeScratch, ModelState};
+use crate::state::{HiStatePrefixCache, MetalBatchDecodeScratch, ModelState};
 use crate::tokenizer::{
     ChatMessage, ContentPart, FormattedPrompt, TekkenTokenizer, TOK_BOS, TOK_EOS,
 };
@@ -42,8 +42,8 @@ use super::generate::{
 };
 use super::{
     is_retryable_batch_scratch_error, FinishReason, GenerateEvent, GenerateRequest,
-    GenerateStartInfo, GenerateStats, PromptInput, MAX_CPU_PREFILL_CHUNK, MAX_METAL_PREFILL_CHUNK,
-    MAX_MTP_DEPTH, MIN_PREFILL_CHUNK,
+    GenerateStartInfo, GenerateStats, PromptInput, MAX_METAL_PREFILL_CHUNK, MAX_MTP_DEPTH,
+    MIN_PREFILL_CHUNK,
 };
 
 /// Default prefill chunk size when decoding peers are concurrently active (matches `HiState v3`
@@ -156,7 +156,6 @@ struct MtpAdaptiveState {
     depth_obs: [u32; 4],
     steps_since_k1: usize,
     verify_h: Vec<Vec<f32>>,
-    gdp_snaps: Vec<Vec<GdpLayerState>>,
     /// True only while this session's `mtp_dsa` KV cache is strictly synchronized with `state.pos`.
     synced: bool,
     steps: u64,
@@ -175,7 +174,6 @@ impl MtpAdaptiveState {
             depth_obs: [0; 4],
             steps_since_k1: 0,
             verify_h: Vec::with_capacity(4),
-            gdp_snaps: Vec::new(),
             synced,
             steps: 0,
             drafted: 0,
@@ -241,7 +239,6 @@ struct ActiveSession {
 /// and `MemoryManager`-gated admission across concurrent production sessions.
 pub(super) struct ConcurrentScheduler {
     max_sessions: usize,
-    use_metal: bool,
     concurrent_prefill_chunk: usize,
     primary_state: Option<ModelState>,
     batch_scratch: Option<MetalBatchDecodeScratch>,
@@ -257,7 +254,6 @@ impl ConcurrentScheduler {
     pub(super) fn new(
         primary_state: ModelState,
         max_sessions: usize,
-        use_metal: bool,
         active_counter: Arc<AtomicUsize>,
         queued_counter: Arc<AtomicUsize>,
     ) -> Self {
@@ -268,7 +264,6 @@ impl ConcurrentScheduler {
             .unwrap_or(CONCURRENT_PREFILL_CHUNK);
         Self {
             max_sessions: max_sessions.max(1),
-            use_metal,
             concurrent_prefill_chunk,
             primary_state: Some(primary_state),
             batch_scratch: None,
@@ -453,7 +448,7 @@ impl ConcurrentScheduler {
                     model.n_gdp,
                     model.n_dsa,
                 );
-                let scratch_est = if self.use_metal && self.batch_scratch.is_none() {
+                let scratch_est = if self.batch_scratch.is_none() {
                     // Conservative upper bound for lazy MetalBatchDecodeScratch (max_batch <= 16).
                     48 * 1024 * 1024
                 } else {
@@ -660,7 +655,6 @@ impl ConcurrentScheduler {
                     system.as_deref(),
                     tools_json.as_deref(),
                     messages,
-                    self.use_metal,
                     req.log_vision,
                 ),
                 PromptInput::Completion {
@@ -674,7 +668,6 @@ impl ConcurrentScheduler {
                     prompt,
                     suffix.as_deref(),
                     images,
-                    self.use_metal,
                     req.log_vision,
                 ),
                 PromptInput::InteractiveTurn { .. } => Err(anyhow::anyhow!(
@@ -746,11 +739,7 @@ impl ConcurrentScheduler {
         let rem_prefix_len = formatted.token_ids.len().saturating_sub(1 + skipped);
         let chunk_env = std::env::var("MIST_PREFILL_CHUNK").ok();
         let align_radix = chunk_env.is_none() && use_prefix_cache && prefix_cache.has_disk_cache();
-        let mut chunk_max = if model.metal_enabled {
-            MAX_METAL_PREFILL_CHUNK
-        } else {
-            MAX_CPU_PREFILL_CHUNK
-        };
+        let mut chunk_max = MAX_METAL_PREFILL_CHUNK;
         if let Some(v) = chunk_env.as_deref().and_then(|v| v.parse::<usize>().ok()) {
             chunk_max = v.clamp(MIN_PREFILL_CHUNK, 16_384);
         }
@@ -805,7 +794,7 @@ impl ConcurrentScheduler {
             skipped + 1
         };
 
-        let chunk_sz = if model.metal_enabled && rem_prefix_len >= 4 {
+        let chunk_sz = if rem_prefix_len >= 4 {
             let n_chunks = rem_prefix_len.div_ceil(chunk_max.max(1)).max(1);
             let bal = rem_prefix_len.div_ceil(n_chunks).max(1);
             if align_radix && bal >= pt {
@@ -991,7 +980,6 @@ impl ConcurrentScheduler {
                         } else {
                             None
                         },
-                        None,
                     ) {
                         Ok(_) => break,
                         Err(e)
@@ -1241,7 +1229,6 @@ impl ConcurrentScheduler {
                         Some(&gate),
                         &model.tok_embeddings,
                         &model.output,
-                        model.screened_lm.as_ref(),
                         &mut sess.state,
                         &mut sess.sampler,
                     )?;
@@ -1270,12 +1257,11 @@ impl ConcurrentScheduler {
                         verify_batch.push(dec.next_token);
                         verify_batch.extend_from_slice(&drafts);
                         sess.mtp.verify_h.clear();
-                        let (verify_out, used_gpu_snaps) = model.verify_draft_batch(
+                        let verify_out = model.verify_draft_batch(
                             &verify_batch,
                             &mut sess.state,
                             sess.sampler.is_greedy(),
                             &mut sess.mtp.verify_h,
-                            &mut sess.mtp.gdp_snaps,
                         )?;
                         let step_vf = t_vf.elapsed();
 
@@ -1331,12 +1317,12 @@ impl ConcurrentScheduler {
                         let t_rb = Instant::now();
                         if accepted < draft_k {
                             #[cfg(target_os = "macos")]
-                            let gpu_ok =
-                                used_gpu_snaps && sess.state.restore_gdp_from_metal_snap(accepted);
-                            #[cfg(not(target_os = "macos"))]
-                            let gpu_ok = false;
-                            if !gpu_ok {
-                                sess.state.restore_gdp_only(&sess.mtp.gdp_snaps[accepted]);
+                            {
+                                let restored = sess.state.restore_gdp_from_metal_snap(accepted);
+                                debug_assert!(
+                                    restored,
+                                    "Metal GDP verify snapshots must be present"
+                                );
                             }
                             let mut new_lens = memory::try_vec_with_capacity(
                                 base_dsa_lens.len(),
@@ -1532,7 +1518,7 @@ impl ConcurrentScheduler {
 
         // 2. Run unified batched Metal forward pass for all remaining `live_indices`!
         if !live_indices.is_empty() {
-            if live_indices.len() >= 2 && self.use_metal && self.batch_scratch.is_none() {
+            if live_indices.len() >= 2 && self.batch_scratch.is_none() {
                 match MetalBatchDecodeScratch::new(&model.params, self.max_sessions) {
                     Ok(sc) => self.batch_scratch = Some(sc),
                     Err(err) => {
