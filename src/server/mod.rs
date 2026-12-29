@@ -138,6 +138,16 @@ fn build_router_with_shutdown(
         .with_state(state)
 }
 
+fn format_listening_log(addr: SocketAddr, info: &ModelInfo) -> String {
+    format!(
+        "[{} v{}] HTTP server listening on http://{addr} (model={}, backend={})",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        info.id,
+        info.backend
+    )
+}
+
 /// Bind and serve the HTTP API until `SIGINT` / `SIGTERM`.
 pub async fn serve(engine: EngineHandle, cfg: ServerConfig) -> Result<()> {
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
@@ -149,10 +159,7 @@ pub async fn serve(engine: EngineHandle, cfg: ServerConfig) -> Result<()> {
         .await
         .with_context(|| format!("failed to bind HTTP server on {addr}"))?;
 
-    eprintln!(
-        "[mist] HTTP server listening on http://{addr} (model={}, backend={})",
-        info.id, info.backend
-    );
+    eprintln!("{}", format_listening_log(addr, &info));
     eprintln!(
         "[mist] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/messages, POST /v1/messages/count_tokens"
     );

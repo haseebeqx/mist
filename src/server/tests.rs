@@ -1192,3 +1192,21 @@ async fn shutdown_cancels_active_anthropic_streaming_and_non_streaming() {
     assert_eq!(v2["error"]["type"], "overloaded_error");
     assert!(backend2.is_receiver_closed());
 }
+
+#[test]
+fn listening_log_includes_tool_name_and_version() {
+    let backend = MockBackend::new();
+    let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let line = format_listening_log(addr, backend.model_info());
+    let expected_prefix = format!(
+        "[{} v{}] HTTP server listening on http://127.0.0.1:8080 ",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+    );
+    assert!(
+        line.starts_with(&expected_prefix),
+        "unexpected listening log: {line}"
+    );
+    assert!(line.contains("model=mistralai/NemoChonk-Nano-95B-A7B-Preview"));
+    assert!(line.contains("backend=metal3(Mock)"));
+}
