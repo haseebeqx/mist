@@ -27,6 +27,78 @@ use super::{
     WorkerCommand, FR_SPEC_VOCAB,
 };
 
+fn warn_red(msg: &str) {
+    use std::io::IsTerminal;
+    let use_color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    if use_color {
+        eprintln!("\x1b[1;31m{msg}\x1b[0m");
+    } else {
+        eprintln!("{msg}");
+    }
+}
+
+fn expand_user_path(p: &std::path::Path) -> std::path::PathBuf {
+    let Some(s) = p.to_str() else {
+        return p.to_path_buf();
+    };
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+fn emit_missing_component_warnings(
+    store: &WeightSource,
+    has_mtp: bool,
+    disable_mtp: bool,
+    has_vision: bool,
+) {
+    if let Some(gguf) = store.gguf() {
+        let repo = gguf.suggested_hf_repo();
+        let dl_dir = gguf
+            .sidecar_download_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<MODEL_DIR>".to_string());
+        if !has_mtp && !disable_mtp {
+            let hint = match repo.as_deref() {
+                Some(r) => format!(
+                    "       Download the MTP sidecar GGUF (or pass --mtp-model <PATH>):\n         hf download {r} --include \"mtp/*\" --include \"mtp-*.gguf\" --local-dir \"{dl_dir}\""
+                ),
+                None => "       Download the sidecar mtp-*.gguf next to your model or pass --mtp-model <PATH>."
+                    .to_string(),
+            };
+            warn_red(&format!(
+                "[mist] WARNING: MTP weights not found — speculative decoding (MTP-3) is disabled (~25-30% slower decode).\n{hint}"
+            ));
+        }
+        if !has_vision {
+            let hint = match repo.as_deref() {
+                Some(r) => format!(
+                    "       Download the mmproj sidecar GGUF (or pass --mmproj <PATH>):\n         hf download {r} --include \"mmproj-BF16.gguf\" --local-dir \"{dl_dir}\""
+                ),
+                None => "       Download the sidecar mmproj-*.gguf next to your model or pass --mmproj <PATH>."
+                    .to_string(),
+            };
+            warn_red(&format!(
+                "[mist] WARNING: Vision weights (mmproj) not found — image inputs are disabled.\n{hint}"
+            ));
+        }
+    } else {
+        if !has_mtp && !disable_mtp {
+            warn_red(
+                "[mist] WARNING: MTP weights not found in checkpoint — speculative decoding (MTP-3) is disabled. Download the full checkpoint to enable MTP-3.",
+            );
+        }
+        if !has_vision {
+            warn_red(
+                "[mist] WARNING: Vision weights not found in checkpoint — image inputs are disabled. Download the full multimodal checkpoint to enable vision.",
+            );
+        }
+    }
+}
+
 pub(super) fn run_engine_worker(
     cfg: EngineConfig,
     ready_tx: std_mpsc::SyncSender<Result<EngineReady>>,
@@ -48,7 +120,14 @@ pub(super) fn run_engine_worker(
         }
 
         let t_load = Instant::now();
-        let store = WeightSource::open(&model_dir, LoadMode::RamFNoCache)?;
+        let mmproj_path = cfg.mmproj_path.as_deref().map(expand_user_path);
+        let mtp_path = cfg.mtp_path.as_deref().map(expand_user_path);
+        let store = WeightSource::open_with_sidecars(
+            &model_dir,
+            LoadMode::RamFNoCache,
+            mmproj_path.as_deref(),
+            mtp_path.as_deref(),
+        )?;
         if let Some(gguf) = store.gguf() {
             let qtrunk = gguf.quantized_trunk_dtypes();
             if qtrunk.is_empty() {
@@ -60,6 +139,12 @@ pub(super) fn run_engine_worker(
                     "[mist] GGUF checkpoint: native bit-exact MXFP4 experts; quantized trunk tensors ({}) expanded to BF16 at load time",
                     qtrunk.join(", ")
                 );
+            }
+            if let Some(p) = gguf.mtp_sidecar_path() {
+                eprintln!("[mist] GGUF sidecar MTP loaded: {}", p.display());
+            }
+            if let Some(p) = gguf.vision_sidecar_path() {
+                eprintln!("[mist] GGUF sidecar vision loaded: {}", p.display());
             }
         }
         let params = MistralParams::from_source(&store, &model_dir)?;
@@ -99,6 +184,12 @@ pub(super) fn run_engine_worker(
         let has_mtp = store.has_tensor("mtp_linear.weight");
         let force_mtp = std::env::var("MIST_FORCE_MTP").as_deref() == Ok("1");
         let disable_mtp = std::env::var("MIST_NO_MTP").as_deref() == Ok("1");
+        emit_missing_component_warnings(
+            &store,
+            has_mtp,
+            disable_mtp,
+            params.vision_encoder.is_some(),
+        );
         let mut use_speculative = has_mtp && !disable_mtp;
 
         let mut base_trunk_bytes_est =

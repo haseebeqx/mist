@@ -18,7 +18,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 
 use crate::config::{
     ConvertedConfig, DsaConfig, GdpConfig, GdpDecayConfig, MistralParams, MoeConfig, MtpConfig,
-    ResidualConfig, RetentionConfig, WideResidualConfig,
+    ResidualConfig, RetentionConfig, VisionEncoderConfig, WideResidualConfig,
 };
 use crate::memory;
 
@@ -191,8 +191,14 @@ pub struct GgufStore {
     layer_to_block: HashMap<usize, usize>,
     /// Whether fused block `bid` is a GDP recurrent mixer (needs `_reorder_updates` inverse).
     block_is_gdp: Vec<bool>,
-    /// Fused block index holding the MTP layer (`nextn`), if present in the GGUF.
+    /// Fused block index holding the MTP layer (`nextn`), if present in the GGUF or MTP sidecar.
     mtp_block_id: Option<usize>,
+    /// Extracted Pixtral vision configuration from an attached `mmproj-*.gguf` sidecar, if present.
+    vision_config: Option<VisionEncoderConfig>,
+    /// Path of the attached `mmproj-*.gguf` vision sidecar, if any.
+    vision_sidecar_path: Option<PathBuf>,
+    /// Path of the attached `mtp-*.gguf` MTP sidecar, if any.
+    mtp_sidecar_path: Option<PathBuf>,
     /// GDP parameters cached for un-reordering `(r, h, d) -> (h, r, d)` on load.
     gdp_heads: usize,
     gdp_householder: usize,
@@ -324,7 +330,12 @@ fn skip_gguf_value<R: Read + Seek>(r: &mut R, vtype: u32, depth: usize) -> Resul
     }
 }
 
-fn read_gguf_value<R: Read + Seek>(r: &mut R, key: &str, vtype: u32) -> Result<GgufValue> {
+fn read_gguf_value<R: Read + Seek>(
+    r: &mut R,
+    key: &str,
+    vtype: u32,
+    keep_tokenizer_arrays: bool,
+) -> Result<GgufValue> {
     Ok(match vtype {
         0 => GgufValue::U8(read_u8(r)?),
         1 => GgufValue::I8(read_i8(r)?),
@@ -345,8 +356,8 @@ fn read_gguf_value<R: Read + Seek>(r: &mut R, key: &str, vtype: u32) -> Result<G
                 raw_count <= MAX_GGUF_ARRAY_COUNT,
                 "GGUF metadata array '{key}' length too large: {raw_count}"
             );
-            let keep_array = key == "tokenizer.ggml.tokens"
-                || key == "tokenizer.ggml.token_type"
+            let keep_array = (keep_tokenizer_arrays
+                && (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.token_type"))
                 || key.ends_with(".attention.head_count")
                 || key.ends_with(".attention.head_count_kv")
                 || key.ends_with(".feed_forward_length")
@@ -388,12 +399,111 @@ fn read_gguf_value<R: Read + Seek>(r: &mut R, key: &str, vtype: u32) -> Result<G
     })
 }
 
-fn is_auxiliary_gguf_name(name: &str) -> bool {
+fn is_mmproj_gguf_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("mmproj")
-        || lower.contains("-mmproj")
-        || lower.starts_with("mtp-")
-        || lower.starts_with("mtp_")
+    lower.starts_with("mmproj") || lower.contains("-mmproj")
+}
+
+fn is_mtp_gguf_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("mtp-") || lower.starts_with("mtp_")
+}
+
+fn is_auxiliary_gguf_name(name: &str) -> bool {
+    is_mmproj_gguf_name(name) || is_mtp_gguf_name(name)
+}
+
+fn mmproj_name_rank(path: &Path) -> (u8, String) {
+    let lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tier = if lower.contains("bf16") {
+        0
+    } else if lower.contains("f16") {
+        1
+    } else if lower.contains("f32") {
+        2
+    } else if lower.contains("q8_0") || lower.contains("q8") {
+        3
+    } else {
+        4
+    };
+    (tier, path.to_string_lossy().into_owned())
+}
+
+fn mtp_name_rank(path: &Path) -> (u8, String) {
+    let lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tier = if lower.contains("bf16") {
+        0
+    } else if lower.contains("mxfp4") {
+        1
+    } else if lower.contains("f16") {
+        2
+    } else if lower.contains("q8_0") || lower.contains("q8") {
+        3
+    } else {
+        4
+    };
+    (tier, path.to_string_lossy().into_owned())
+}
+
+fn collect_ggufs_in_dir(dir: &Path, pred: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                && p.file_name().and_then(|s| s.to_str()).is_some_and(&pred)
+        })
+        .collect()
+}
+
+/// Discover candidate auxiliary sidecar GGUFs (`mmproj` or `mtp`) near `primary_path`.
+/// Searches the main shard's directory (and its `mtp/` subdir) first, then its parent repo
+/// root (and `<parent>/mtp/`, matching Unsloth's `UD-Q4_K_XL/` + root `mmproj`/`mtp/` layout).
+/// Within each search tier, higher-precision / lossless variants are ranked first.
+fn discover_sidecar_candidates(
+    primary_path: &Path,
+    pred: impl Fn(&str) -> bool,
+    rank: impl Fn(&Path) -> (u8, String),
+) -> Vec<PathBuf> {
+    let Some(shard_dir) = primary_path.parent() else {
+        return Vec::new();
+    };
+    let mut tiers: Vec<Vec<PathBuf>> = Vec::with_capacity(2);
+    tiers.push(vec![shard_dir.to_path_buf(), shard_dir.join("mtp")]);
+    if let Some(parent_dir) = shard_dir.parent() {
+        if parent_dir != shard_dir && !parent_dir.as_os_str().is_empty() {
+            tiers.push(vec![parent_dir.to_path_buf(), parent_dir.join("mtp")]);
+        }
+    }
+
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut out = Vec::new();
+    for dirs in tiers {
+        let mut tier_found = Vec::new();
+        for d in dirs {
+            for p in collect_ggufs_in_dir(&d, &pred) {
+                if seen.insert(p.clone()) {
+                    tier_found.push(p);
+                }
+            }
+        }
+        tier_found.sort_by_key(|p| rank(p));
+        out.extend(tier_found);
+    }
+    out
 }
 
 fn dir_main_ggufs(dir: &Path) -> Vec<PathBuf> {
@@ -603,8 +713,179 @@ fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
     }
 }
 
+struct ParsedGgufShard {
+    file: File,
+    file_len: u64,
+    file_name: String,
+    metadata: HashMap<String, GgufValue>,
+    tensors: HashMap<String, GgufTensor>,
+}
+
+fn parse_gguf_shard_file(
+    sp: &Path,
+    shard_idx: usize,
+    keep_tokenizer_arrays: bool,
+    fingerprint: Option<(&mut u64, &mut [u8])>,
+) -> Result<ParsedGgufShard> {
+    let mut file =
+        File::open(sp).with_context(|| format!("failed to open GGUF file {}", sp.display()))?;
+    let file_len = file.metadata()?.len();
+
+    if let Some((fp, sample_buf)) = fingerprint {
+        // Hash head + middle + tail spot samples before enabling F_NOCACHE.
+        fnv1a_update(fp, &(shard_idx as u64).to_le_bytes());
+        fnv1a_update(fp, &file_len.to_le_bytes());
+        feed_shard_spot_samples(&mut file, file_len, sample_buf, |chunk| {
+            fnv1a_update(fp, chunk);
+        })?;
+        file.seek(SeekFrom::Start(0))?;
+    }
+
+    let mut reader = BufReader::with_capacity(256 * 1024, &file);
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic)?;
+    ensure!(
+        &magic == GGUF_MAGIC,
+        "'{}' is not a valid GGUF file (bad magic)",
+        sp.display()
+    );
+    let version = read_u32(&mut reader)?;
+    ensure!(
+        version == 2 || version == 3,
+        "unsupported GGUF version {version} in '{}'",
+        sp.display()
+    );
+    let raw_tensor_count = read_u64(&mut reader)?;
+    let raw_kv_count = read_u64(&mut reader)?;
+    ensure!(
+        raw_tensor_count <= MAX_GGUF_TENSOR_COUNT,
+        "GGUF tensor count too large ({raw_tensor_count}) in '{}'",
+        sp.display()
+    );
+    ensure!(
+        raw_kv_count <= MAX_GGUF_KV_COUNT,
+        "GGUF metadata KV count too large ({raw_kv_count}) in '{}'",
+        sp.display()
+    );
+    let tensor_count = raw_tensor_count as usize;
+    let kv_count = raw_kv_count as usize;
+
+    let mut alignment = GGUF_DEFAULT_ALIGNMENT;
+    let mut metadata: HashMap<String, GgufValue> = HashMap::new();
+    for _ in 0..kv_count {
+        let key = read_gguf_string(&mut reader)?;
+        let vtype = read_u32(&mut reader)?;
+        let val = read_gguf_value(&mut reader, &key, vtype, keep_tokenizer_arrays)?;
+        if key == "general.alignment" {
+            if let Some(a) = val.as_usize() {
+                alignment = (a as u64).max(1);
+            }
+        }
+        metadata.insert(key, val);
+    }
+
+    let mut raw_tensors: Vec<(String, Vec<usize>, GgmlType, u64)> =
+        memory::try_vec_with_capacity(tensor_count, "GGUF tensor table")?;
+    for _ in 0..tensor_count {
+        let name = read_gguf_string(&mut reader)?;
+        let n_dims = read_u32(&mut reader)? as usize;
+        ensure!(
+            n_dims <= 8,
+            "invalid GGUF tensor rank {n_dims} for '{name}'"
+        );
+        let mut ne = Vec::with_capacity(n_dims);
+        for _ in 0..n_dims {
+            let dim = usize::try_from(read_u64(&mut reader)?)
+                .map_err(|_| anyhow!("GGUF tensor '{name}' dimension overflow"))?;
+            ne.push(dim);
+        }
+        let ty = GgmlType::from_u32(read_u32(&mut reader)?)
+            .with_context(|| format!("tensor '{name}' in {}", sp.display()))?;
+        let rel_offset = read_u64(&mut reader)?;
+        raw_tensors.push((name, ne, ty, rel_offset));
+    }
+
+    let pos = reader.stream_position()?;
+    let data_base = pos
+        .div_ceil(alignment)
+        .checked_mul(alignment)
+        .ok_or_else(|| anyhow!("GGUF data section offset overflow in {}", sp.display()))?;
+    ensure!(
+        data_base <= file_len,
+        "GGUF data section out of bounds in {}",
+        sp.display()
+    );
+
+    let mut tensors: HashMap<String, GgufTensor> = HashMap::with_capacity(tensor_count);
+    for (name, ne, ggml_type, rel_offset) in raw_tensors {
+        let cols = *ne.first().unwrap_or(&1);
+        let row_bytes = ggml_type.row_bytes(cols)?;
+        let mut outer = 1usize;
+        for &d in ne.iter().skip(1) {
+            outer = outer
+                .checked_mul(d)
+                .ok_or_else(|| anyhow!("GGUF tensor '{name}' shape overflow"))?;
+        }
+        let byte_len = row_bytes
+            .checked_mul(outer)
+            .ok_or_else(|| anyhow!("GGUF tensor '{name}' byte length overflow"))?;
+        let offset = data_base
+            .checked_add(rel_offset)
+            .ok_or_else(|| anyhow!("GGUF tensor '{name}' offset overflow"))?;
+        let end = offset
+            .checked_add(byte_len as u64)
+            .ok_or_else(|| anyhow!("GGUF tensor '{name}' end offset overflow"))?;
+        ensure!(
+            end <= file_len,
+            "GGUF tensor '{name}' exceeds file size in {}",
+            sp.display()
+        );
+        // Strip GGML's trailing unit padding dims (e.g. `llama-gguf-split` writing
+        // `n_dims = 4` with `[ne0, ne1, ne2, 1]` / `[ne0, ne1, 1, 1]`) before reversing
+        // column-major `ne` into row-major `shape`, matching `ggml_n_dims()`.
+        let mut shape = ne;
+        while shape.len() > 1 && shape.last() == Some(&1) {
+            shape.pop();
+        }
+        shape.reverse(); // GGUF column-major -> row-major
+        tensors.insert(
+            name,
+            GgufTensor {
+                shard_idx,
+                shape,
+                ggml_type,
+                offset,
+                byte_len,
+            },
+        );
+    }
+
+    drop(reader);
+    let _ = enable_nocache(&file);
+    let file_name = sp
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model.gguf")
+        .to_string();
+    Ok(ParsedGgufShard {
+        file,
+        file_len,
+        file_name,
+        metadata,
+        tensors,
+    })
+}
+
 impl GgufStore {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_sidecars(path, None, None)
+    }
+
+    pub fn open_with_sidecars(
+        path: &Path,
+        mmproj_override: Option<&Path>,
+        mtp_override: Option<&Path>,
+    ) -> Result<Self> {
         let shard_paths = discover_gguf_shards(path)?;
         let primary_path = shard_paths[0].clone();
 
@@ -617,147 +898,21 @@ impl GgufStore {
         let mut sample_buf = vec![0u8; SPOT_FP_SAMPLE_BYTES];
 
         for (shard_idx, sp) in shard_paths.iter().enumerate() {
-            let mut file = File::open(sp)
-                .with_context(|| format!("failed to open GGUF file {}", sp.display()))?;
-            let file_len = file.metadata()?.len();
-
-            // Hash head + middle + tail spot samples before enabling F_NOCACHE.
-            fnv1a_update(&mut content_fingerprint, &(shard_idx as u64).to_le_bytes());
-            fnv1a_update(&mut content_fingerprint, &file_len.to_le_bytes());
-            feed_shard_spot_samples(&mut file, file_len, &mut sample_buf, |chunk| {
-                fnv1a_update(&mut content_fingerprint, chunk);
-            })?;
-            file.seek(SeekFrom::Start(0))?;
-
-            let mut reader = BufReader::with_capacity(256 * 1024, &file);
-            let mut magic = [0u8; 4];
-            reader.read_exact(&mut magic)?;
-            ensure!(
-                &magic == GGUF_MAGIC,
-                "'{}' is not a valid GGUF file (bad magic)",
-                sp.display()
-            );
-            let version = read_u32(&mut reader)?;
-            ensure!(
-                version == 2 || version == 3,
-                "unsupported GGUF version {version} in '{}'",
-                sp.display()
-            );
-            let raw_tensor_count = read_u64(&mut reader)?;
-            let raw_kv_count = read_u64(&mut reader)?;
-            ensure!(
-                raw_tensor_count <= MAX_GGUF_TENSOR_COUNT,
-                "GGUF tensor count too large ({raw_tensor_count}) in '{}'",
-                sp.display()
-            );
-            ensure!(
-                raw_kv_count <= MAX_GGUF_KV_COUNT,
-                "GGUF metadata KV count too large ({raw_kv_count}) in '{}'",
-                sp.display()
-            );
-            let tensor_count = raw_tensor_count as usize;
-            let kv_count = raw_kv_count as usize;
-
-            let mut alignment = GGUF_DEFAULT_ALIGNMENT;
-            for _ in 0..kv_count {
-                let key = read_gguf_string(&mut reader)?;
-                let vtype = read_u32(&mut reader)?;
-                let val = read_gguf_value(&mut reader, &key, vtype)?;
-                if key == "general.alignment" {
-                    if let Some(a) = val.as_usize() {
-                        alignment = (a as u64).max(1);
-                    }
-                }
-                if shard_idx == 0 || !metadata.contains_key(&key) {
-                    metadata.insert(key, val);
+            let parsed = parse_gguf_shard_file(
+                sp,
+                shard_idx,
+                true,
+                Some((&mut content_fingerprint, &mut sample_buf)),
+            )?;
+            for (k, v) in parsed.metadata {
+                if shard_idx == 0 || !metadata.contains_key(&k) {
+                    metadata.insert(k, v);
                 }
             }
-
-            let mut raw_tensors: Vec<(String, Vec<usize>, GgmlType, u64)> =
-                memory::try_vec_with_capacity(tensor_count, "GGUF tensor table")?;
-            for _ in 0..tensor_count {
-                let name = read_gguf_string(&mut reader)?;
-                let n_dims = read_u32(&mut reader)? as usize;
-                ensure!(
-                    n_dims <= 8,
-                    "invalid GGUF tensor rank {n_dims} for '{name}'"
-                );
-                let mut ne = Vec::with_capacity(n_dims);
-                for _ in 0..n_dims {
-                    let dim = usize::try_from(read_u64(&mut reader)?)
-                        .map_err(|_| anyhow!("GGUF tensor '{name}' dimension overflow"))?;
-                    ne.push(dim);
-                }
-                let ty = GgmlType::from_u32(read_u32(&mut reader)?)
-                    .with_context(|| format!("tensor '{name}' in {}", sp.display()))?;
-                let rel_offset = read_u64(&mut reader)?;
-                raw_tensors.push((name, ne, ty, rel_offset));
-            }
-
-            let pos = reader.stream_position()?;
-            let data_base = pos
-                .div_ceil(alignment)
-                .checked_mul(alignment)
-                .ok_or_else(|| anyhow!("GGUF data section offset overflow in {}", sp.display()))?;
-            ensure!(
-                data_base <= file_len,
-                "GGUF data section out of bounds in {}",
-                sp.display()
-            );
-
-            for (name, ne, ggml_type, rel_offset) in raw_tensors {
-                let cols = *ne.first().unwrap_or(&1);
-                let row_bytes = ggml_type.row_bytes(cols)?;
-                let mut outer = 1usize;
-                for &d in ne.iter().skip(1) {
-                    outer = outer
-                        .checked_mul(d)
-                        .ok_or_else(|| anyhow!("GGUF tensor '{name}' shape overflow"))?;
-                }
-                let byte_len = row_bytes
-                    .checked_mul(outer)
-                    .ok_or_else(|| anyhow!("GGUF tensor '{name}' byte length overflow"))?;
-                let offset = data_base
-                    .checked_add(rel_offset)
-                    .ok_or_else(|| anyhow!("GGUF tensor '{name}' offset overflow"))?;
-                let end = offset
-                    .checked_add(byte_len as u64)
-                    .ok_or_else(|| anyhow!("GGUF tensor '{name}' end offset overflow"))?;
-                ensure!(
-                    end <= file_len,
-                    "GGUF tensor '{name}' exceeds file size in {}",
-                    sp.display()
-                );
-                // Strip GGML's trailing unit padding dims (e.g. `llama-gguf-split` writing
-                // `n_dims = 4` with `[ne0, ne1, ne2, 1]` / `[ne0, ne1, 1, 1]`) before reversing
-                // column-major `ne` into row-major `shape`, matching `ggml_n_dims()`.
-                let mut shape = ne;
-                while shape.len() > 1 && shape.last() == Some(&1) {
-                    shape.pop();
-                }
-                shape.reverse(); // GGUF column-major -> row-major
-                tensors.insert(
-                    name,
-                    GgufTensor {
-                        shard_idx,
-                        shape,
-                        ggml_type,
-                        offset,
-                        byte_len,
-                    },
-                );
-            }
-
-            drop(reader);
-            let _ = enable_nocache(&file);
-            shard_names.push(
-                sp.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("model.gguf")
-                    .to_string(),
-            );
-            shard_lens.push(file_len);
-            shard_files.push(file);
+            tensors.extend(parsed.tensors);
+            shard_names.push(parsed.file_name);
+            shard_lens.push(parsed.file_len);
+            shard_files.push(parsed.file);
         }
 
         let mut store = Self {
@@ -771,12 +926,498 @@ impl GgufStore {
             layer_to_block: HashMap::new(),
             block_is_gdp: Vec::new(),
             mtp_block_id: None,
+            vision_config: None,
+            vision_sidecar_path: None,
+            mtp_sidecar_path: None,
             gdp_heads: 0,
             gdp_householder: 3,
         };
         store.build_nemochonk_index()?;
         store.validate_mxfp4_experts()?;
+        store.attach_sidecars(mmproj_override, mtp_override, &mut sample_buf)?;
         Ok(store)
+    }
+
+    fn attach_sidecars(
+        &mut self,
+        mmproj_override: Option<&Path>,
+        mtp_override: Option<&Path>,
+        sample_buf: &mut [u8],
+    ) -> Result<()> {
+        let base_params = self.extract_params()?;
+
+        // 1. MTP sidecar (`mtp-*.gguf`): attach when explicitly provided or when main GGUF does
+        //    not embed a native MXFP4 `nextn` layer.
+        if let Some(mtp_path) = mtp_override {
+            self.try_attach_mtp_sidecar(mtp_path, &base_params, sample_buf, true)
+                .with_context(|| {
+                    format!("failed to load MTP sidecar GGUF '{}'", mtp_path.display())
+                })?;
+        } else if self.mtp_block_id.is_none() {
+            let candidates =
+                discover_sidecar_candidates(&self.primary_path, is_mtp_gguf_name, mtp_name_rank);
+            for cand in candidates {
+                match self.try_attach_mtp_sidecar(&cand, &base_params, sample_buf, false) {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(_) => continue,
+                }
+            }
+        }
+
+        // 2. Vision sidecar (`mmproj-*.gguf`): attach when explicitly provided or auto-discovered.
+        if let Some(mmproj_path) = mmproj_override {
+            self.try_attach_vision_sidecar(mmproj_path, &base_params, true)
+                .with_context(|| {
+                    format!(
+                        "failed to load vision sidecar GGUF '{}'",
+                        mmproj_path.display()
+                    )
+                })?;
+        } else {
+            let candidates = discover_sidecar_candidates(
+                &self.primary_path,
+                is_mmproj_gguf_name,
+                mmproj_name_rank,
+            );
+            for cand in candidates {
+                match self.try_attach_vision_sidecar(&cand, &base_params, false) {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(_) => continue,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_attach_mtp_sidecar(
+        &mut self,
+        path: &Path,
+        base_params: &MistralParams,
+        sample_buf: &mut [u8],
+        explicit: bool,
+    ) -> Result<bool> {
+        let shard_idx = self.shard_files.len();
+        let mut sidecar_fp = self.content_fingerprint;
+        let parsed =
+            parse_gguf_shard_file(path, shard_idx, false, Some((&mut sidecar_fp, sample_buf)))?;
+
+        let arch = parsed
+            .metadata
+            .get("general.architecture")
+            .and_then(GgufValue::as_str)
+            .unwrap_or("");
+        if !arch.eq_ignore_ascii_case("nemochonk") {
+            if explicit {
+                bail!("MTP sidecar architecture '{arch}' != 'nemochonk'");
+            }
+            return Ok(false);
+        }
+        if let Some(dim) = parsed
+            .metadata
+            .get("nemochonk.embedding_length")
+            .and_then(GgufValue::as_usize)
+        {
+            if dim != base_params.dim {
+                if explicit {
+                    bail!(
+                        "MTP sidecar embedding_length ({dim}) != main model dim ({})",
+                        base_params.dim
+                    );
+                }
+                return Ok(false);
+            }
+        }
+        if let Some(ne) = parsed
+            .metadata
+            .get("nemochonk.expert_count")
+            .and_then(GgufValue::as_usize)
+        {
+            if ne != base_params.moe.num_experts {
+                if explicit {
+                    bail!(
+                        "MTP sidecar expert_count ({ne}) != main model expert_count ({})",
+                        base_params.moe.num_experts
+                    );
+                }
+                return Ok(false);
+            }
+        }
+        if let Some(lat) = parsed
+            .metadata
+            .get("nemochonk.moe_latent_size")
+            .and_then(GgufValue::as_usize)
+        {
+            if lat != base_params.moe.expert_latent_dim {
+                if explicit {
+                    bail!(
+                        "MTP sidecar moe_latent_size ({lat}) != main model expert_latent_dim ({})",
+                        base_params.moe.expert_latent_dim
+                    );
+                }
+                return Ok(false);
+            }
+        }
+
+        let trunk_blocks = self.block_is_gdp.len();
+        let expected_eh = format!("blk.{trunk_blocks}.nextn.eh_proj.weight");
+        let src_bid = if parsed.tensors.contains_key(&expected_eh) {
+            Some(trunk_blocks)
+        } else {
+            parsed.tensors.keys().find_map(|name| {
+                let rest = name.strip_prefix("blk.")?;
+                let (idx_s, tail) = rest.split_once('.')?;
+                if tail == "nextn.eh_proj.weight" {
+                    idx_s.parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(src_bid) = src_bid else {
+            if explicit {
+                bail!("MTP sidecar missing 'blk.<id>.nextn.eh_proj.weight'");
+            }
+            return Ok(false);
+        };
+
+        let up_name = format!("blk.{src_bid}.ffn_up_exps.weight");
+        let dn_name = format!("blk.{src_bid}.ffn_down_exps.weight");
+        let (Some(up), Some(dn)) = (parsed.tensors.get(&up_name), parsed.tensors.get(&dn_name))
+        else {
+            if explicit {
+                bail!("MTP sidecar missing routed expert tensors '{up_name}' / '{dn_name}'");
+            }
+            return Ok(false);
+        };
+        if up.ggml_type != GgmlType::MXFP4 || dn.ggml_type != GgmlType::MXFP4 {
+            if explicit {
+                bail!(
+                    "MTP sidecar routed experts use '{}'/'{}', expected native MXFP4",
+                    up.ggml_type.name(),
+                    dn.ggml_type.name()
+                );
+            }
+            return Ok(false);
+        }
+        let eh_name = format!("blk.{src_bid}.nextn.eh_proj.weight");
+        let eh = &parsed.tensors[&eh_name];
+        if !eh.shape_matches(&[base_params.dim, base_params.dim * 2]) {
+            if explicit {
+                bail!(
+                    "MTP sidecar '{eh_name}' shape {:?} != [{}, {}]",
+                    eh.shape,
+                    base_params.dim,
+                    base_params.dim * 2
+                );
+            }
+            return Ok(false);
+        }
+
+        // Attach only the MTP block's tensors (never overwrite main `token_embd` / `output`).
+        let src_prefix = format!("blk.{src_bid}.");
+        let dst_prefix = format!("blk.{trunk_blocks}.");
+        for (name, tensor) in parsed.tensors {
+            if let Some(rest) = name.strip_prefix(&src_prefix) {
+                self.tensors.insert(format!("{dst_prefix}{rest}"), tensor);
+            }
+        }
+        self.content_fingerprint = sidecar_fp;
+        self.shard_names.push(parsed.file_name);
+        self.shard_lens.push(parsed.file_len);
+        self.shard_files.push(parsed.file);
+        self.mtp_block_id = Some(trunk_blocks);
+        self.mtp_sidecar_path = Some(path.to_path_buf());
+        Ok(true)
+    }
+
+    fn lookup_special_token_id(&self, needle: &str, fallback: u32) -> u32 {
+        if let Some(GgufValue::StringArray(tokens)) = self.metadata.get("tokenizer.ggml.tokens") {
+            if let Some(idx) = tokens.iter().position(|t| t == needle) {
+                if let Ok(id) = u32::try_from(idx) {
+                    return id;
+                }
+            }
+        }
+        fallback
+    }
+
+    fn try_attach_vision_sidecar(
+        &mut self,
+        path: &Path,
+        base_params: &MistralParams,
+        explicit: bool,
+    ) -> Result<bool> {
+        let shard_idx = self.shard_files.len();
+        let parsed = parse_gguf_shard_file(path, shard_idx, false, None)?;
+
+        let arch = parsed
+            .metadata
+            .get("general.architecture")
+            .and_then(GgufValue::as_str)
+            .unwrap_or("");
+        if !arch.eq_ignore_ascii_case("clip") {
+            if explicit {
+                bail!("vision sidecar architecture '{arch}' != 'clip'");
+            }
+            return Ok(false);
+        }
+        let has_vis = parsed
+            .metadata
+            .get("clip.has_vision_encoder")
+            .and_then(GgufValue::as_bool)
+            .unwrap_or(true);
+        if !has_vis {
+            if explicit {
+                bail!("vision sidecar has clip.has_vision_encoder=false");
+            }
+            return Ok(false);
+        }
+        let proj_type = parsed
+            .metadata
+            .get("clip.projector_type")
+            .and_then(GgufValue::as_str)
+            .unwrap_or("");
+        if !proj_type.eq_ignore_ascii_case("pixtral") {
+            if explicit {
+                bail!("unsupported vision sidecar clip.projector_type '{proj_type}' (expected 'pixtral')");
+            }
+            return Ok(false);
+        }
+        let proj_dim = parsed
+            .metadata
+            .get("clip.vision.projection_dim")
+            .and_then(GgufValue::as_usize)
+            .unwrap_or(0);
+        if proj_dim != base_params.dim {
+            if explicit {
+                bail!(
+                    "vision sidecar clip.vision.projection_dim ({proj_dim}) != main model dim ({})",
+                    base_params.dim
+                );
+            }
+            return Ok(false);
+        }
+
+        let hidden_size = match parsed
+            .metadata
+            .get("clip.vision.embedding_length")
+            .and_then(GgufValue::as_usize)
+        {
+            Some(v) if v > 0 => v,
+            _ => {
+                if explicit {
+                    bail!("vision sidecar missing clip.vision.embedding_length");
+                }
+                return Ok(false);
+            }
+        };
+        let intermediate_size = match parsed
+            .metadata
+            .get("clip.vision.feed_forward_length")
+            .and_then(GgufValue::as_usize)
+        {
+            Some(v) if v > 0 => v,
+            _ => {
+                if explicit {
+                    bail!("vision sidecar missing clip.vision.feed_forward_length");
+                }
+                return Ok(false);
+            }
+        };
+        let num_hidden_layers = match parsed
+            .metadata
+            .get("clip.vision.block_count")
+            .and_then(GgufValue::as_usize)
+        {
+            Some(v) if v > 0 => v,
+            _ => {
+                if explicit {
+                    bail!("vision sidecar missing clip.vision.block_count");
+                }
+                return Ok(false);
+            }
+        };
+        let num_attention_heads = match parsed
+            .metadata
+            .get("clip.vision.attention.head_count")
+            .and_then(GgufValue::as_usize)
+        {
+            Some(v) if v > 0 => v,
+            _ => {
+                if explicit {
+                    bail!("vision sidecar missing clip.vision.attention.head_count");
+                }
+                return Ok(false);
+            }
+        };
+        let patch_size = match parsed
+            .metadata
+            .get("clip.vision.patch_size")
+            .and_then(GgufValue::as_usize)
+        {
+            Some(v) if v > 0 => v,
+            _ => {
+                if explicit {
+                    bail!("vision sidecar missing clip.vision.patch_size");
+                }
+                return Ok(false);
+            }
+        };
+        let image_size = parsed
+            .metadata
+            .get("clip.vision.image_size")
+            .and_then(GgufValue::as_usize)
+            .unwrap_or(1540);
+        let max_image_size = parsed
+            .metadata
+            .get("clip.vision.preproc_image_size")
+            .and_then(GgufValue::as_usize)
+            .unwrap_or(image_size);
+        let spatial_merge_size = parsed
+            .metadata
+            .get("clip.vision.spatial_merge_size")
+            .and_then(GgufValue::as_usize)
+            .unwrap_or(2);
+        let rope_theta = parsed
+            .metadata
+            .get("clip.rope.freq_base")
+            .and_then(GgufValue::as_f32)
+            .unwrap_or(10000.0);
+
+        let Some(patch_t) = parsed.tensors.get("v.patch_embd.weight") else {
+            if explicit {
+                bail!("vision sidecar missing 'v.patch_embd.weight'");
+            }
+            return Ok(false);
+        };
+        let num_channels = match patch_t.shape.as_slice() {
+            [d, ch, ph, pw] if *d == hidden_size && *ph == patch_size && *pw == patch_size => *ch,
+            _ => {
+                if explicit {
+                    bail!(
+                        "vision sidecar 'v.patch_embd.weight' shape {:?} != [{hidden_size}, 3, {patch_size}, {patch_size}]",
+                        patch_t.shape
+                    );
+                }
+                return Ok(false);
+            }
+        };
+
+        let has_required = parsed.tensors.contains_key("v.pre_ln.weight")
+            && parsed.tensors.contains_key("mm.patch_merger.weight")
+            && parsed.tensors.contains_key("v.blk.0.attn_q.weight")
+            && ((parsed.tensors.contains_key("mm.1.weight")
+                && parsed.tensors.contains_key("mm.2.weight"))
+                || (parsed.tensors.contains_key("mm.0.weight")
+                    && parsed.tensors.contains_key("mm.2.weight")));
+        if !has_required {
+            if explicit {
+                bail!("vision sidecar is missing required Pixtral vision/projector tensors");
+            }
+            return Ok(false);
+        }
+
+        let vision_cfg = VisionEncoderConfig {
+            image_token_id: self.lookup_special_token_id("[IMG]", 10),
+            image_break_token_id: self.lookup_special_token_id("[IMG_BREAK]", 12),
+            image_end_token_id: self.lookup_special_token_id("[IMG_END]", 13),
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            mm_projector_id: "patch_merge".to_string(),
+            spatial_merge_size,
+            hidden_size,
+            num_channels,
+            image_size,
+            max_image_size,
+            patch_size,
+            rope_theta,
+            add_pre_mm_projector_layer_norm: parsed.tensors.contains_key("mm.input_norm.weight"),
+            adapter_bias: false,
+            projector_gelu_tanh_approximate: true,
+        };
+
+        // Keep `mmproj` file handle in `shard_files` for on-demand reads without polluting
+        // `shard_names`/`content_fingerprint` (so adding mmproj never invalidates the 1-blob cache).
+        for (name, tensor) in parsed.tensors {
+            if name.starts_with("v.") || name.starts_with("mm.") {
+                self.tensors.insert(name, tensor);
+            }
+        }
+        self.shard_files.push(parsed.file);
+        self.vision_config = Some(vision_cfg);
+        self.vision_sidecar_path = Some(path.to_path_buf());
+        Ok(true)
+    }
+
+    pub fn vision_sidecar_path(&self) -> Option<&Path> {
+        self.vision_sidecar_path.as_deref()
+    }
+
+    pub fn mtp_sidecar_path(&self) -> Option<&Path> {
+        self.mtp_sidecar_path.as_deref()
+    }
+
+    /// Best-effort Hugging Face repository ID hint (e.g. `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`)
+    /// derived from either the HF cache path or GGUF metadata, for actionable download warnings.
+    pub fn suggested_hf_repo(&self) -> Option<String> {
+        // 1. Check HF Hub cache directory naming (`.../models--<org>--<repo>/snapshots/...`).
+        for comp in self.primary_path.components() {
+            let s = comp.as_os_str().to_str()?;
+            if let Some(rest) = s.strip_prefix("models--") {
+                if let Some((org, repo)) = rest.split_once("--") {
+                    if !org.is_empty() && !repo.is_empty() {
+                        return Some(format!("{org}/{repo}"));
+                    }
+                }
+            }
+        }
+        // 2. Infer from GGUF metadata (`general.quantized_by` / `general.repo_url` + `general.name`).
+        let name = self
+            .metadata
+            .get("general.name")
+            .and_then(GgufValue::as_str)?;
+        let org = self
+            .metadata
+            .get("general.repo_url")
+            .and_then(GgufValue::as_str)
+            .and_then(|u| u.trim_end_matches('/').rsplit('/').next())
+            .filter(|s| !s.is_empty() && *s != "huggingface.co")
+            .or_else(|| {
+                self.metadata
+                    .get("general.quantized_by")
+                    .and_then(GgufValue::as_str)
+                    .map(|q| {
+                        if q.eq_ignore_ascii_case("unsloth") {
+                            "unsloth"
+                        } else {
+                            q
+                        }
+                    })
+            })?;
+        let repo = if name.ends_with("-GGUF") {
+            name.to_string()
+        } else {
+            format!("{name}-GGUF")
+        };
+        Some(format!("{org}/{repo}"))
+    }
+
+    /// Directory where sidecar `mmproj`/`mtp` GGUFs should be placed for auto-discovery.
+    pub fn sidecar_download_dir(&self) -> Option<&Path> {
+        let shard_dir = self.primary_path.parent()?;
+        // Unsloth quant subdirectories (`.../UD-Q4_K_XL/*.gguf`) keep shared sidecars one level up.
+        let dir_name = shard_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if dir_name.starts_with("UD-") || dir_name.starts_with("IQ") || dir_name.starts_with("Q") {
+            if let Some(parent) = shard_dir.parent() {
+                if !parent.as_os_str().is_empty() {
+                    return Some(parent);
+                }
+            }
+        }
+        Some(shard_dir)
     }
 
     pub fn shard_count(&self) -> usize {
@@ -1127,15 +1768,19 @@ impl GgufStore {
             },
         };
 
-        let mtp = if n_nextn >= 1 && self.mtp_experts_are_mxfp4(trunk_blocks) {
-            let mtp_bid = trunk_blocks;
-            let shortcut_moe = self
-                .tensors
-                .contains_key(&format!("blk.{mtp_bid}.ffn_pre_exp_norm.weight"));
-            Some(MtpConfig {
-                depth: 3,
-                shortcut_moe,
-            })
+        let mtp_bid = self.mtp_block_id.or((n_nextn >= 1).then_some(trunk_blocks));
+        let mtp = if let Some(bid) = mtp_bid {
+            if self.mtp_experts_are_mxfp4(bid) {
+                let shortcut_moe = self
+                    .tensors
+                    .contains_key(&format!("blk.{bid}.ffn_pre_exp_norm.weight"));
+                Some(MtpConfig {
+                    depth: 3,
+                    shortcut_moe,
+                })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1160,7 +1805,7 @@ impl GgufStore {
             unemb_logits_in_fp32: true,
             gdp,
             residual,
-            vision_encoder: None,
+            vision_encoder: self.vision_config.clone(),
             mtp,
             converted: Some(ConvertedConfig {
                 pack_mxfp4_routed_experts: true,
@@ -1205,12 +1850,17 @@ impl GgufStore {
         true
     }
 
-    /// Return sorted unique quantized trunk dtypes (excluding `F32`/`F16`/`BF16`/`F64` and routed
-    /// MXFP4 experts) so startup can report transparently when trunk tensors are expanded to BF16.
+    /// Return sorted unique quantized trunk dtypes (excluding `F32`/`F16`/`BF16`/`F64`, routed
+    /// MXFP4 experts, and on-demand `mmproj` vision weights) so startup can report transparently
+    /// when trunk tensors are expanded to BF16.
     pub fn quantized_trunk_dtypes(&self) -> Vec<&'static str> {
         let mut set: BTreeSet<&'static str> = BTreeSet::new();
         for (name, t) in &self.tensors {
-            if name.ends_with("ffn_up_exps.weight") || name.ends_with("ffn_down_exps.weight") {
+            if name.ends_with("ffn_up_exps.weight")
+                || name.ends_with("ffn_down_exps.weight")
+                || name.starts_with("v.")
+                || name.starts_with("mm.")
+            {
                 continue;
             }
             if t.ggml_type.is_quantized_trunk() {
@@ -1299,7 +1949,43 @@ impl GgufStore {
                     .mtp_block_id
                     .map(|b| format!("blk.{b}.nextn.shared_head_norm.weight"));
             }
+            "vision_encoder.patch_conv.weight" => return Some("v.patch_embd.weight".to_string()),
+            "vision_encoder.ln_pre.weight" => return Some("v.pre_ln.weight".to_string()),
+            "pre_mm_projector_norm.weight" => return Some("mm.input_norm.weight".to_string()),
+            "patch_merger.merging_layer.weight" => {
+                return Some("mm.patch_merger.weight".to_string());
+            }
+            "vision_language_adapter.w_in.weight" => {
+                if self.tensors.contains_key("mm.1.weight") {
+                    return Some("mm.1.weight".to_string());
+                }
+                return Some("mm.0.weight".to_string());
+            }
+            "vision_language_adapter.w_out.weight" => {
+                if self.tensors.contains_key("mm.2.weight") {
+                    return Some("mm.2.weight".to_string());
+                }
+                return Some("mm.1.weight".to_string());
+            }
             _ => {}
+        }
+
+        if let Some(after) = name.strip_prefix("vision_encoder.transformer.layers.") {
+            let (idx_str, rest) = after.split_once('.')?;
+            let layer_idx: usize = idx_str.parse().ok()?;
+            let suffix = match rest {
+                "attention_norm.weight" => "ln1.weight",
+                "attention.wq.weight" => "attn_q.weight",
+                "attention.wk.weight" => "attn_k.weight",
+                "attention.wv.weight" => "attn_v.weight",
+                "attention.wo.weight" => "attn_out.weight",
+                "ffn_norm.weight" => "ln2.weight",
+                "feed_forward.w1.weight" => "ffn_gate.weight",
+                "feed_forward.w2.weight" => "ffn_down.weight",
+                "feed_forward.w3.weight" => "ffn_up.weight",
+                _ => return None,
+            };
+            return Some(format!("v.blk.{layer_idx}.{suffix}"));
         }
 
         let (bid, rest) = if let Some(after) = name.strip_prefix("layers.") {
@@ -1493,11 +2179,30 @@ impl GgufStore {
 
     /// Load any 2D GGUF tensor mapped from `mistral_name`, dequantizing row-by-row to `BF16` bytes.
     pub fn load_bf16_raw(&self, mistral_name: &str, rows: usize, cols: usize) -> Result<Vec<u8>> {
+        self.load_bf16_raw_shaped(mistral_name, &[rows, cols], rows, cols)
+    }
+
+    /// Load a shaped (e.g. 2D or 4D conv) GGUF tensor as flattened `[rows, cols]` `BF16` bytes.
+    pub fn load_bf16_raw_shaped(
+        &self,
+        mistral_name: &str,
+        expected_shape: &[usize],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<u8>> {
         let t = self.get_mistral_tensor(mistral_name)?;
         ensure!(
-            t.shape_matches(&[rows, cols]),
-            "GGUF tensor '{mistral_name}' shape {:?} != [{rows}, {cols}]",
+            t.shape_matches(expected_shape),
+            "GGUF tensor '{mistral_name}' shape {:?} != {expected_shape:?}",
             t.shape
+        );
+        let expected_elems = rows
+            .checked_mul(cols)
+            .ok_or_else(|| anyhow!("GGUF tensor '{mistral_name}' reshape overflow"))?;
+        let actual_elems: usize = t.shape.iter().product();
+        ensure!(
+            actual_elems == expected_elems,
+            "GGUF tensor '{mistral_name}' element count ({actual_elems}) != {rows}*{cols} ({expected_elems})"
         );
         let mut bf16_bytes = memory::try_vec(rows * cols * 2, 0u8, "GGUF BF16 tensor")?;
         self.read_rows_to_bf16(t, rows, cols, &mut bf16_bytes)?;

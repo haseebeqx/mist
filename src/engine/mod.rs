@@ -45,6 +45,12 @@ pub struct EngineConfig {
     /// cache) or checkpoint directory (`params.json`, `tekken.json`, `consolidated*.safetensors`).
     /// Auto-detected from the local Hugging Face cache when `None`.
     pub model_dir: Option<PathBuf>,
+    /// Optional explicit path to a Pixtral vision sidecar (`mmproj-*.gguf`) for GGUF checkpoints.
+    /// Auto-discovered next to the model when `None`.
+    pub mmproj_path: Option<PathBuf>,
+    /// Optional explicit path to a NemoChonk MTP sidecar (`mtp-*.gguf`) for GGUF checkpoints.
+    /// Auto-discovered next to the model when `None`.
+    pub mtp_path: Option<PathBuf>,
     /// Explicit RAM headroom in bytes (`None` = live 16 KiB compressor-aware auto-headroom).
     pub headroom_bytes: Option<u64>,
     /// Directory for BLAKE3 Paged Radix SSD Prefix Cache (`None` disables disk persistence).
@@ -60,6 +66,8 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             model_dir: None,
+            mmproj_path: None,
+            mtp_path: None,
             headroom_bytes: None,
             prefix_cache_dir: default_prefix_cache_dir(),
             prefix_cache_disk: PrefixCacheDiskConfig::default(),

@@ -21,7 +21,7 @@ use super::safetensors::{
 /// Unified weight-storage backend: official Safetensors or MXFP4-expert NemoChonk GGUF.
 pub enum WeightSource {
     Safetensors(SafetensorsStore),
-    Gguf(GgufStore),
+    Gguf(Box<GgufStore>),
 }
 
 /// Location of one routed-expert matrix (`w1` or `w2`) in either backend.
@@ -74,9 +74,26 @@ impl SourceExpertLoc {
 
 impl WeightSource {
     pub fn open(model_path: &Path, load_mode: LoadMode) -> Result<Self> {
+        Self::open_with_sidecars(model_path, load_mode, None, None)
+    }
+
+    pub fn open_with_sidecars(
+        model_path: &Path,
+        load_mode: LoadMode,
+        mmproj_path: Option<&Path>,
+        mtp_path: Option<&Path>,
+    ) -> Result<Self> {
         if is_gguf_path(model_path) {
-            Ok(Self::Gguf(GgufStore::open(model_path)?))
+            Ok(Self::Gguf(Box::new(GgufStore::open_with_sidecars(
+                model_path,
+                mmproj_path,
+                mtp_path,
+            )?)))
         } else {
+            anyhow::ensure!(
+                mmproj_path.is_none() && mtp_path.is_none(),
+                "--mmproj and --mtp-model are only used with GGUF checkpoints (official Safetensors checkpoints already bundle vision and MTP weights)"
+            );
             Ok(Self::Safetensors(SafetensorsStore::open(
                 model_path, load_mode,
             )?))
@@ -94,7 +111,7 @@ impl WeightSource {
     #[inline]
     pub fn gguf(&self) -> Option<&GgufStore> {
         match self {
-            Self::Gguf(g) => Some(g),
+            Self::Gguf(g) => Some(g.as_ref()),
             Self::Safetensors(_) => None,
         }
     }
@@ -188,13 +205,7 @@ impl WeightSource {
                 s.bf16_matrix_shaped(name, expected_shape, rows, cols, to_metal)
             }
             Self::Gguf(g) => {
-                let t = g.get_mistral_tensor(name)?;
-                anyhow::ensure!(
-                    t.shape_matches(expected_shape),
-                    "GGUF tensor '{name}' shape {:?} != {expected_shape:?}",
-                    t.shape
-                );
-                let data = g.load_bf16_raw(name, rows, cols)?;
+                let data = g.load_bf16_raw_shaped(name, expected_shape, rows, cols)?;
                 Bf16Matrix::from_owned(data, rows, cols, to_metal)
             }
         }

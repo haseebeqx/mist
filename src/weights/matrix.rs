@@ -176,7 +176,7 @@ impl<'a> EmbeddingTable<'a> {
             WeightSource::Gguf(g) => {
                 g.read_prefix_bf16(name, vocab_size, cols, hot_rows, &mut hot_data)?;
                 TieredSource::Gguf {
-                    store: g,
+                    store: g.as_ref(),
                     tensor_name: name.to_string(),
                 }
             }

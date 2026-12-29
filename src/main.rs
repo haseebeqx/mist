@@ -95,6 +95,14 @@ struct BenchEngineArgs {
     #[arg(long, value_name = "MODEL_OR_PATH")]
     model: Option<PathBuf>,
 
+    /// Optional Pixtral vision sidecar GGUF (`mmproj-*.gguf`) for GGUF checkpoints (auto-discovered if omitted).
+    #[arg(long, value_name = "PATH")]
+    mmproj: Option<PathBuf>,
+
+    /// Optional NemoChonk MTP sidecar GGUF (`mtp-*.gguf`) for GGUF checkpoints (auto-discovered if omitted).
+    #[arg(long = "mtp-model", value_name = "PATH")]
+    mtp_model: Option<PathBuf>,
+
     /// RAM headroom reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`).
     #[arg(long, default_value = "auto")]
     headroom: String,
@@ -112,6 +120,8 @@ impl BenchEngineArgs {
         };
         Ok(EngineConfig {
             model_dir: self.model,
+            mmproj_path: self.mmproj,
+            mtp_path: self.mtp_model,
             headroom_bytes,
             // Never read from or pollute the user's prefix cache during benchmarking.
             prefix_cache_dir: None,
@@ -126,6 +136,14 @@ struct EngineArgs {
     /// Hugging Face handle (`org/model` or `org/model@revision`, resolved from HF cache) or checkpoint path (auto-detected if omitted).
     #[arg(long, value_name = "MODEL_OR_PATH")]
     model: Option<PathBuf>,
+
+    /// Optional Pixtral vision sidecar GGUF (`mmproj-*.gguf`) for GGUF checkpoints (auto-discovered if omitted).
+    #[arg(long, value_name = "PATH")]
+    mmproj: Option<PathBuf>,
+
+    /// Optional NemoChonk MTP sidecar GGUF (`mtp-*.gguf`) for GGUF checkpoints (auto-discovered if omitted).
+    #[arg(long = "mtp-model", value_name = "PATH")]
+    mtp_model: Option<PathBuf>,
 
     /// RAM headroom reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`).
     #[arg(long, default_value = "auto")]
@@ -180,6 +198,8 @@ impl EngineArgs {
         )?;
         Ok(EngineConfig {
             model_dir: self.model,
+            mmproj_path: self.mmproj,
+            mtp_path: self.mtp_model,
             headroom_bytes,
             prefix_cache_dir,
             prefix_cache_disk,

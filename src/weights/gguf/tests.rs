@@ -1503,3 +1503,407 @@ fn gguf_4d_padded_shapes_match_llama_gguf_split() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gguf_sidecar_mtp_and_vision_discovery_loading_and_validation() {
+    let root = temp_dir("gguf_sidecars");
+    let quant_dir = root.join("UD-Q8_K_XL");
+    let mtp_dir = root.join("mtp");
+    fs::create_dir_all(&quant_dir).unwrap();
+    fs::create_dir_all(&mtp_dir).unwrap();
+
+    let (dim, head_dim, n_heads, hidden_dim, vocab_size) = (32, 16, 2, 64, 64);
+    let (ne, lat, eh) = (4usize, 32usize, 64usize);
+    let (vd, vinter, vheads, vps, vs) = (16usize, 32usize, 4usize, 4usize, 2usize);
+
+    // Build main GGUF in Unsloth quant subdirectory (`UD-Q8_K_XL/`), without embedded MTP/vision.
+    let main_path = quant_dir.join("NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL.gguf");
+    let mut main_kv = minimal_nemochonk_kvs(dim, head_dim, n_heads, hidden_dim, vocab_size);
+    main_kv.str("general.name", "NemoChonk-Nano-95B-A7B-Preview");
+    main_kv.str("general.quantized_by", "Unsloth");
+    main_kv.str("general.repo_url", "https://huggingface.co/unsloth");
+    let main_emb_vals = det_f32(11, vocab_size * dim, 0.5);
+    let main_emb_bf16 = to_bf16_bytes(&main_emb_vals);
+    let main_out_bf16 = to_bf16_bytes(&det_f32(12, vocab_size * dim, 0.5));
+    write_gguf_file(
+        &main_path,
+        &main_kv.bytes,
+        main_kv.count,
+        &[
+            RawTensorSpec {
+                name: "token_embd.weight".into(),
+                shape: vec![vocab_size, dim],
+                ty: GgmlType::BF16,
+                data: main_emb_bf16.clone(),
+            },
+            RawTensorSpec {
+                name: "output.weight".into(),
+                shape: vec![vocab_size, dim],
+                ty: GgmlType::BF16,
+                data: main_out_bf16,
+            },
+        ],
+    );
+
+    // 1. Without sidecars: MTP & vision are absent, and repo/dir hints are populated.
+    let base_ws = WeightSource::open(&quant_dir, LoadMode::RamFNoCache).unwrap();
+    let base_g = base_ws.gguf().unwrap();
+    assert!(base_g.mtp_block_id().is_none());
+    assert!(base_g.mtp_sidecar_path().is_none());
+    assert!(base_g.vision_sidecar_path().is_none());
+    let base_params = base_g.extract_params().unwrap();
+    assert!(base_params.mtp.is_none());
+    assert!(base_params.vision_encoder.is_none());
+    assert_eq!(
+        base_g.suggested_hf_repo().as_deref(),
+        Some("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF")
+    );
+    assert_eq!(base_g.sidecar_download_dir(), Some(root.as_path()));
+    let base_blob_fp = ExpertBlobFile::fingerprint(&base_ws);
+
+    // 2. Add a Pixtral `mmproj-BF16.gguf` + a lower-priority `mmproj-F16.gguf` + a mismatched-dim
+    //    `mmproj-wrong-BF16.gguf` at the repo root.
+    let build_mmproj = |path: &Path, proj_dim: usize, blk_ty: GgmlType, seed: u64| {
+        let mut vkv = KvBuilder::new();
+        vkv.str("general.architecture", "clip");
+        vkv.str("general.type", "mmproj");
+        vkv.bool("clip.has_vision_encoder", true);
+        vkv.str("clip.projector_type", "pixtral");
+        vkv.u32("clip.vision.projection_dim", proj_dim as u32);
+        vkv.u32("clip.vision.image_size", 32);
+        vkv.u32("clip.vision.preproc_image_size", 32);
+        vkv.u32("clip.vision.patch_size", vps as u32);
+        vkv.u32("clip.vision.embedding_length", vd as u32);
+        vkv.u32("clip.vision.feed_forward_length", vinter as u32);
+        vkv.u32("clip.vision.block_count", 1);
+        vkv.u32("clip.vision.attention.head_count", vheads as u32);
+        vkv.u32("clip.vision.spatial_merge_size", vs as u32);
+        vkv.f32("clip.rope.freq_base", 10000.0);
+
+        let patch_vals = det_f32(seed, vd * 3 * vps * vps, 0.25);
+        let pre_ln = det_f32(seed + 1, vd, 1.0);
+        let mm_norm = det_f32(seed + 2, vd, 1.0);
+        let pm_vals = det_f32(seed + 3, vd * vd * vs * vs, 0.2);
+        let w_in_vals = det_f32(seed + 4, proj_dim * vd, 0.2);
+        let w_out_vals = det_f32(seed + 5, proj_dim * proj_dim, 0.2);
+        let attn_vals = det_f32(seed + 6, vd * vd, 0.2);
+        let ffn_up_vals = det_f32(seed + 7, vinter * vd, 0.2);
+        let ffn_dn_vals = det_f32(seed + 8, vd * vinter, 0.2);
+        let ln_vals = det_f32(seed + 9, vd, 1.0);
+
+        let encode_mat = |vals: &[f32]| -> Vec<u8> {
+            match blk_ty {
+                GgmlType::BF16 => to_bf16_bytes(vals),
+                GgmlType::F32 => to_f32_bytes(vals),
+                _ => to_bf16_bytes(vals),
+            }
+        };
+
+        write_gguf_file(
+            path,
+            &vkv.bytes,
+            vkv.count,
+            &[
+                RawTensorSpec {
+                    name: "v.patch_embd.weight".into(),
+                    shape: vec![vd, 3, vps, vps],
+                    ty: GgmlType::F32,
+                    data: to_f32_bytes(&patch_vals),
+                },
+                RawTensorSpec {
+                    name: "v.pre_ln.weight".into(),
+                    shape: vec![vd],
+                    ty: GgmlType::F32,
+                    data: to_f32_bytes(&pre_ln),
+                },
+                RawTensorSpec {
+                    name: "mm.input_norm.weight".into(),
+                    shape: vec![vd],
+                    ty: GgmlType::F32,
+                    data: to_f32_bytes(&mm_norm),
+                },
+                RawTensorSpec {
+                    name: "mm.patch_merger.weight".into(),
+                    shape: vec![vd, vd * vs * vs],
+                    ty: GgmlType::F32,
+                    data: to_f32_bytes(&pm_vals),
+                },
+                RawTensorSpec {
+                    name: "mm.1.weight".into(),
+                    shape: vec![proj_dim, vd],
+                    ty: blk_ty,
+                    data: encode_mat(&w_in_vals),
+                },
+                RawTensorSpec {
+                    name: "mm.2.weight".into(),
+                    shape: vec![proj_dim, proj_dim],
+                    ty: blk_ty,
+                    data: encode_mat(&w_out_vals),
+                },
+                RawTensorSpec {
+                    name: "v.blk.0.ln1.weight".into(),
+                    shape: vec![vd],
+                    ty: GgmlType::F32,
+                    data: to_f32_bytes(&ln_vals),
+                },
+                RawTensorSpec {
+                    name: "v.blk.0.ln2.weight".into(),
+                    shape: vec![vd],
+                    ty: GgmlType::F32,
+                    data: to_f32_bytes(&ln_vals),
+                },
+                RawTensorSpec {
+                    name: "v.blk.0.attn_q.weight".into(),
+                    shape: vec![vd, vd],
+                    ty: blk_ty,
+                    data: encode_mat(&attn_vals),
+                },
+                RawTensorSpec {
+                    name: "v.blk.0.attn_k.weight".into(),
+                    shape: vec![vd, vd],
+                    ty: blk_ty,
+                    data: encode_mat(&attn_vals),
+                },
+                RawTensorSpec {
+                    name: "v.blk.0.attn_v.weight".into(),
+                    shape: vec![vd, vd],
+                    ty: blk_ty,
+                    data: encode_mat(&attn_vals),
+                },
+                RawTensorSpec {
+                    name: "v.blk.0.attn_out.weight".into(),
+                    shape: vec![vd, vd],
+                    ty: blk_ty,
+                    data: encode_mat(&attn_vals),
+                },
+                RawTensorSpec {
+                    name: "v.blk.0.ffn_gate.weight".into(),
+                    shape: vec![vinter, vd],
+                    ty: blk_ty,
+                    data: encode_mat(&ffn_up_vals),
+                },
+                RawTensorSpec {
+                    name: "v.blk.0.ffn_up.weight".into(),
+                    shape: vec![vinter, vd],
+                    ty: blk_ty,
+                    data: encode_mat(&ffn_up_vals),
+                },
+                RawTensorSpec {
+                    name: "v.blk.0.ffn_down.weight".into(),
+                    shape: vec![vd, vinter],
+                    ty: blk_ty,
+                    data: encode_mat(&ffn_dn_vals),
+                },
+            ],
+        );
+        patch_vals
+    };
+
+    let wrong_mmproj = root.join("mmproj-00-wrong-BF16.gguf");
+    let _ = build_mmproj(&wrong_mmproj, dim + 16, GgmlType::BF16, 100);
+    let f16_mmproj = root.join("mmproj-F16.gguf");
+    let _ = build_mmproj(&f16_mmproj, dim, GgmlType::F32, 200);
+    let bf16_mmproj = root.join("mmproj-BF16.gguf");
+    let expected_patch = build_mmproj(&bf16_mmproj, dim, GgmlType::BF16, 300);
+
+    // Vision-only sidecar attaches `mmproj-BF16.gguf` (skipping wrong dim & preferring BF16)
+    // and MUST NOT change the 1-blob expert cache fingerprint.
+    let vis_ws = WeightSource::open(&quant_dir, LoadMode::RamFNoCache).unwrap();
+    let vis_g = vis_ws.gguf().unwrap();
+    assert_eq!(vis_g.vision_sidecar_path(), Some(bf16_mmproj.as_path()));
+    assert_eq!(ExpertBlobFile::fingerprint(&vis_ws), base_blob_fp);
+    let vis_params = vis_g.extract_params().unwrap();
+    let vcfg = vis_params.vision_encoder.as_ref().unwrap();
+    assert_eq!(vcfg.hidden_size, vd);
+    assert_eq!(vcfg.intermediate_size, vinter);
+    assert_eq!(vcfg.num_hidden_layers, 1);
+    assert_eq!(vcfg.num_attention_heads, vheads);
+    assert_eq!(vcfg.patch_size, vps);
+    assert_eq!(vcfg.spatial_merge_size, vs);
+    assert_eq!(vcfg.num_channels, 3);
+    assert!(vcfg.add_pre_mm_projector_layer_norm);
+
+    // 4D `vision_encoder.patch_conv.weight` loads bit-exactly through `bf16_matrix_shaped`.
+    let patch_mat = vis_ws
+        .bf16_matrix_shaped(
+            "vision_encoder.patch_conv.weight",
+            &[vd, 3, vps, vps],
+            vd,
+            3 * vps * vps,
+            false,
+        )
+        .unwrap();
+    assert_eq!(patch_mat.bytes(), to_bf16_bytes(&expected_patch));
+    let _ = vis_ws
+        .bf16_matrix("patch_merger.merging_layer.weight", vd, vd * vs * vs, false)
+        .unwrap();
+    let _ = vis_ws
+        .bf16_matrix("vision_language_adapter.w_in.weight", dim, vd, false)
+        .unwrap();
+    let _ = vis_ws
+        .bf16_matrix("vision_language_adapter.w_out.weight", dim, dim, false)
+        .unwrap();
+    let _ = vis_ws
+        .bf16_matrix(
+            "vision_encoder.transformer.layers.0.attention.wq.weight",
+            vd,
+            vd,
+            false,
+        )
+        .unwrap();
+    let _ = vis_ws
+        .bf16_matrix(
+            "vision_encoder.transformer.layers.0.feed_forward.w1.weight",
+            vinter,
+            vd,
+            false,
+        )
+        .unwrap();
+
+    // Explicit wrong-dim `--mmproj` must return an error.
+    let err = GgufStore::open_with_sidecars(&quant_dir, Some(&wrong_mmproj), None)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("projection_dim"));
+
+    // 3. Add MTP sidecars: Q8_0 at repo root, BF16 in `mtp/` subdir, and non-MXFP4 invalid file.
+    let build_mtp =
+        |path: &Path, exp_ty: GgmlType, trunk_ty: GgmlType, w1_byte: u8, s1_byte: u8| {
+            let mut mkv = KvBuilder::new();
+            mkv.str("general.architecture", "nemochonk");
+            mkv.u32("nemochonk.block_count", 3);
+            mkv.u32("nemochonk.nextn_predict_layers", 1);
+            mkv.u32("nemochonk.embedding_length", dim as u32);
+            mkv.u32("nemochonk.expert_count", ne as u32);
+            mkv.u32("nemochonk.moe_latent_size", lat as u32);
+
+            let w1_raw = vec![w1_byte; ne * eh * (lat / 2)];
+            let s1_raw = vec![s1_byte; ne * eh * (lat / 32)];
+            let w2_raw = vec![0x42u8; ne * lat * (eh / 2)];
+            let s2_raw = vec![126u8; ne * lat * (eh / 32)];
+            let (up_data, dn_data) = if exp_ty == GgmlType::MXFP4 {
+                (
+                    pack_ggml_mxfp4(&w1_raw, &s1_raw, ne * eh, lat),
+                    pack_ggml_mxfp4(&w2_raw, &s2_raw, ne * lat, eh),
+                )
+            } else {
+                (
+                    to_q8_0_bytes(&det_f32(55, ne * eh * lat, 0.2)),
+                    to_q8_0_bytes(&det_f32(56, ne * lat * eh, 0.2)),
+                )
+            };
+            let eh_vals = det_f32(70, dim * dim * 2, 0.2);
+            let eh_data = if trunk_ty == GgmlType::Q8_0 {
+                to_q8_0_bytes(&eh_vals)
+            } else {
+                to_bf16_bytes(&eh_vals)
+            };
+            // Include a decoy `token_embd.weight` filled with zeros to verify the main model's
+            // embeddings are never overwritten by the sidecar MTP GGUF.
+            let decoy_emb = vec![0u8; vocab_size * dim * 2];
+
+            write_gguf_file(
+                path,
+                &mkv.bytes,
+                mkv.count,
+                &[
+                    RawTensorSpec {
+                        name: "token_embd.weight".into(),
+                        shape: vec![vocab_size, dim],
+                        ty: GgmlType::BF16,
+                        data: decoy_emb,
+                    },
+                    RawTensorSpec {
+                        name: "blk.2.nextn.eh_proj.weight".into(),
+                        shape: vec![1, 1, dim, dim * 2],
+                        ty: trunk_ty,
+                        data: eh_data,
+                    },
+                    RawTensorSpec {
+                        name: "blk.2.nextn.enorm.weight".into(),
+                        shape: vec![dim],
+                        ty: GgmlType::F32,
+                        data: to_f32_bytes(&det_f32(71, dim, 1.0)),
+                    },
+                    RawTensorSpec {
+                        name: "blk.2.nextn.hnorm.weight".into(),
+                        shape: vec![dim],
+                        ty: GgmlType::F32,
+                        data: to_f32_bytes(&det_f32(72, dim, 1.0)),
+                    },
+                    RawTensorSpec {
+                        name: "blk.2.nextn.shared_head_norm.weight".into(),
+                        shape: vec![dim],
+                        ty: GgmlType::F32,
+                        data: to_f32_bytes(&det_f32(73, dim, 1.0)),
+                    },
+                    RawTensorSpec {
+                        name: "blk.2.ffn_pre_exp_norm.weight".into(),
+                        shape: vec![dim],
+                        ty: GgmlType::F32,
+                        data: to_f32_bytes(&det_f32(74, dim, 1.0)),
+                    },
+                    RawTensorSpec {
+                        name: "blk.2.ffn_up_exps.weight".into(),
+                        shape: vec![1, ne, eh, lat],
+                        ty: exp_ty,
+                        data: up_data,
+                    },
+                    RawTensorSpec {
+                        name: "blk.2.ffn_down_exps.weight".into(),
+                        shape: vec![1, ne, lat, eh],
+                        ty: exp_ty,
+                        data: dn_data,
+                    },
+                ],
+            );
+        };
+
+    let bad_mtp = root.join("mtp-00-invalid-BF16.gguf");
+    build_mtp(&bad_mtp, GgmlType::Q8_0, GgmlType::BF16, 0x11, 125);
+    let q8_mtp = root.join("mtp-NemoChonk-Nano-Q8_0.gguf");
+    build_mtp(&q8_mtp, GgmlType::MXFP4, GgmlType::Q8_0, 0x22, 126);
+    let bf16_mtp = mtp_dir.join("mtp-NemoChonk-Nano-BF16.gguf");
+    build_mtp(&bf16_mtp, GgmlType::MXFP4, GgmlType::BF16, 0x5A, 129);
+
+    let full_ws = WeightSource::open(&quant_dir, LoadMode::RamFNoCache).unwrap();
+    let full_g = full_ws.gguf().unwrap();
+    // Auto-discovery skips non-MXFP4 MTP and prefers BF16 (`mtp/`) over Q8_0 in the same tier.
+    assert_eq!(full_g.mtp_sidecar_path(), Some(bf16_mtp.as_path()));
+    assert_eq!(full_g.vision_sidecar_path(), Some(bf16_mmproj.as_path()));
+    assert_eq!(full_g.mtp_block_id(), Some(2));
+    assert!(full_ws.has_tensor("mtp_linear.weight"));
+    assert!(full_ws.has_tensor("mtp_layers.0.experts.0.w1.weight"));
+    let full_params = full_g.extract_params().unwrap();
+    assert!(full_params.mtp.as_ref().is_some_and(|m| m.shortcut_moe));
+    assert!(full_params.vision_encoder.is_some());
+
+    // Attaching MTP changes the 1-blob cache fingerprint so MTP experts get packed cleanly.
+    assert_ne!(ExpertBlobFile::fingerprint(&full_ws), base_blob_fp);
+
+    // Main `tok_embeddings.weight` was NOT overwritten by the MTP sidecar's decoy tensor.
+    let loaded_emb = full_ws
+        .bf16_matrix_raw("tok_embeddings.weight", vocab_size, dim)
+        .unwrap();
+    assert_eq!(loaded_emb, main_emb_bf16);
+
+    // Sidecar MTP experts unpack bit-exactly.
+    let mtp_locs = full_ws.build_mtp_expert_locs(ne, lat, eh).unwrap();
+    let mut dst_w1 = vec![0u8; eh * (lat / 2)];
+    let mut dst_s1 = vec![0u8; eh * (lat / 32)];
+    full_ws
+        .read_expert_matrix_into(&mtp_locs[1].0, &mut dst_w1, &mut dst_s1)
+        .unwrap();
+    assert!(dst_w1.iter().all(|&b| b == 0x5A));
+    assert!(dst_s1.iter().all(|&b| b == 129));
+
+    // Explicit `--mtp-model` override selects Q8_0 sidecar, and rejects non-MXFP4 MTP.
+    let q8_override = GgufStore::open_with_sidecars(&quant_dir, None, Some(&q8_mtp)).unwrap();
+    assert_eq!(q8_override.mtp_sidecar_path(), Some(q8_mtp.as_path()));
+    let bad_err = GgufStore::open_with_sidecars(&quant_dir, None, Some(&bad_mtp))
+        .err()
+        .unwrap();
+    assert!(format!("{bad_err:#}").contains("native MXFP4"));
+
+    let _ = fs::remove_dir_all(&root);
+}

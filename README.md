@@ -168,7 +168,9 @@ mist serve --model /path/to/NemoChonk-Nano-95B-UD-Q4_K_XL.gguf
 mist run --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF "Hello!"
 ```
 
-Only NemoChonk GGUFs with native `MXFP4` routed experts are accepted: other GGUF architectures and non-MXFP4 expert quantizations (such as `Q4_K_M` or `IQ2_XXS` experts) are rejected cleanly at startup rather than lossily re-quantized. Routed `MXFP4` experts unpack bit-exactly with zero overhead on the official path; if the GGUF's dense trunk tensors are quantized (e.g. `Q8_0` or `Q4_K`), they are expanded to `BF16` at load time and logged on startup. Standalone GGUFs do not bundle the Pixtral vision tower (text and embedded MTP work as expected).
+Only NemoChonk GGUFs with native `MXFP4` routed experts are accepted: other GGUF architectures and non-MXFP4 expert quantizations (such as `Q4_K_M` or `IQ2_XXS` experts) are rejected cleanly at startup rather than lossily re-quantized. Routed `MXFP4` experts unpack bit-exactly with zero overhead on the official path; if the GGUF's dense trunk tensors are quantized (e.g. `Q8_0` or `Q4_K`), they are expanded to `BF16` at load time and logged on startup.
+
+Sidecar **vision** (`mmproj-*.gguf`, Pixtral) and **MTP-3** (`mtp-*.gguf` or `mtp/*.gguf` with native `MXFP4` routed experts) files placed beside the model or in the parent repo root (matching Unsloth's `UD-Q4_K_XL/` + root `mmproj-BF16.gguf` / `mtp/` layout) are discovered and loaded automatically, or can be overridden explicitly with `--mmproj <PATH>` and `--mtp-model <PATH>`. If either vision or MTP weights are missing, `mist` prints a red startup warning with the download command.
 
 > **First run:** For Nano-95B (`3.19 MiB`/expert), `mist` builds a one-time 16 KiB APFS-aligned expert blob at `~/.cache/mist/experts_<fingerprint>.blob` (`46.2 GiB`) so later startups take under a second. For Flash-422B (`11.16 MiB`/expert), `mist` streams directly from the official safetensors shards (`4-pread-shards`), saturating Apple Silicon NVMe without duplicating `206 GiB` on disk (`MIST_FORCE_BLOB=1` overrides).
 
@@ -480,6 +482,8 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--model <MODEL_OR_PATH>` | Auto-detected | Hugging Face handle (`org/model` or `org/model@revision`, resolved from local HF cache), official MXFP4 Mistral checkpoint directory, or path to a NemoChonk `.gguf` file with native `MXFP4` experts (single or sharded) |
+| `--mmproj <PATH>` | Auto-discovered | Optional Pixtral vision sidecar (`mmproj-*.gguf`) for GGUF checkpoints |
+| `--mtp-model <PATH>` | Auto-discovered | Optional NemoChonk MTP-3 sidecar (`mtp-*.gguf`) for GGUF checkpoints |
 | `--headroom <SIZE>` | `auto` | RAM reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`) |
 | `--prefix-cache <DIR>` | `~/.cache/mist/prefix-cache` | Directory for `HiState v3` prefix cache (`none` disables disk writes while keeping RAM cache) |
 | `--max-cache-disk <SIZE>` | `auto` | Max SSD quota for `HiState v3` (`auto` = `min(64 GiB, 25% of free space)`, `0`/`none` = RAM-only, or e.g. `16G`, `32G`) |
