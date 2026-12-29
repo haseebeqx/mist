@@ -71,7 +71,7 @@ Other entry points:
 - **Automatic RAM and NVMe MoE streaming.** Live 16 KiB compressor-aware auto-headroom calibrated to `MTLDevice.recommendedMaxWorkingSetSize`; regime-driven expert I/O (a 1-blob APFS-aligned expert cache at `~/.cache/mist/experts_<fp>.blob` for experts under 8 MiB like Nano-95B, or direct 4-pread-shards for 8 MiB+ experts like Flash-422B so it doesn't duplicate 200+ GiB on disk); exact shortcut routing before the mixer; adaptive Wave-256 mixer/NVMe overlap; lossless speculative next-layer router lookahead prefetching (`MIST_NO_LOOKAHEAD=1` disables it); fair per-layer hot-expert retention; zero-allocation UMA slab recycling; `F_NOCACHE` pread; and a live macOS memory-pressure watchdog.
 - **1M context window (`NoPE`).** All $O(1)$-state GDP layers (`30.2 MiB` on Nano-95B, `62.9 MiB` on Flash-422B) and compact Lightning Indexer keys (`idx_k`, F32) stay in unified memory, while cold DSA `K+V` pages are tiered to APFS NVMe (`MIST_KV_RAM_BUDGET` controls the RAM cap).
 - **Native MTP-3 speculative decoding.** Supports both shortcut-MoE MTP-3 (Nano-95B) and post-attention MTP-3 (Flash-422B), with an `FR-Spec` Top-32K draft head and per-step confidence-gated `Bayes-SVIP` (`L-Exact` for deterministic greedy and `L-Dist` for exact residual rejection sampling). An optional bounded MTP expert LRU is available via `MIST_MTP_EXPERT_BUDGET`. Deep-NVMe streaming is disabled automatically when expert residency is below 15%, since RAM is better spent on the main expert cache (`MIST_FORCE_MTP=1` overrides).
-- **BLAKE3 paged radix prefix cache (`HiState v3`).** Automatic model-fingerprinted exact and branching partial-prefix reuse across turns and HTTP requests, with bit-exact `SplitZip` F32 KV compression and a bounded LRU disk quota.
+- **BLAKE3 paged radix prefix cache (`HiState v3`).** Automatic model-fingerprinted exact and branching partial-prefix reuse across turns and HTTP requests, with bit-exact `SplitZip` F32 KV compression, RAM-first `write-back` / `selective` SSD write policies, a rolling 24-hour SSD write budget (`--max-cache-disk-writes`), free-space-aware LRU disk quota (`--max-cache-disk`), 14-day TTL expiry, and live SSD write telemetry in `/health` and `--stats`.
 - **Multimodal vision and structured I/O.** The Pixtral ViT vision tower (`3.11 GiB`) loads on demand and is freed right after image encoding, so it doesn't take RAM from MoE experts. Also supports native tool calling (`tools`/`tool_calls`), `reasoning_content` and `reasoning_effort`, JSON Schema conditioning (`response_format` via `[MODEL_SETTINGS]`), and Fill-In-The-Middle (FIM).
 - **Pure CPU fallback.** `--cpu` runs on Apple Silicon P-cores (`SpinPool` NEON + Apple AMX) when you don't want GPU execution.
 
@@ -471,7 +471,10 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | :--- | :--- | :--- |
 | `--model <PATH>` | Auto-detected | Path to official MXFP4 Mistral checkpoint directory |
 | `--headroom <SIZE>` | `auto` | RAM reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`) |
-| `--prefix-cache <DIR>` | `~/.cache/mist/prefix-cache` | Directory for `HiState v3` prefix cache (`none` to disable) |
+| `--prefix-cache <DIR>` | `~/.cache/mist/prefix-cache` | Directory for `HiState v3` prefix cache (`none` disables disk writes while keeping RAM cache) |
+| `--max-cache-disk <SIZE>` | `auto` | Max SSD quota for `HiState v3` (`auto` = `min(64 GiB, 25% of free space)`, `0`/`none` = RAM-only, or e.g. `16G`, `32G`) |
+| `--max-cache-disk-writes <SIZE>` | `auto` | Rolling 24-hour SSD write budget for `HiState v3` (`auto` = `25–200 GiB` by drive capacity, `0`/`none` = RAM-only, `unlimited`, or e.g. `25G`, `50G`) |
+| `--prefix-cache-policy <POLICY>` | `write-back` | Disk write policy: `write-back` (RAM-first exact snapshots, flush only if reused), `selective` (write radix pages only on 2nd hit), or `write-through` |
 | `--cpu` | Off (Metal 3) | Force pure CPU backend (`SpinPool` NEON + Apple AMX) |
 
 ### Subcommand Flags
@@ -487,7 +490,10 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | :--- | :--- | :--- |
 | `HF_HUB_CACHE` / `HF_HOME` | `~/.cache/huggingface/hub` | Hugging Face cache location searched during checkpoint auto-detection |
 | `MIST_KV_RAM_BUDGET` | `auto` | Tier-1 RAM cap for DSA `K+V` pages before NVMe spill (e.g. `4G`, `8G`, or `unlimited`) |
-| `MIST_PREFIX_CACHE_MAX_GB` | `64` | Maximum disk quota (GiB) for `HiState v3` prefix cache before mtime-LRU eviction |
+| `MIST_MAX_CACHE_DISK` / `MIST_PREFIX_CACHE_MAX_GB` | `auto` | Maximum disk quota for `HiState v3` prefix cache before mtime-LRU eviction (`auto` = `min(64 GiB, 25% free space)`) |
+| `MIST_MAX_CACHE_DISK_WRITES` | `auto` | Rolling 24-hour SSD write budget for `HiState v3` prefix cache (`auto` = `25–200 GiB` by volume size, `0` = RAM-only, `unlimited` disables cap) |
+| `MIST_PREFIX_CACHE_POLICY` | `write-back` | Disk write policy for `HiState v3` (`write-back`, `selective`, or `write-through`) |
+| `MIST_PREFIX_CACHE_TTL_DAYS` | `14` | Auto-expire `HiState v3` prefix cache files untouched for longer than `N` days (`0` disables) |
 | `MIST_IDLE_RELEASE_SECS` | `600` | Seconds of server idleness before releasing reclaimable caches back to macOS (`0` disables) |
 | `MIST_PREFILL_CHUNK` | `auto` | Override prefill chunk size (default up to `8192` on Metal, `256` on CPU) |
 | `MIST_FULL_EMBEDDINGS` | Unset | Keep full uncompressed BF16 token embedding table in RAM instead of tiered hot embeddings |

@@ -1,51 +1,516 @@
-//! HiState v3 BLAKE3 paged-radix hybrid prefix cache (RAM LRU + disk mmap pages).
+//! HiState v3 BLAKE3 paged-radix hybrid prefix cache (RAM LRU + disk mmap pages)
+//! with SSD endurance protections: RAM-first write-back / selective write-through policies,
+//! rolling 24-hour SSD write budgets, free-space-aware LRU quotas, TTL expiry, and write telemetry.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use memmap2::Mmap;
+use serde::Serialize;
 
 use crate::memory::{self, MemoryAccount};
 
 use super::codec::{blake3_hash, hex16, splitzip_f32_compress, splitzip_f32_decompress};
+use super::metal::total_kv_spill_write_bytes;
 use super::serialize::{
     deserialize_snapshot, read_blob, read_bytes, read_u32_le, read_u64_le, write_blob,
     write_snapshot,
 };
 use super::{ModelState, StateSnapshot};
 
-/// Stage 2 + Experiment 9 + Experiment 14: HiState v3 BLAKE3 Paged Radix SSD Prefix Cache.
-/// - Exact full-prefix snapshots (`MISTHS02` / `MISTHS03`) with zero-copy `mmap` hydration
-/// - 1,024-token hash-chained **Paged Radix SSD pages** (`MISTPGK3` SplitZip KV + `MISTPGG3`
-///   Hybrid GDP boundary snapshots) enabling **instant partial-prefix reuse** on branching prompts!
-/// - **Bounded RAM LRU (`MAX_RAM_BYTES = 256 MiB`)**: prevents unbounded memory leaks in long-running
-///   `mist serve` deployments (oversized snapshots spill to disk-only `mmap`!).
+const GIB: u64 = 1024 * 1024 * 1024;
+const DEFAULT_MAX_DISK_BYTES: u64 = 64 * GIB;
+const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 8 * GIB;
+const DEFAULT_TTL_DAYS: u64 = 14;
+const LEDGER_FILE_NAME: &str = ".write_budget_v1";
+const LEDGER_FLUSH_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+const FREE_SPACE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_SEEN_RADIX_KEYS: usize = 65_536;
+const ORPHAN_TMP_AGE: Duration = Duration::from_secs(300);
+
+/// Disk write policy for the `HiState v3` prefix cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrefixCacheWritePolicy {
+    /// RAM-first write-back (default): keep `< ~10K` exact snapshots in the RAM LRU and flush
+    /// them to SSD only when evicted/dropped after having been reused (`hits >= 1`), while
+    /// persisting content-addressed 1,024-token `SplitZip` radix pages within the write budget.
+    #[default]
+    WriteBack,
+    /// Selective write-through: absorb one-off prompts strictly in RAM and write both exact
+    /// snapshots and 1,024-token radix pages to SSD only after a prefix/page has been seen at
+    /// least twice (`hits >= 2`), eliminating SSD writes for unique batch prompts.
+    Selective,
+    /// Eager write-through: persist both exact snapshots and 1,024-token radix pages immediately
+    /// on first prefill (still bounded by disk quota, free-space floor, and 24h write budget).
+    WriteThrough,
+}
+
+impl PrefixCacheWritePolicy {
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "write-back" | "write_back" | "writeback" | "auto" => Ok(Self::WriteBack),
+            "selective" | "write-through-selective" | "write_through_selective" => {
+                Ok(Self::Selective)
+            }
+            "write-through" | "write_through" | "writethrough" => Ok(Self::WriteThrough),
+            other => bail!(
+                "invalid prefix cache policy '{other}' (expected: write-back, selective, write-through)"
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WriteBack => "write-back",
+            Self::Selective => "selective",
+            Self::WriteThrough => "write-through",
+        }
+    }
+}
+
+/// Configuration for `HiState v3` disk persistence and SSD endurance protection.
+#[derive(Debug, Clone)]
+pub struct PrefixCacheDiskConfig {
+    /// Maximum on-disk cache size in bytes (`None` = auto from env/free volume space up to 64 GiB;
+    /// `Some(0)` disables disk persistence and stays RAM-only).
+    pub max_disk_bytes: Option<u64>,
+    /// Rolling 24-hour SSD write budget in bytes (`None` = auto-calibrated from volume capacity;
+    /// `Some(0)` disables disk writes; `Some(u64::MAX)` disables the write cap).
+    pub max_disk_writes_24h: Option<u64>,
+    /// Disk write policy (`WriteBack` by default).
+    pub write_policy: PrefixCacheWritePolicy,
+    /// Auto-expire cache files untouched for longer than `ttl_days` (`0` disables TTL cleanup).
+    pub ttl_days: u64,
+    /// Minimum free volume space floor below which optional prefix-cache disk writes pause.
+    pub min_free_disk_bytes: u64,
+}
+
+impl Default for PrefixCacheDiskConfig {
+    fn default() -> Self {
+        Self {
+            max_disk_bytes: None,
+            max_disk_writes_24h: None,
+            write_policy: PrefixCacheWritePolicy::WriteBack,
+            ttl_days: DEFAULT_TTL_DAYS,
+            min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_BYTES,
+        }
+    }
+}
+
+impl PrefixCacheDiskConfig {
+    /// Resolve `PrefixCacheDiskConfig` from CLI overrides and environment fallbacks
+    /// (`MIST_MAX_CACHE_DISK`, `MIST_PREFIX_CACHE_MAX_GB`, `MIST_MAX_CACHE_DISK_WRITES`,
+    /// `MIST_PREFIX_CACHE_POLICY`, `MIST_PREFIX_CACHE_TTL_DAYS`).
+    pub fn from_env_and_overrides(
+        max_disk_bytes: Option<u64>,
+        max_disk_writes_24h: Option<u64>,
+        write_policy: Option<PrefixCacheWritePolicy>,
+    ) -> Result<Self> {
+        let resolved_disk = match max_disk_bytes {
+            Some(v) => Some(v),
+            None => parse_optional_size_env("MIST_MAX_CACHE_DISK")?.or_else(|| {
+                std::env::var("MIST_PREFIX_CACHE_MAX_GB")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|gb| gb.saturating_mul(GIB))
+            }),
+        };
+        let resolved_writes = match max_disk_writes_24h {
+            Some(v) => Some(v),
+            None => parse_optional_size_env("MIST_MAX_CACHE_DISK_WRITES")?,
+        };
+        let resolved_policy = match write_policy {
+            Some(p) => p,
+            None => match std::env::var("MIST_PREFIX_CACHE_POLICY") {
+                Ok(raw) if !raw.trim().is_empty() => PrefixCacheWritePolicy::parse_str(&raw)?,
+                _ => PrefixCacheWritePolicy::WriteBack,
+            },
+        };
+        let ttl_days = std::env::var("MIST_PREFIX_CACHE_TTL_DAYS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_TTL_DAYS);
+        Ok(Self {
+            max_disk_bytes: resolved_disk,
+            max_disk_writes_24h: resolved_writes,
+            write_policy: resolved_policy,
+            ttl_days,
+            min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_BYTES,
+        })
+    }
+}
+
+fn parse_optional_size_env(name: &str) -> Result<Option<u64>> {
+    let Ok(raw) = std::env::var(name) else {
+        return Ok(None);
+    };
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    if s.eq_ignore_ascii_case("unlimited") || s.eq_ignore_ascii_case("off") {
+        return Ok(Some(u64::MAX));
+    }
+    if s.eq_ignore_ascii_case("none") || s == "0" {
+        return Ok(Some(0));
+    }
+    Ok(Some(crate::weights::parse_byte_size(s)?))
+}
+
+/// Auto-calibrate a safe rolling 24-hour SSD write budget from total volume capacity.
+pub fn auto_disk_write_budget_24h(total_volume_bytes: Option<u64>) -> u64 {
+    const GB_DEC: u64 = 1_000_000_000;
+    match total_volume_bytes {
+        Some(total) if total <= 300 * GB_DEC => 25 * GIB,
+        Some(total) if total <= 600 * GB_DEC => 50 * GIB,
+        Some(total) if total <= 1_200 * GB_DEC => 100 * GIB,
+        Some(_) => 200 * GIB,
+        None => 50 * GIB,
+    }
+}
+
+/// Auto-calibrate disk quota as `min(64 GiB, 25% of available space)` when volume info is available.
+pub fn auto_disk_quota_bytes(avail_volume_bytes: Option<u64>) -> u64 {
+    match avail_volume_bytes {
+        Some(avail) => (avail / 4).min(DEFAULT_MAX_DISK_BYTES),
+        None => DEFAULT_MAX_DISK_BYTES,
+    }
+}
+
+/// Live SSD write, prefix-cache, and Tier-2 KV spill telemetry exposed via `/health` and `--stats`.
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageStats {
+    pub disk_cache_enabled: bool,
+    pub write_policy: PrefixCacheWritePolicy,
+    pub ram_cache_cap_bytes: usize,
+    pub ram_cache_bytes: usize,
+    pub ram_cache_entries: usize,
+    pub disk_quota_bytes: u64,
+    /// Rolling 24h prefix-cache write budget in bytes (`None` = unlimited).
+    pub disk_write_budget_24h_bytes: Option<u64>,
+    pub disk_writes_24h_bytes: u64,
+    pub disk_writes_session_bytes: u64,
+    pub kv_spill_writes_session_bytes: u64,
+    pub total_ssd_writes_session_bytes: u64,
+    pub disk_writes_skipped_budget: u64,
+    pub disk_writes_skipped_policy: u64,
+    pub disk_tokens_reused: u64,
+    pub ram_tokens_reused: u64,
+    pub ttl_days: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HourlyBucket {
+    hour_epoch: u64,
+    bytes: u64,
+}
+
+struct WriteBudgetState {
+    buckets: [HourlyBucket; 24],
+    unsaved_bytes: u64,
+    dirty: bool,
+    last_free_check: Option<(Instant, bool)>,
+}
+
+impl WriteBudgetState {
+    fn new() -> Self {
+        Self {
+            buckets: [HourlyBucket::default(); 24],
+            unsaved_bytes: 0,
+            dirty: false,
+            last_free_check: None,
+        }
+    }
+
+    fn current_hour() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() / 3600)
+            .unwrap_or(0)
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let mut st = Self::new();
+        let Ok(text) = fs::read_to_string(path) else {
+            return st;
+        };
+        let now_h = Self::current_hour();
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(h_s), Some(b_s)) = (it.next(), it.next()) else {
+                continue;
+            };
+            let (Ok(h), Ok(b)) = (h_s.parse::<u64>(), b_s.parse::<u64>()) else {
+                continue;
+            };
+            if h <= now_h && now_h.saturating_sub(h) < 24 && b > 0 {
+                let slot = (h % 24) as usize;
+                if st.buckets[slot].hour_epoch == h {
+                    st.buckets[slot].bytes = st.buckets[slot].bytes.saturating_add(b);
+                } else if h > st.buckets[slot].hour_epoch {
+                    st.buckets[slot] = HourlyBucket {
+                        hour_epoch: h,
+                        bytes: b,
+                    };
+                }
+            }
+        }
+        st
+    }
+
+    fn used_24h(&self, now_h: u64) -> u64 {
+        let mut sum = 0u64;
+        for b in &self.buckets {
+            if b.bytes > 0 && b.hour_epoch <= now_h && now_h.saturating_sub(b.hour_epoch) < 24 {
+                sum = sum.saturating_add(b.bytes);
+            }
+        }
+        sum
+    }
+
+    fn record_at(&mut self, now_h: u64, bytes: u64) -> u64 {
+        if bytes > 0 {
+            let slot = (now_h % 24) as usize;
+            if self.buckets[slot].hour_epoch == now_h {
+                self.buckets[slot].bytes = self.buckets[slot].bytes.saturating_add(bytes);
+            } else {
+                self.buckets[slot] = HourlyBucket {
+                    hour_epoch: now_h,
+                    bytes,
+                };
+            }
+            self.unsaved_bytes = self.unsaved_bytes.saturating_add(bytes);
+            self.dirty = true;
+        }
+        self.used_24h(now_h)
+    }
+
+    fn flush_ledger(&mut self, dir: &Path) {
+        if !self.dirty {
+            return;
+        }
+        let now_h = Self::current_hour();
+        let mut out = String::with_capacity(512);
+        for b in &self.buckets {
+            if b.bytes > 0 && b.hour_epoch <= now_h && now_h.saturating_sub(b.hour_epoch) < 24 {
+                use std::fmt::Write as _;
+                let _ = writeln!(&mut out, "{} {}", b.hour_epoch, b.bytes);
+            }
+        }
+        let ledger_path = dir.join(LEDGER_FILE_NAME);
+        let tmp_path = dir.join(format!("{LEDGER_FILE_NAME}.tmp"));
+        if fs::write(&tmp_path, out.as_bytes()).is_ok()
+            && fs::rename(&tmp_path, &ledger_path).is_ok()
+        {
+            self.unsaved_bytes = 0;
+            self.dirty = false;
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+struct RamCacheEntry {
+    prefix_ids: Vec<u32>,
+    snap: StateSnapshot,
+    bytes: usize,
+    last_tick: u64,
+    hits: u64,
+    persisted_to_disk: bool,
+}
+
 struct PrefixRamState {
-    ram: HashMap<[u8; 32], (Vec<u32>, StateSnapshot, usize, u64)>,
+    ram: HashMap<[u8; 32], RamCacheEntry>,
     ram_bytes: usize,
     max_ram_bytes: usize,
     access_tick: u64,
 }
 
+/// Thread-safe handle to live SSD write & prefix-cache telemetry, shareable with `EngineHandle`.
+pub struct StorageTelemetry {
+    disk_enabled: bool,
+    write_policy: PrefixCacheWritePolicy,
+    ram_cap_bytes: usize,
+    disk_quota_bytes: u64,
+    /// `None` = unlimited.
+    disk_write_budget_24h: Option<u64>,
+    min_free_disk_bytes: u64,
+    ttl_days: u64,
+    disk_writes_session_bytes: AtomicU64,
+    disk_writes_skipped_budget: AtomicU64,
+    disk_writes_skipped_policy: AtomicU64,
+    disk_tokens_reused: AtomicU64,
+    ram_tokens_reused: AtomicU64,
+    budget: Mutex<WriteBudgetState>,
+    ram: Weak<Mutex<PrefixRamState>>,
+}
+
+impl StorageTelemetry {
+    pub fn snapshot(&self) -> StorageStats {
+        let now_h = WriteBudgetState::current_hour();
+        let disk_writes_24h_bytes = self.budget.lock().map(|b| b.used_24h(now_h)).unwrap_or(0);
+        let (ram_cache_bytes, ram_cache_entries) = self
+            .ram
+            .upgrade()
+            .and_then(|r| r.lock().ok().map(|g| (g.ram_bytes, g.ram.len())))
+            .unwrap_or((0, 0));
+        let disk_writes_session_bytes = self.disk_writes_session_bytes.load(Ordering::Relaxed);
+        let kv_spill_writes_session_bytes = total_kv_spill_write_bytes();
+        StorageStats {
+            disk_cache_enabled: self.disk_enabled,
+            write_policy: self.write_policy,
+            ram_cache_cap_bytes: self.ram_cap_bytes,
+            ram_cache_bytes,
+            ram_cache_entries,
+            disk_quota_bytes: self.disk_quota_bytes,
+            disk_write_budget_24h_bytes: self.disk_write_budget_24h,
+            disk_writes_24h_bytes,
+            disk_writes_session_bytes,
+            kv_spill_writes_session_bytes,
+            total_ssd_writes_session_bytes: disk_writes_session_bytes
+                .saturating_add(kv_spill_writes_session_bytes),
+            disk_writes_skipped_budget: self.disk_writes_skipped_budget.load(Ordering::Relaxed),
+            disk_writes_skipped_policy: self.disk_writes_skipped_policy.load(Ordering::Relaxed),
+            disk_tokens_reused: self.disk_tokens_reused.load(Ordering::Relaxed),
+            ram_tokens_reused: self.ram_tokens_reused.load(Ordering::Relaxed),
+            ttl_days: self.ttl_days,
+        }
+    }
+
+    pub fn disk_writes_session_bytes(&self) -> u64 {
+        self.disk_writes_session_bytes.load(Ordering::Relaxed)
+    }
+
+    fn can_write(&self, dir: &Path, estimated_bytes: u64) -> bool {
+        if !self.disk_enabled {
+            return false;
+        }
+        let Ok(mut b) = self.budget.lock() else {
+            return false;
+        };
+        if let Some(cap) = self.disk_write_budget_24h {
+            if cap == 0 {
+                return false;
+            }
+            let used = b.used_24h(WriteBudgetState::current_hour());
+            if used.saturating_add(estimated_bytes) > cap {
+                return false;
+            }
+        }
+        if self.min_free_disk_bytes > 0 {
+            let now = Instant::now();
+            let free_ok = match b.last_free_check {
+                Some((ts, ok)) if now.duration_since(ts) < FREE_SPACE_PROBE_INTERVAL => ok,
+                _ => {
+                    let ok = crate::weights::detect_volume_space(dir)
+                        .map(|(_, avail)| avail >= self.min_free_disk_bytes)
+                        .unwrap_or(true);
+                    b.last_free_check = Some((now, ok));
+                    ok
+                }
+            };
+            if !free_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_write(&self, dir: &Path, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.disk_writes_session_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        if let Ok(mut b) = self.budget.lock() {
+            b.record_at(WriteBudgetState::current_hour(), bytes);
+            if b.unsaved_bytes >= LEDGER_FLUSH_THRESHOLD_BYTES {
+                b.flush_ledger(dir);
+            }
+        }
+    }
+
+    fn flush_ledger(&self, dir: &Path) {
+        if let Ok(mut b) = self.budget.lock() {
+            b.flush_ledger(dir);
+        }
+    }
+}
+
+struct CountingWriter<W: Write> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: Write> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, written: 0 }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Stage 2 + Experiment 9 + Experiment 14: HiState v3 BLAKE3 Paged Radix SSD Prefix Cache.
+/// - Exact full-prefix snapshots (`MISTHS02`) with zero-copy `mmap` hydration
+/// - 1,024-token hash-chained **Paged Radix SSD pages** (`MISTPGK3` SplitZip KV + `MISTPGG3`
+///   Hybrid GDP boundary snapshots) enabling **instant partial-prefix reuse** on branching prompts
+/// - **Bounded RAM LRU (`DEFAULT_MAX_RAM_BYTES = 256 MiB`)** with RAM-first write-back / selective
+///   write policies, rolling 24h SSD write budgets, free-space-aware disk quotas, and TTL expiry.
 pub struct HiStatePrefixCache {
     ram: Arc<Mutex<PrefixRamState>>,
     disk_dir: Option<PathBuf>,
     model_fingerprint: [u8; 32],
+    disk_quota_bytes: u64,
+    write_policy: PrefixCacheWritePolicy,
+    ttl_days: u64,
+    seen_radix_keys: Mutex<HashMap<[u8; 32], u64>>,
+    telemetry: Arc<StorageTelemetry>,
 }
 
 impl Drop for HiStatePrefixCache {
     fn drop(&mut self) {
+        // Under WriteBack / Selective, flush any reused (`hits >= 1`) RAM entries that were not
+        // yet written to disk so hot conversations survive clean server restarts without writing
+        // one-off prompts to SSD.
+        let mut to_flush: Vec<([u8; 32], Vec<u32>, StateSnapshot)> = Vec::new();
         if let Ok(mut g) = self.ram.lock() {
+            if self.disk_dir.is_some() {
+                for (key, entry) in g.ram.drain() {
+                    if !entry.persisted_to_disk && entry.hits >= 1 {
+                        to_flush.push((key, entry.prefix_ids, entry.snap));
+                    }
+                }
+            } else {
+                g.ram.clear();
+            }
             let bytes = g.ram_bytes as u64;
             if bytes > 0 {
                 memory::release_global(MemoryAccount::PrefixRam, bytes);
             }
-            g.ram.clear();
             g.ram_bytes = 0;
+        }
+        if let Some(ref dir) = self.disk_dir {
+            for (key, ids, snap) in to_flush {
+                let _ = self.write_exact_snapshot_to_disk(dir, &key, &ids, &snap);
+            }
+            self.telemetry.flush_ledger(dir);
         }
     }
 }
@@ -66,14 +531,134 @@ impl HiStatePrefixCache {
         Self::with_max_ram_bytes(disk_dir, Self::DEFAULT_MAX_RAM_BYTES)
     }
 
+    pub fn with_max_ram_bytes(disk_dir: Option<PathBuf>, max_ram_bytes: usize) -> Self {
+        Self::with_config(
+            disk_dir,
+            max_ram_bytes,
+            [0u8; 32],
+            PrefixCacheDiskConfig::default(),
+        )
+    }
+
     pub fn with_model_fingerprint(
         disk_dir: Option<PathBuf>,
         max_ram_bytes: usize,
         model_fingerprint: [u8; 32],
     ) -> Self {
-        let mut cache = Self::with_max_ram_bytes(disk_dir, max_ram_bytes);
-        cache.model_fingerprint = model_fingerprint;
+        let cfg =
+            PrefixCacheDiskConfig::from_env_and_overrides(None, None, None).unwrap_or_default();
+        Self::with_config(disk_dir, max_ram_bytes, model_fingerprint, cfg)
+    }
+
+    /// Construct a `HiStatePrefixCache` with explicit disk quota, rolling 24-hour SSD write
+    /// budget, write policy, and TTL configuration.
+    pub fn with_config(
+        disk_dir: Option<PathBuf>,
+        max_ram_bytes: usize,
+        model_fingerprint: [u8; 32],
+        disk_cfg: PrefixCacheDiskConfig,
+    ) -> Self {
+        let explicit_zero_disk =
+            disk_cfg.max_disk_bytes == Some(0) || disk_cfg.max_disk_writes_24h == Some(0);
+        let active_dir = if explicit_zero_disk { None } else { disk_dir };
+
+        let (disk_quota_bytes, disk_write_budget_24h, budget_state) =
+            if let Some(ref dir) = active_dir {
+                let _ = fs::create_dir_all(dir);
+                let vol = crate::weights::detect_volume_space(dir);
+                let quota = disk_cfg
+                    .max_disk_bytes
+                    .unwrap_or_else(|| auto_disk_quota_bytes(vol.map(|(_, avail)| avail)));
+                let budget_cap = match disk_cfg.max_disk_writes_24h {
+                    Some(u64::MAX) => None,
+                    Some(cap) => Some(cap),
+                    None => Some(auto_disk_write_budget_24h(vol.map(|(total, _)| total))),
+                };
+                let ledger = WriteBudgetState::load_from(&dir.join(LEDGER_FILE_NAME));
+                (quota, budget_cap, ledger)
+            } else {
+                (0, Some(0), WriteBudgetState::new())
+            };
+
+        let ram = Arc::new(Mutex::new(PrefixRamState {
+            ram: HashMap::new(),
+            ram_bytes: 0,
+            max_ram_bytes,
+            access_tick: 0,
+        }));
+        if let Some(mgr) = memory::global() {
+            let weak: Weak<Mutex<PrefixRamState>> = Arc::downgrade(&ram);
+            mgr.register_reclaimer(MemoryAccount::PrefixRam, move |need| {
+                let Some(ram) = weak.upgrade() else {
+                    return 0;
+                };
+                let Ok(mut g) = ram.lock() else {
+                    return 0;
+                };
+                let mut freed = 0u64;
+                while freed < need {
+                    let victim = g
+                        .ram
+                        .iter()
+                        .min_by_key(|(_, e)| e.last_tick)
+                        .map(|(k, _)| *k);
+                    let Some(key) = victim else {
+                        break;
+                    };
+                    if let Some(entry) = g.ram.remove(&key) {
+                        g.ram_bytes = g.ram_bytes.saturating_sub(entry.bytes);
+                        freed = freed.saturating_add(entry.bytes as u64);
+                    } else {
+                        break;
+                    }
+                }
+                freed
+            });
+        }
+
+        let telemetry = Arc::new(StorageTelemetry {
+            disk_enabled: active_dir.is_some(),
+            write_policy: disk_cfg.write_policy,
+            ram_cap_bytes: max_ram_bytes,
+            disk_quota_bytes,
+            disk_write_budget_24h,
+            min_free_disk_bytes: disk_cfg.min_free_disk_bytes,
+            ttl_days: disk_cfg.ttl_days,
+            disk_writes_session_bytes: AtomicU64::new(0),
+            disk_writes_skipped_budget: AtomicU64::new(0),
+            disk_writes_skipped_policy: AtomicU64::new(0),
+            disk_tokens_reused: AtomicU64::new(0),
+            ram_tokens_reused: AtomicU64::new(0),
+            budget: Mutex::new(budget_state),
+            ram: Arc::downgrade(&ram),
+        });
+
+        let cache = Self {
+            ram,
+            disk_dir: active_dir,
+            model_fingerprint,
+            disk_quota_bytes,
+            write_policy: disk_cfg.write_policy,
+            ttl_days: disk_cfg.ttl_days,
+            seen_radix_keys: Mutex::new(HashMap::new()),
+            telemetry,
+        };
+        if let Some(ref dir) = cache.disk_dir {
+            cache.startup_hygiene(dir);
+        }
         cache
+    }
+
+    pub fn telemetry(&self) -> Arc<StorageTelemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
+    pub fn storage_stats(&self) -> StorageStats {
+        self.telemetry.snapshot()
+    }
+
+    pub fn disk_writes_session_bytes(&self) -> u64 {
+        self.telemetry.disk_writes_session_bytes()
     }
 
     pub fn model_fingerprint(&self) -> &[u8; 32] {
@@ -83,7 +668,7 @@ impl HiStatePrefixCache {
     /// Compute a stable 256-bit BLAKE3 fingerprint for a checkpoint directory (`params.json`
     /// contents + `tekken.json` length + sorted `*.safetensors` names and byte lengths) so
     /// different models/checkpoints sharing `~/.cache/mist/prefix-cache` can never collide.
-    pub fn compute_model_fingerprint(model_dir: &std::path::Path) -> [u8; 32] {
+    pub fn compute_model_fingerprint(model_dir: &Path) -> [u8; 32] {
         let mut buf = Vec::with_capacity(4096);
         buf.extend_from_slice(b"MIST_MODEL_FP_V1\0");
         if let Ok(params_bytes) = fs::read(model_dir.join("params.json")) {
@@ -120,53 +705,6 @@ impl HiStatePrefixCache {
     /// prefill chunk boundaries so each page boundary emits an exact snapshot).
     pub fn has_disk_cache(&self) -> bool {
         self.disk_dir.is_some()
-    }
-
-    pub fn with_max_ram_bytes(disk_dir: Option<PathBuf>, max_ram_bytes: usize) -> Self {
-        if let Some(ref dir) = disk_dir {
-            let _ = fs::create_dir_all(dir);
-        }
-        let ram = Arc::new(Mutex::new(PrefixRamState {
-            ram: HashMap::new(),
-            ram_bytes: 0,
-            max_ram_bytes,
-            access_tick: 0,
-        }));
-        if let Some(mgr) = memory::global() {
-            let weak: Weak<Mutex<PrefixRamState>> = Arc::downgrade(&ram);
-            mgr.register_reclaimer(MemoryAccount::PrefixRam, move |need| {
-                let Some(ram) = weak.upgrade() else {
-                    return 0;
-                };
-                let Ok(mut g) = ram.lock() else {
-                    return 0;
-                };
-                let mut freed = 0u64;
-                while freed < need {
-                    let victim = g
-                        .ram
-                        .iter()
-                        .min_by_key(|(_, (_, _, _, tick))| *tick)
-                        .map(|(k, (_, _, bytes, _))| (*k, *bytes));
-                    let Some((key, bytes)) = victim else {
-                        break;
-                    };
-                    if let Some((_, _, old_bytes, _)) = g.ram.remove(&key) {
-                        g.ram_bytes = g.ram_bytes.saturating_sub(old_bytes);
-                        freed = freed.saturating_add(old_bytes as u64);
-                    } else {
-                        break;
-                    }
-                    let _ = bytes;
-                }
-                freed
-            });
-        }
-        Self {
-            ram,
-            disk_dir,
-            model_fingerprint: [0u8; 32],
-        }
     }
 
     #[allow(dead_code)]
@@ -217,25 +755,89 @@ impl HiStatePrefixCache {
         h
     }
 
+    /// Record a radix page key observation and return whether the active write policy allows
+    /// persisting it to SSD (`Selective` requires `seen >= 2`).
+    fn should_persist_radix_key(&self, key: &[u8; 32]) -> bool {
+        if self.write_policy != PrefixCacheWritePolicy::Selective {
+            return true;
+        }
+        let Ok(mut seen) = self.seen_radix_keys.lock() else {
+            return false;
+        };
+        if seen.len() >= MAX_SEEN_RADIX_KEYS && !seen.contains_key(key) {
+            // Simple bounded clear to avoid unbounded growth in long-running servers.
+            seen.clear();
+        }
+        let count = seen.entry(*key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count >= 2
+    }
+
+    fn estimate_radix_kv_page_bytes(state: &ModelState, end_tok: usize) -> u64 {
+        let pt = Self::RADIX_PAGE_TOKENS as u64;
+        if let Some(ref m) = state.metal {
+            let layers = m.dsa.len() as u64 + u64::from(m.mtp_dsa.len >= end_tok);
+            // ~85% SplitZip F32: 2.5 KiB/tok/layer raw -> ~2.18 KiB/tok/layer
+            layers * pt * (256 * 2 + 128) * 4 * 85 / 100
+        } else {
+            let per_tok: u64 = state
+                .dsa
+                .iter()
+                .map(|d| ((2 * d.head_dim + d.idx_head_dim) * 4) as u64)
+                .sum();
+            let mtp_tok = if state.mtp_dsa.len >= end_tok {
+                ((2 * state.mtp_dsa.head_dim + state.mtp_dsa.idx_head_dim) * 4) as u64
+            } else {
+                0
+            };
+            (per_tok + mtp_tok) * pt * 85 / 100
+        }
+    }
+
+    fn estimate_radix_gdp_bytes(state: &ModelState) -> u64 {
+        let raw: u64 = if let Some(ref m) = state.metal {
+            m.gdp
+                .iter()
+                .map(|g| {
+                    (g.q_conv.byte_len()
+                        + g.k_conv.byte_len()
+                        + g.v_conv.byte_len()
+                        + g.ssm.byte_len()) as u64
+                })
+                .sum()
+        } else {
+            state.gdp.iter().map(|g| g.memory_bytes() as u64).sum()
+        };
+        raw * 85 / 100
+    }
+
     fn write_radix_kv_page(
-        dir: &std::path::Path,
+        &self,
+        dir: &Path,
         key: &[u8; 32],
         start_tok: usize,
         state: &ModelState,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let pt = Self::RADIX_PAGE_TOKENS;
         let end_tok = start_tok + pt;
         let tag = hex16(key);
         let kv_path = dir.join(format!("page_{tag}_kv.bin"));
         if kv_path.exists() {
-            return Ok(());
+            return Ok(true);
+        }
+        let est = Self::estimate_radix_kv_page_bytes(state, end_tok);
+        if !self.telemetry.can_write(dir, est) {
+            self.telemetry
+                .disk_writes_skipped_budget
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
         }
 
         // Stream ONLY this page's 1,024 tokens of DSA KV + mtp_dsa KV via SplitZip F32!
         let kv_tmp = kv_path.with_extension("tmp");
-        {
+        let bytes_written = {
             let f = File::create(&kv_tmp)?;
-            let mut w = BufWriter::with_capacity(1024 * 1024, f);
+            let mut w = CountingWriter::new(BufWriter::with_capacity(1024 * 1024, f));
             w.write_all(b"MISTPGK3")?;
             w.write_all(key)?;
             w.write_all(&(pt as u32).to_le_bytes())?;
@@ -284,9 +886,11 @@ impl HiStatePrefixCache {
                 }
             }
             w.flush()?;
-        }
+            w.written
+        };
         fs::rename(&kv_tmp, &kv_path)?;
-        Ok(())
+        self.telemetry.record_write(dir, bytes_written);
+        Ok(true)
     }
 
     /// Save one 1,024-token BLAKE3-chained Radix Page (`page_<hash>_kv.bin` SplitZip F32 KV
@@ -319,6 +923,12 @@ impl HiStatePrefixCache {
         if kv_path.exists() && gdp_path.exists() && !prior_missing {
             return Ok(key);
         }
+        if !self.should_persist_radix_key(&key) {
+            self.telemetry
+                .disk_writes_skipped_policy
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(key);
+        }
 
         // Reserve transient budget for the bounded per-page staging buffers before allocating.
         // Each layer is compressed and streamed to disk one at a time (no giant in-RAM page Vec).
@@ -326,38 +936,48 @@ impl HiStatePrefixCache {
         let _transient = memory::reserve_transient(scratch_bytes, "radix page save")?;
 
         // Backfill any missing earlier KV pages from `state` so the chain is contiguous on disk.
+        let mut chain_ok = true;
         if prior_missing {
             let mut chain = self.model_fingerprint;
             for p in 0..(start_tok / pt) {
                 chain = Self::chain_page_key(&chain, &prefix_so_far[p * pt..(p + 1) * pt])?;
-                Self::write_radix_kv_page(dir, &chain, p * pt, state)?;
+                if !self.write_radix_kv_page(dir, &chain, p * pt, state)? {
+                    chain_ok = false;
+                    break;
+                }
             }
         }
 
-        // 1. Stream ONLY this page's 1,024 tokens of DSA KV + mtp_dsa KV via SplitZip F32!
-        Self::write_radix_kv_page(dir, &key, start_tok, state)?;
-
-        // 2. Stream Hybrid GDP Boundary Snapshot at `end_tok` via SplitZip F32!
-        Self::write_radix_gdp_checkpoint(dir, &key, end_tok, state)?;
-        Self::prune_disk_cache_if_needed(dir);
+        if chain_ok && self.write_radix_kv_page(dir, &key, start_tok, state)? {
+            let _ = self.write_radix_gdp_checkpoint(dir, &key, end_tok, state)?;
+        }
+        self.prune_disk_cache_if_needed(dir);
         Ok(key)
     }
 
     fn write_radix_gdp_checkpoint(
-        dir: &std::path::Path,
+        &self,
+        dir: &Path,
         key: &[u8; 32],
         end_tok: usize,
         state: &ModelState,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tag = hex16(key);
         let gdp_path = dir.join(format!("page_{tag}_gdp.bin"));
         if gdp_path.exists() {
-            return Ok(());
+            return Ok(true);
+        }
+        let est = Self::estimate_radix_gdp_bytes(state);
+        if !self.telemetry.can_write(dir, est) {
+            self.telemetry
+                .disk_writes_skipped_budget
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
         }
         let gdp_tmp = gdp_path.with_extension("tmp");
-        {
+        let bytes_written = {
             let f = File::create(&gdp_tmp)?;
-            let mut w = BufWriter::with_capacity(1024 * 1024, f);
+            let mut w = CountingWriter::new(BufWriter::with_capacity(1024 * 1024, f));
             w.write_all(b"MISTPGG3")?;
             w.write_all(key)?;
             w.write_all(&(end_tok as u64).to_le_bytes())?;
@@ -389,9 +1009,11 @@ impl HiStatePrefixCache {
                 &splitzip_f32_compress(&state.scratch.last_hidden_pre_norm)?,
             )?;
             w.flush()?;
-        }
+            w.written
+        };
         fs::rename(&gdp_tmp, &gdp_path)?;
-        Ok(())
+        self.telemetry.record_write(dir, bytes_written);
+        Ok(true)
     }
 
     /// Exp 27: Emit all completed 1,024-token `_kv.bin` radix pages across `[prev_pos .. end_tok)`
@@ -420,6 +1042,40 @@ impl HiStatePrefixCache {
             return Ok(key);
         };
 
+        // Always compute the exact BLAKE3 chain keys for this range up front so callers keep a
+        // consistent chain even when policy/budget skips writing some or all pages.
+        let mut range_pages: Vec<(usize, [u8; 32])> = Vec::with_capacity((end_tok - prev_pos) / pt);
+        let mut key = *prev_key;
+        for s in (prev_pos..end_tok).step_by(pt) {
+            key = Self::chain_page_key(&key, &prefix_so_far[s..s + pt])?;
+            range_pages.push((s, key));
+        }
+
+        // Under Selective policy, check which pages in this range have reached hit_threshold >= 2.
+        let mut persist_up_to = 0usize;
+        if self.write_policy == PrefixCacheWritePolicy::Selective {
+            for (idx, (_, pk)) in range_pages.iter().enumerate() {
+                if self.should_persist_radix_key(pk) {
+                    persist_up_to = idx + 1;
+                } else {
+                    // Chain must stay contiguous from page 0; stop persisting after the first
+                    // unseen page while still recording observations for the remaining pages.
+                    for (_, rem_k) in &range_pages[idx + 1..] {
+                        let _ = self.should_persist_radix_key(rem_k);
+                    }
+                    break;
+                }
+            }
+            if persist_up_to == 0 {
+                self.telemetry
+                    .disk_writes_skipped_policy
+                    .fetch_add(range_pages.len() as u64, Ordering::Relaxed);
+                return Ok(key);
+            }
+        } else {
+            persist_up_to = range_pages.len();
+        }
+
         let scratch_bytes = (pt * (256 * 2 + 128) * 8 + 4 * 1024 * 1024) as u64;
         let _transient = memory::reserve_transient(scratch_bytes, "radix chunk range save")?;
 
@@ -428,41 +1084,74 @@ impl HiStatePrefixCache {
             && !dir
                 .join(format!("page_{}_kv.bin", hex16(prev_key)))
                 .exists();
+        let mut chain_ok = true;
         if prior_missing {
             let mut chain = self.model_fingerprint;
             for p in 0..(prev_pos / pt) {
                 chain = Self::chain_page_key(&chain, &prefix_so_far[p * pt..(p + 1) * pt])?;
-                Self::write_radix_kv_page(dir, &chain, p * pt, state)?;
+                if !self.write_radix_kv_page(dir, &chain, p * pt, state)? {
+                    chain_ok = false;
+                    break;
+                }
             }
         }
 
-        let mut key = *prev_key;
-        for s in (prev_pos..end_tok).step_by(pt) {
-            key = Self::chain_page_key(&key, &prefix_so_far[s..s + pt])?;
-            Self::write_radix_kv_page(dir, &key, s, state)?;
+        let mut wrote_any = false;
+        let mut all_persisted = chain_ok && persist_up_to == range_pages.len();
+        if chain_ok {
+            for &(s, ref pk) in &range_pages[..persist_up_to] {
+                if !self.write_radix_kv_page(dir, pk, s, state)? {
+                    all_persisted = false;
+                    break;
+                }
+                wrote_any = true;
+            }
         }
 
         let crossed_16k = (end_tok / 16_384) > (prev_pos / 16_384);
         let want_gdp = force_gdp || end_tok <= 65_536 || crossed_16k;
-        if want_gdp && state.pos == end_tok {
-            Self::write_radix_gdp_checkpoint(dir, &key, end_tok, state)?;
+        if all_persisted && want_gdp && state.pos == end_tok {
+            let _ = self.write_radix_gdp_checkpoint(dir, &key, end_tok, state)?;
+            wrote_any = true;
         }
-        Self::prune_disk_cache_if_needed(dir);
+        if wrote_any {
+            self.prune_disk_cache_if_needed(dir);
+        }
         Ok(key)
     }
 
-    /// Exp 27: Bounded mtime-LRU disk quota for `HiState v3` (`MIST_PREFIX_CACHE_MAX_GB`, default 64 GiB).
-    fn prune_disk_cache_if_needed(dir: &std::path::Path) {
-        let max_gb: u64 = std::env::var("MIST_PREFIX_CACHE_MAX_GB")
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(64);
-        if max_gb == 0 {
+    fn startup_hygiene(&self, dir: &Path) {
+        let now = SystemTime::now();
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                    if let Ok(md) = ent.metadata() {
+                        let age = md
+                            .modified()
+                            .ok()
+                            .and_then(|mt| now.duration_since(mt).ok())
+                            .unwrap_or(Duration::ZERO);
+                        if age >= ORPHAN_TMP_AGE {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+        self.prune_disk_cache_if_needed(dir);
+    }
+
+    /// Bounded mtime-LRU disk quota + optional TTL expiry for `HiState v3`.
+    fn prune_disk_cache_if_needed(&self, dir: &Path) {
+        let max_bytes = self.disk_quota_bytes;
+        let ttl_secs = self.ttl_days.saturating_mul(86_400);
+        if max_bytes == 0 && ttl_secs == 0 {
             return;
         }
-        let max_bytes = max_gb.saturating_mul(1024 * 1024 * 1024);
         let Ok(rd) = fs::read_dir(dir) else { return };
-        let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+        let now = SystemTime::now();
+        let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         let mut total: u64 = 0;
         for ent in rd.flatten() {
             let p = ent.path();
@@ -472,13 +1161,20 @@ impl HiStatePrefixCache {
             if let Ok(md) = ent.metadata() {
                 if md.is_file() {
                     let len = md.len();
+                    let mt = md.modified().unwrap_or(UNIX_EPOCH);
+                    if ttl_secs > 0 {
+                        if let Ok(age) = now.duration_since(mt) {
+                            if age.as_secs() > ttl_secs && fs::remove_file(&p).is_ok() {
+                                continue;
+                            }
+                        }
+                    }
                     total = total.saturating_add(len);
-                    let mt = md.modified().unwrap_or(std::time::UNIX_EPOCH);
                     files.push((mt, len, p));
                 }
             }
         }
-        if total <= max_bytes {
+        if max_bytes == 0 || total <= max_bytes {
             return;
         }
         files.sort_by_key(|(mt, _, _)| *mt);
@@ -495,7 +1191,7 @@ impl HiStatePrefixCache {
 
     fn try_restore_exact_disk(
         &self,
-        dir: &std::path::Path,
+        dir: &Path,
         prefix: &[u32],
         state: &mut ModelState,
     ) -> Result<bool> {
@@ -504,7 +1200,12 @@ impl HiStatePrefixCache {
         if let Ok(file) = File::open(&b3_path) {
             if let Ok(mmap) = unsafe { Mmap::map(&file) } {
                 match self.try_restore_deserialized(&mmap, prefix, state) {
-                    Ok(true) => return Ok(true),
+                    Ok(true) => {
+                        self.telemetry
+                            .disk_tokens_reused
+                            .fetch_add(prefix.len() as u64, Ordering::Relaxed);
+                        return Ok(true);
+                    }
                     Ok(false) => {}
                     Err(e) if memory::is_allocation_error(&e) => {
                         state.reset();
@@ -520,7 +1221,12 @@ impl HiStatePrefixCache {
             if let Ok(file) = File::open(&leg_path) {
                 if let Ok(mmap) = unsafe { Mmap::map(&file) } {
                     match self.try_restore_deserialized(&mmap, prefix, state) {
-                        Ok(true) => return Ok(true),
+                        Ok(true) => {
+                            self.telemetry
+                                .disk_tokens_reused
+                                .fetch_add(prefix.len() as u64, Ordering::Relaxed);
+                            return Ok(true);
+                        }
                         Ok(false) => {}
                         Err(e) if memory::is_allocation_error(&e) => {
                             state.reset();
@@ -538,7 +1244,7 @@ impl HiStatePrefixCache {
     /// (`page_<tag>_gdp.bin`).
     fn find_radix_page_keys(
         &self,
-        dir: &std::path::Path,
+        dir: &Path,
         prompt_ids: &[u32],
         max_pages: usize,
     ) -> Result<Vec<[u8; 32]>> {
@@ -578,11 +1284,11 @@ impl HiStatePrefixCache {
         let mut best_ram_len = 0usize;
         let mut best_ram_key: Option<[u8; 32]> = None;
         if let Ok(g) = self.ram.lock() {
-            for (key, (stored_ids, _, _, _)) in g.ram.iter() {
-                let l = stored_ids.len();
+            for (key, entry) in g.ram.iter() {
+                let l = entry.prefix_ids.len();
                 if l > best_ram_len
                     && l < prompt_ids.len()
-                    && &prompt_ids[..l] == stored_ids.as_slice()
+                    && &prompt_ids[..l] == entry.prefix_ids.as_slice()
                 {
                     best_ram_len = l;
                     best_ram_key = Some(*key);
@@ -602,7 +1308,7 @@ impl HiStatePrefixCache {
 
         let mut tried_radix = false;
         if let Some(ref dir) = self.disk_dir {
-            // 2. Check exact full-prefix SSD snapshot (`MISTHS03` BLAKE3 or legacy `MISTHS02`) via mmap!
+            // 2. Check exact full-prefix SSD snapshot (`MISTHS02`) via mmap!
             if prefix.len() > best_ram_len && self.try_restore_exact_disk(dir, prefix, state)? {
                 return Ok(prefix.len());
             }
@@ -616,7 +1322,12 @@ impl HiStatePrefixCache {
                 let radix_len = matched_keys.len() * pt;
                 if radix_len > best_ram_len {
                     match self.hydrate_radix_pages(dir, &matched_keys, state) {
-                        Ok(()) => return Ok(radix_len),
+                        Ok(()) => {
+                            self.telemetry
+                                .disk_tokens_reused
+                                .fetch_add(radix_len as u64, Ordering::Relaxed);
+                            return Ok(radix_len);
+                        }
                         Err(_) => state.reset(),
                     }
                 }
@@ -636,8 +1347,14 @@ impl HiStatePrefixCache {
                     if max_pages > 0 {
                         let matched_keys = self.find_radix_page_keys(dir, prompt_ids, max_pages)?;
                         if !matched_keys.is_empty() {
+                            let radix_len = matched_keys.len() * pt;
                             match self.hydrate_radix_pages(dir, &matched_keys, state) {
-                                Ok(()) => return Ok(matched_keys.len() * pt),
+                                Ok(()) => {
+                                    self.telemetry
+                                        .disk_tokens_reused
+                                        .fetch_add(radix_len as u64, Ordering::Relaxed);
+                                    return Ok(radix_len);
+                                }
                                 Err(_) => state.reset(),
                             }
                         }
@@ -685,11 +1402,15 @@ impl HiStatePrefixCache {
             let Some(entry) = g.ram.remove(key) else {
                 return Ok(false);
             };
-            g.ram_bytes = g.ram_bytes.saturating_sub(entry.2);
+            g.ram_bytes = g.ram_bytes.saturating_sub(entry.bytes);
             entry
         };
-        let (ids, snap, bytes, _) = taken;
-        let len = ids.len();
+        let len = taken.prefix_ids.len();
+        let bytes = taken.bytes;
+        let next_hits = taken.hits.saturating_add(1);
+        let persisted = taken.persisted_to_disk;
+        let ids = taken.prefix_ids;
+        let snap = taken.snap;
         memory::release_global(MemoryAccount::PrefixRam, bytes as u64);
         let _guard = match memory::reserve_transient(bytes as u64, "prefix RAM restore temp") {
             Ok(g) => g,
@@ -699,14 +1420,18 @@ impl HiStatePrefixCache {
         let restore_res = state.restore(&snap);
         drop(_guard);
         match restore_res {
-            Ok(()) => {}
+            Ok(()) => {
+                self.telemetry
+                    .ram_tokens_reused
+                    .fetch_add(len as u64, Ordering::Relaxed);
+            }
             Err(e) if memory::is_allocation_error(&e) => {
                 state.reset();
                 return Ok(false);
             }
             Err(e) => return Err(e),
         }
-        if let Err(e) = self.insert_ram_bounded(*key, ids, snap) {
+        if let Err(e) = self.insert_ram_bounded_with_meta(*key, ids, snap, next_hits, persisted) {
             if memory::is_allocation_error(&e) {
                 return Ok(true);
             }
@@ -717,7 +1442,7 @@ impl HiStatePrefixCache {
 
     fn hydrate_radix_pages(
         &self,
-        dir: &std::path::Path,
+        dir: &Path,
         keys: &[[u8; 32]],
         state: &mut ModelState,
     ) -> Result<()> {
@@ -868,6 +1593,42 @@ impl HiStatePrefixCache {
         Ok(())
     }
 
+    fn write_exact_snapshot_to_disk(
+        &self,
+        dir: &Path,
+        key: &[u8; 32],
+        prefix_ids: &[u32],
+        snap: &StateSnapshot,
+    ) -> Result<bool> {
+        let path = dir.join(format!(
+            "histate_b3_{}_{}.bin",
+            hex16(key),
+            prefix_ids.len()
+        ));
+        if path.exists() {
+            return Ok(true);
+        }
+        let est = (snap.approx_memory_bytes() + prefix_ids.len() * 4 + 4096) as u64;
+        if !self.telemetry.can_write(dir, est) {
+            self.telemetry
+                .disk_writes_skipped_budget
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let tmp = path.with_extension("tmp");
+        let bytes_written = {
+            let f = File::create(&tmp)?;
+            let mut w = CountingWriter::new(BufWriter::with_capacity(1024 * 1024, f));
+            write_snapshot(&mut w, prefix_ids, snap)?;
+            w.flush()?;
+            w.written
+        };
+        fs::rename(&tmp, &path)?;
+        self.telemetry.record_write(dir, bytes_written);
+        self.prune_disk_cache_if_needed(dir);
+        Ok(true)
+    }
+
     pub fn save_prefix(&mut self, prefix_ids: &[u32], state: &mut ModelState) -> Result<()> {
         if prefix_ids.is_empty() {
             return Ok(());
@@ -894,40 +1655,51 @@ impl HiStatePrefixCache {
             Err(e) if memory::is_allocation_error(&e) => return Ok(()),
             Err(e) => return Err(e),
         };
+        let mut persisted = false;
         if let Some(ref dir) = self.disk_dir {
-            let path = dir.join(format!(
-                "histate_b3_{}_{}.bin",
-                hex16(&key),
-                prefix_ids.len()
-            ));
-            let tmp = path.with_extension("tmp");
-            let f = File::create(&tmp)?;
-            let mut w = BufWriter::with_capacity(1024 * 1024, f);
-            write_snapshot(&mut w, prefix_ids, &snap)?;
-            w.flush()?;
-            drop(w);
-            fs::rename(&tmp, &path)?;
+            if self.write_policy == PrefixCacheWritePolicy::WriteThrough {
+                persisted = self.write_exact_snapshot_to_disk(dir, &key, prefix_ids, &snap)?;
+            } else {
+                // RAM-first WriteBack / Selective: keep exact snapshots in RAM without hitting SSD
+                // on first sight; only reused entries (`hits >= 1`) flush on eviction or shutdown.
+                self.telemetry
+                    .disk_writes_skipped_policy
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         let mut ids = memory::try_vec_with_capacity(prefix_ids.len(), "prefix ids")?;
         ids.extend_from_slice(prefix_ids);
         drop(_snap_guard);
-        match self.insert_ram_bounded(key, ids, snap) {
+        match self.insert_ram_bounded_with_meta(key, ids, snap, 0, persisted) {
             Ok(()) => Ok(()),
             Err(e) if memory::is_allocation_error(&e) => Ok(()),
             Err(e) => Err(e),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn insert_ram_bounded(
         &self,
         key: [u8; 32],
         prefix_ids: Vec<u32>,
         snap: StateSnapshot,
     ) -> Result<()> {
+        self.insert_ram_bounded_with_meta(key, prefix_ids, snap, 0, false)
+    }
+
+    fn insert_ram_bounded_with_meta(
+        &self,
+        key: [u8; 32],
+        prefix_ids: Vec<u32>,
+        snap: StateSnapshot,
+        hits: u64,
+        persisted_to_disk: bool,
+    ) -> Result<()> {
         let entry_bytes = snap
             .approx_memory_bytes()
             .saturating_add(prefix_ids.len().saturating_mul(4));
         let mut to_release = 0u64;
+        let mut evicted_for_writeback: Vec<([u8; 32], Vec<u32>, StateSnapshot)> = Vec::new();
         {
             let mut g = self
                 .ram
@@ -936,20 +1708,23 @@ impl HiStatePrefixCache {
             if entry_bytes > g.max_ram_bytes {
                 return Ok(());
             }
-            if let Some((_, _, old_bytes, _)) = g.ram.remove(&key) {
-                g.ram_bytes = g.ram_bytes.saturating_sub(old_bytes);
-                to_release = to_release.saturating_add(old_bytes as u64);
+            if let Some(old) = g.ram.remove(&key) {
+                g.ram_bytes = g.ram_bytes.saturating_sub(old.bytes);
+                to_release = to_release.saturating_add(old.bytes as u64);
             }
             while g.ram_bytes.saturating_add(entry_bytes) > g.max_ram_bytes {
                 let victim = g
                     .ram
                     .iter()
-                    .min_by_key(|(_, (_, _, _, tick))| *tick)
+                    .min_by_key(|(_, e)| e.last_tick)
                     .map(|(k, _)| *k);
                 if let Some(evict_key) = victim {
-                    if let Some((_, _, old_b, _)) = g.ram.remove(&evict_key) {
-                        g.ram_bytes = g.ram_bytes.saturating_sub(old_b);
-                        to_release = to_release.saturating_add(old_b as u64);
+                    if let Some(old) = g.ram.remove(&evict_key) {
+                        g.ram_bytes = g.ram_bytes.saturating_sub(old.bytes);
+                        to_release = to_release.saturating_add(old.bytes as u64);
+                        if self.disk_dir.is_some() && !old.persisted_to_disk && old.hits >= 1 {
+                            evicted_for_writeback.push((evict_key, old.prefix_ids, old.snap));
+                        }
                     }
                 } else {
                     break;
@@ -959,12 +1734,18 @@ impl HiStatePrefixCache {
         if to_release > 0 {
             memory::release_global(MemoryAccount::PrefixRam, to_release);
         }
+        if let Some(ref dir) = self.disk_dir {
+            for (ek, eids, esnap) in evicted_for_writeback {
+                let _ = self.write_exact_snapshot_to_disk(dir, &ek, &eids, &esnap);
+            }
+        }
         memory::charge_global(
             MemoryAccount::PrefixRam,
             entry_bytes as u64,
             "prefix cache RAM",
         )?;
         let mut evicted_after = 0u64;
+        let mut evicted_after_wb: Vec<([u8; 32], Vec<u32>, StateSnapshot)> = Vec::new();
         {
             let mut g = self
                 .ram
@@ -974,12 +1755,15 @@ impl HiStatePrefixCache {
                 let victim = g
                     .ram
                     .iter()
-                    .min_by_key(|(_, (_, _, _, tick))| *tick)
+                    .min_by_key(|(_, e)| e.last_tick)
                     .map(|(k, _)| *k);
                 if let Some(evict_key) = victim {
-                    if let Some((_, _, old_b, _)) = g.ram.remove(&evict_key) {
-                        g.ram_bytes = g.ram_bytes.saturating_sub(old_b);
-                        evicted_after = evicted_after.saturating_add(old_b as u64);
+                    if let Some(old) = g.ram.remove(&evict_key) {
+                        g.ram_bytes = g.ram_bytes.saturating_sub(old.bytes);
+                        evicted_after = evicted_after.saturating_add(old.bytes as u64);
+                        if self.disk_dir.is_some() && !old.persisted_to_disk && old.hits >= 1 {
+                            evicted_after_wb.push((evict_key, old.prefix_ids, old.snap));
+                        }
                     }
                 } else {
                     break;
@@ -988,10 +1772,25 @@ impl HiStatePrefixCache {
             g.access_tick += 1;
             let tick = g.access_tick;
             g.ram_bytes = g.ram_bytes.saturating_add(entry_bytes);
-            g.ram.insert(key, (prefix_ids, snap, entry_bytes, tick));
+            g.ram.insert(
+                key,
+                RamCacheEntry {
+                    prefix_ids,
+                    snap,
+                    bytes: entry_bytes,
+                    last_tick: tick,
+                    hits,
+                    persisted_to_disk,
+                },
+            );
         }
         if evicted_after > 0 {
             memory::release_global(MemoryAccount::PrefixRam, evicted_after);
+        }
+        if let Some(ref dir) = self.disk_dir {
+            for (ek, eids, esnap) in evicted_after_wb {
+                let _ = self.write_exact_snapshot_to_disk(dir, &ek, &eids, &esnap);
+            }
         }
         Ok(())
     }

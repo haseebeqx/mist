@@ -1149,6 +1149,7 @@ fn run_decode<'a, E: ExpertStore>(
         mtp_accepted: outcome.mtp_accepted,
         expert_hit_pct,
         ssd_read_bytes: es.bytes_ssd_read,
+        ssd_write_bytes: 0,
         state_bytes: state.state_memory_bytes(),
     })
 }
@@ -1184,6 +1185,7 @@ pub(super) fn make_cancelled_stats<E: ExpertStore>(
         mtp_accepted: 0,
         expert_hit_pct,
         ssd_read_bytes: es.bytes_ssd_read,
+        ssd_write_bytes: state.kv_spill_write_bytes(),
         state_bytes: state.state_memory_bytes(),
     }
 }
@@ -1205,7 +1207,9 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
     tx: &mpsc::UnboundedSender<GenerateEvent>,
     shutdown: &AtomicBool,
 ) -> Result<GenerateStats> {
-    match run_prefill(
+    let prefix_writes_start = prefix_cache.disk_writes_session_bytes();
+    let kv_spill_writes_start = state.kv_spill_write_bytes();
+    let mut stats = match run_prefill(
         model,
         state,
         prefix_cache,
@@ -1218,7 +1222,7 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
         tx,
         shutdown,
     )? {
-        PrefillOutcome::Cancelled(stats) => Ok(stats),
+        PrefillOutcome::Cancelled(stats) => stats,
         PrefillOutcome::Ready(p) => run_decode(
             model,
             tokenizer,
@@ -1233,6 +1237,14 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
             keep_session_eos,
             tx,
             shutdown,
-        ),
-    }
+        )?,
+    };
+    let prefix_delta = prefix_cache
+        .disk_writes_session_bytes()
+        .saturating_sub(prefix_writes_start);
+    let spill_delta = state
+        .kv_spill_write_bytes()
+        .saturating_sub(kv_spill_writes_start);
+    stats.ssd_write_bytes = prefix_delta.saturating_add(spill_delta);
+    Ok(stats)
 }

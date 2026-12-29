@@ -121,6 +121,39 @@ pub fn detect_auto_headroom_bytes(_total_ram_bytes: u64) -> u64 {
     8u64 * 1024 * 1024 * 1024
 }
 
+/// Detect `(total_bytes, available_bytes)` on the volume containing `path` (walking up to the
+/// nearest existing ancestor directory when `path` does not exist yet).
+#[cfg(target_os = "macos")]
+pub fn detect_volume_space(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn mist_macos_volume_space(
+            path: *const c_char,
+            total_out: *mut u64,
+            avail_out: *mut u64,
+        ) -> c_int;
+    }
+    let mut cur = path;
+    while !cur.exists() {
+        cur = cur.parent()?;
+    }
+    let cpath = CString::new(cur.as_os_str().as_bytes()).ok()?;
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    let rc = unsafe { mist_macos_volume_space(cpath.as_ptr(), &mut total, &mut avail) };
+    if rc == 0 && total > 0 {
+        Some((total, avail))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn detect_volume_space(_path: &std::path::Path) -> Option<(u64, u64)> {
+    None
+}
+
 pub fn parse_byte_size(input: &str) -> Result<u64> {
     let s = input.trim();
     if s.is_empty() {

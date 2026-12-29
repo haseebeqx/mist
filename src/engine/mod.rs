@@ -22,7 +22,7 @@ use crate::bench::{BenchConfig, BenchEvent};
 use crate::config::{MistralParams, VisionEncoderConfig};
 use crate::output::OutputDelta;
 use crate::prompt::RawChatMessage;
-use crate::state::ModelState;
+use crate::state::{ModelState, PrefixCacheDiskConfig, StorageStats, StorageTelemetry};
 use crate::tokenizer::{ModelSettings, TekkenTokenizer};
 use crate::weights::MemoryPlan;
 
@@ -49,6 +49,8 @@ pub struct EngineConfig {
     pub headroom_bytes: Option<u64>,
     /// Directory for BLAKE3 Paged Radix SSD Prefix Cache (`None` disables disk persistence).
     pub prefix_cache_dir: Option<PathBuf>,
+    /// SSD endurance & disk persistence policy for `HiState v3` prefix caching.
+    pub prefix_cache_disk: PrefixCacheDiskConfig,
     /// Force pure CPU backend (`SpinPool` NEON + Apple AMX) instead of Direct Metal 3 GPU.
     pub force_cpu: bool,
     /// Maximum concurrent active sessions (`None` = auto-calibrated by RAM & expert residency:
@@ -62,6 +64,7 @@ impl Default for EngineConfig {
             model_dir: None,
             headroom_bytes: None,
             prefix_cache_dir: default_prefix_cache_dir(),
+            prefix_cache_disk: PrefixCacheDiskConfig::default(),
             force_cpu: false,
             max_sessions: None,
         }
@@ -198,6 +201,7 @@ pub struct GenerateStats {
     pub mtp_accepted: u64,
     pub expert_hit_pct: f64,
     pub ssd_read_bytes: u64,
+    pub ssd_write_bytes: u64,
     pub state_bytes: usize,
 }
 
@@ -230,6 +234,7 @@ pub(super) struct EngineReady {
     pub(super) vision_cfg: Option<VisionEncoderConfig>,
     pub(super) active_sessions: Arc<AtomicUsize>,
     pub(super) queued_sessions: Arc<AtomicUsize>,
+    pub(super) storage_telemetry: Arc<StorageTelemetry>,
 }
 
 /// Live concurrent-session telemetry snapshot.
@@ -250,6 +255,7 @@ pub struct EngineHandle {
     shutdown: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
     queued_sessions: Arc<AtomicUsize>,
+    storage_telemetry: Arc<StorageTelemetry>,
 }
 
 impl EngineHandle {
@@ -279,11 +285,16 @@ impl EngineHandle {
             shutdown,
             active_sessions: ready.active_sessions,
             queued_sessions: ready.queued_sessions,
+            storage_telemetry: ready.storage_telemetry,
         })
     }
 
     pub fn model_info(&self) -> &ModelInfo {
         &self.info
+    }
+
+    pub fn storage_stats(&self) -> StorageStats {
+        self.storage_telemetry.snapshot()
     }
 
     pub fn concurrency_stats(&self) -> ConcurrencyStats {

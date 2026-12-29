@@ -22,6 +22,7 @@ use mist::engine::{
 use mist::output::OutputDelta;
 use mist::prompt::{split_prompt_with_images, RawChatMessage};
 use mist::server::{serve, ServerConfig};
+use mist::state::{PrefixCacheDiskConfig, PrefixCacheWritePolicy};
 use mist::tokenizer::{ModelSettings, ReasoningEffort};
 use mist::weights::parse_byte_size;
 
@@ -54,6 +55,40 @@ enum BenchFormatArg {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CachePolicyArg {
+    WriteBack,
+    Selective,
+    WriteThrough,
+}
+
+impl From<CachePolicyArg> for PrefixCacheWritePolicy {
+    fn from(value: CachePolicyArg) -> Self {
+        match value {
+            CachePolicyArg::WriteBack => PrefixCacheWritePolicy::WriteBack,
+            CachePolicyArg::Selective => PrefixCacheWritePolicy::Selective,
+            CachePolicyArg::WriteThrough => PrefixCacheWritePolicy::WriteThrough,
+        }
+    }
+}
+
+fn parse_optional_cache_size(flag: &str, raw: Option<&str>) -> Result<Option<u64>> {
+    let Some(s) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    if s.eq_ignore_ascii_case("unlimited") || s.eq_ignore_ascii_case("off") {
+        return Ok(Some(u64::MAX));
+    }
+    if s.eq_ignore_ascii_case("none") || s == "0" {
+        return Ok(Some(0));
+    }
+    let bytes = parse_byte_size(s).with_context(|| format!("invalid {flag} '{s}'"))?;
+    Ok(Some(bytes))
+}
+
 #[derive(Args, Debug, Clone)]
 struct BenchEngineArgs {
     /// Path to official MXFP4 Mistral checkpoint directory (auto-detected from HF cache if omitted).
@@ -84,6 +119,7 @@ impl BenchEngineArgs {
             headroom_bytes,
             // Never read from or pollute the user's prefix cache during benchmarking.
             prefix_cache_dir: None,
+            prefix_cache_disk: PrefixCacheDiskConfig::default(),
             force_cpu: self.cpu,
             max_sessions: Some(1),
         })
@@ -103,6 +139,18 @@ struct EngineArgs {
     /// Directory for BLAKE3 paged prefix cache (defaults to `~/.cache/mist/prefix-cache`; pass `none` to disable).
     #[arg(long)]
     prefix_cache: Option<String>,
+
+    /// Maximum SSD space for `HiState v3` prefix cache (`auto` = min(64 GiB, 25% of free volume space), `0`/`none` = RAM-only, or e.g. `16G`, `32G`).
+    #[arg(long)]
+    max_cache_disk: Option<String>,
+
+    /// Rolling 24-hour SSD write budget for `HiState v3` prefix cache (`auto` = 25–200 GiB by drive size, `0`/`none` = RAM-only, `unlimited`, or e.g. `25G`, `50G`).
+    #[arg(long)]
+    max_cache_disk_writes: Option<String>,
+
+    /// Disk write policy for `HiState v3` prefix cache (`write-back` [default], `selective`, `write-through`).
+    #[arg(long, value_enum)]
+    prefix_cache_policy: Option<CachePolicyArg>,
 
     /// Force pure CPU backend (NEON + AMX) instead of Direct Metal 3 GPU.
     #[arg(long)]
@@ -124,10 +172,26 @@ impl EngineArgs {
             Some(s) => Some(PathBuf::from(s)),
             None => default_prefix_cache_dir(),
         };
+        let max_disk =
+            parse_optional_cache_size("--max-cache-disk", self.max_cache_disk.as_deref())?;
+        let max_disk = match max_disk {
+            Some(u64::MAX) => Some(0), // `--max-cache-disk off` disables disk cache cleanly
+            other => other,
+        };
+        let max_writes = parse_optional_cache_size(
+            "--max-cache-disk-writes",
+            self.max_cache_disk_writes.as_deref(),
+        )?;
+        let prefix_cache_disk = PrefixCacheDiskConfig::from_env_and_overrides(
+            max_disk,
+            max_writes,
+            self.prefix_cache_policy.map(Into::into),
+        )?;
         Ok(EngineConfig {
             model_dir: self.model,
             headroom_bytes,
             prefix_cache_dir,
+            prefix_cache_disk,
             force_cpu: self.cpu,
             max_sessions: None,
         })
@@ -466,6 +530,31 @@ fn print_startup_banner(handle: &EngineHandle) {
         pct,
         info.scale_mode,
     );
+    let storage = handle.storage_stats();
+    if storage.disk_cache_enabled {
+        let budget_str = match storage.disk_write_budget_24h_bytes {
+            Some(b) => format!(
+                "{:.1} GiB (24h used {:.2} GiB)",
+                b as f64 / GIB,
+                storage.disk_writes_24h_bytes as f64 / GIB
+            ),
+            None => format!(
+                "unlimited (24h used {:.2} GiB)",
+                storage.disk_writes_24h_bytes as f64 / GIB
+            ),
+        };
+        eprintln!(
+            "[mist] cache:  HiState v3 ({}) | RAM={:.0} MiB | disk<={:.1} GiB | write_budget={budget_str}",
+            storage.write_policy.as_str(),
+            storage.ram_cache_cap_bytes as f64 / MIB,
+            storage.disk_quota_bytes as f64 / GIB,
+        );
+    } else {
+        eprintln!(
+            "[mist] cache:  HiState v3 RAM-only ({:.0} MiB, 0 disk writes)",
+            storage.ram_cache_cap_bytes as f64 / MIB,
+        );
+    }
 }
 
 async fn stream_to_stdout(
@@ -657,9 +746,10 @@ fn print_stats(s: &GenerateStats) {
         );
     }
     eprintln!(
-        "cache:   expert_hit={:.1}%, ssd={:.2} GiB, state={:.1} MiB",
+        "cache:   expert_hit={:.1}%, ssd_r={:.2} GiB, ssd_w={:.1} MiB, state={:.1} MiB",
         s.expert_hit_pct,
         s.ssd_read_bytes as f64 / GIB,
+        s.ssd_write_bytes as f64 / MIB,
         s.state_bytes as f64 / MIB
     );
 }
@@ -892,5 +982,63 @@ mod tests {
             }
         }
         assert!(Cli::try_parse_from(["mist", "bench", "--1m", "--frontiers", "0,4k"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_prefix_cache_ssd_endurance_options() {
+        let cli = Cli::try_parse_from([
+            "mist",
+            "serve",
+            "--max-cache-disk",
+            "16G",
+            "--max-cache-disk-writes",
+            "25G",
+            "--prefix-cache-policy",
+            "selective",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Serve { engine, .. } => {
+                let cfg = engine.into_config().unwrap();
+                assert_eq!(
+                    cfg.prefix_cache_disk.max_disk_bytes,
+                    Some(16 * 1024 * 1024 * 1024)
+                );
+                assert_eq!(
+                    cfg.prefix_cache_disk.max_disk_writes_24h,
+                    Some(25 * 1024 * 1024 * 1024)
+                );
+                assert_eq!(
+                    cfg.prefix_cache_disk.write_policy,
+                    PrefixCacheWritePolicy::Selective
+                );
+            }
+            other => panic!("expected Serve subcommand, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mist",
+            "run",
+            "hello",
+            "--max-cache-disk",
+            "0",
+            "--max-cache-disk-writes",
+            "unlimited",
+            "--prefix-cache-policy",
+            "write-through",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run { engine, .. } => {
+                let cfg = engine.into_config().unwrap();
+                assert_eq!(cfg.prefix_cache_disk.max_disk_bytes, Some(0));
+                assert_eq!(cfg.prefix_cache_disk.max_disk_writes_24h, Some(u64::MAX));
+                assert_eq!(
+                    cfg.prefix_cache_disk.write_policy,
+                    PrefixCacheWritePolicy::WriteThrough
+                );
+            }
+            other => panic!("expected Run subcommand, got {other:?}"),
+        }
     }
 }

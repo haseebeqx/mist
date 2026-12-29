@@ -26,4 +26,5 @@ pub use engine::{
 pub use output::{OutputDelta, ParsedCompletion, ParsedToolCall, TokenOutputParser};
 pub use prompt::{RawChatMessage, RawPart};
 pub use server::{serve, ServerConfig};
+pub use state::{PrefixCacheDiskConfig, PrefixCacheWritePolicy, StorageStats};
 pub use tokenizer::ReasoningEffort;

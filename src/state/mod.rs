@@ -8,12 +8,16 @@ mod serialize;
 #[cfg(test)]
 mod tests;
 
-pub use cache::HiStatePrefixCache;
+pub use cache::{
+    auto_disk_quota_bytes, auto_disk_write_budget_24h, HiStatePrefixCache, PrefixCacheDiskConfig,
+    PrefixCacheWritePolicy, StorageStats, StorageTelemetry,
+};
 pub use codec::{blake3_hash, splitzip_f32_compress, splitzip_f32_decompress};
 pub use cpu::{DsaLayerState, GdpLayerState, ScratchBuffers};
 pub use metal::{
-    resolve_kv_ram_pages_per_layer, MetalBatchDecodeScratch, MetalDsaState, MetalGdpSnap,
-    MetalGdpState, MetalModelState, MetalMtpScratch, MetalScratch, MetalVerifyScratch,
+    resolve_kv_ram_pages_per_layer, total_kv_spill_write_bytes, MetalBatchDecodeScratch,
+    MetalDsaState, MetalGdpSnap, MetalGdpState, MetalModelState, MetalMtpScratch, MetalScratch,
+    MetalVerifyScratch,
 };
 
 use anyhow::Result;
@@ -544,6 +548,19 @@ impl ModelState {
             (any_spilled, evictions, ssd_reads)
         } else {
             (false, 0, 0)
+        }
+    }
+
+    /// Cumulative bytes spilled from Tier-1 RAM to Tier-2 NVMe KV storage for this state.
+    pub fn kv_spill_write_bytes(&self) -> u64 {
+        if let Some(ref m) = self.metal {
+            let mut total = m.mtp_dsa.spilled_write_bytes;
+            for md in &m.dsa {
+                total = total.saturating_add(md.spilled_write_bytes);
+            }
+            total
+        } else {
+            0
         }
     }
 

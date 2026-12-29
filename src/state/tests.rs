@@ -341,12 +341,20 @@ fn try_restore_longest_prefers_longer_disk_radix_and_exact_over_shorter_ram() {
     populate_test_state_to(&mut state, pt + 476);
     cache.save_prefix(&tokens[..pt + 476], &mut state).unwrap();
 
-    // 3. Also save an exact disk snapshot at 1,600 tokens, then remove it from RAM so only disk
-    //    holds it while RAM still holds the 1,500-token prefix.
+    // 3. Also save an exact disk snapshot at 1,600 tokens (using WriteThrough to test exact-disk
+    //    restoration), then keep it disk-only while `cache`'s RAM still holds the 1,500-token prefix.
     populate_test_state_to(&mut state, pt + 576);
     let exact_len = pt + 576;
-    let mut exact_cache =
-        HiStatePrefixCache::with_max_ram_bytes(Some(tmp.clone()), 64 * 1024 * 1024);
+    let mut exact_cache = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        64 * 1024 * 1024,
+        [0u8; 32],
+        PrefixCacheDiskConfig {
+            write_policy: PrefixCacheWritePolicy::WriteThrough,
+            min_free_disk_bytes: 0,
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
     exact_cache
         .save_prefix(&tokens[..exact_len], &mut state)
         .unwrap();
@@ -597,4 +605,306 @@ fn histate_rejects_legacy_bf16_snapshots() {
     // Flip the kv_bf16 flag byte in the first DSA layer header (magic 8 + plen 8 + 3*4 + pos 8 + n_gdp 8 + n_dsa 8 + len 8 + hd 4 + id 4 = offset 68).
     bytes[68] = 1;
     assert!(deserialize_snapshot(&bytes, &prefix).is_err());
+}
+
+fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mist_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn histate_write_back_absorbs_one_off_prompts_and_flushes_reused_entries() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let tmp = unique_test_dir("wb_policy");
+    let params = tiny_test_params();
+
+    let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    populate_test_state_to(&mut state, 32);
+    let exact_entry_bytes = state.snapshot().unwrap().approx_memory_bytes() + 32 * 4;
+    // Allow strictly 2 entries in RAM so inserting a 3rd evicts the LRU entry.
+    let ram_cap = exact_entry_bytes * 2;
+
+    let mut cache = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        ram_cap,
+        [0u8; 32],
+        PrefixCacheDiskConfig {
+            write_policy: PrefixCacheWritePolicy::WriteBack,
+            min_free_disk_bytes: 0,
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+
+    let p_a: Vec<u32> = (100..132).collect();
+    let p_b: Vec<u32> = (200..232).collect();
+    let p_c: Vec<u32> = (300..332).collect();
+    let p_d: Vec<u32> = (400..432).collect();
+
+    // 1. Insert A and B (both unreused): zero SSD writes!
+    cache.save_prefix(&p_a, &mut state).unwrap();
+    cache.save_prefix(&p_b, &mut state).unwrap();
+    assert_eq!(cache.disk_writes_session_bytes(), 0);
+    assert!(cache.storage_stats().disk_writes_skipped_policy >= 2);
+
+    // 2. Reuse A from RAM (hits -> 1; A becomes MRU, B is LRU with hits == 0).
+    let mut prompt_a_next = p_a.clone();
+    prompt_a_next.push(999);
+    let mut restored = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cache
+            .try_restore_longest(&prompt_a_next, &mut restored)
+            .unwrap(),
+        p_a.len()
+    );
+    assert_eq!(cache.storage_stats().ram_tokens_reused, p_a.len() as u64);
+
+    // 3. Insert C -> evicts unreused B (hits == 0): MUST NOT write B to SSD!
+    cache.save_prefix(&p_c, &mut state).unwrap();
+    assert_eq!(cache.disk_writes_session_bytes(), 0);
+
+    // 4. Insert D -> evicts reused A (hits == 1): MUST flush A to SSD!
+    cache.save_prefix(&p_d, &mut state).unwrap();
+    assert!(cache.disk_writes_session_bytes() > 0);
+
+    // 5. Cold cache must restore A from SSD, while unreused B was never written.
+    let cold = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        0,
+        [0u8; 32],
+        PrefixCacheDiskConfig {
+            min_free_disk_bytes: 0,
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+    let mut restored_a = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cold.try_restore_longest(&prompt_a_next, &mut restored_a)
+            .unwrap(),
+        p_a.len()
+    );
+    assert_eq!(cold.storage_stats().disk_tokens_reused, p_a.len() as u64);
+
+    let mut prompt_b_next = p_b.clone();
+    prompt_b_next.push(999);
+    let mut restored_b = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cold.try_restore_longest(&prompt_b_next, &mut restored_b)
+            .unwrap(),
+        0
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn histate_selective_policy_persists_radix_pages_only_on_second_observation() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
+    let tmp = unique_test_dir("selective_policy");
+    let params = tiny_test_params();
+    let tokens: Vec<u32> = (50..(50 + pt + 64) as u32).collect();
+
+    let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    populate_test_state_to(&mut state, pt);
+
+    let cache = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        0,
+        [0u8; 32],
+        PrefixCacheDiskConfig {
+            write_policy: PrefixCacheWritePolicy::Selective,
+            min_free_disk_bytes: 0,
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+
+    // First observation of this 1K page: absorbed without writing to SSD.
+    let k1 = cache
+        .save_radix_chunk_range(&tokens[..pt], 0, &[0u8; 32], &state, true)
+        .unwrap();
+    assert_eq!(cache.disk_writes_session_bytes(), 0);
+    assert!(cache.storage_stats().disk_writes_skipped_policy >= 1);
+
+    let mut restored = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cache.try_restore_longest(&tokens, &mut restored).unwrap(),
+        0
+    );
+
+    // Second observation of the same 1K page: persisted to SSD and restorable!
+    let k2 = cache
+        .save_radix_chunk_range(&tokens[..pt], 0, &[0u8; 32], &state, true)
+        .unwrap();
+    assert_eq!(k1, k2);
+    assert!(cache.disk_writes_session_bytes() > 0);
+
+    let mut restored2 = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cache.try_restore_longest(&tokens, &mut restored2).unwrap(),
+        pt
+    );
+    assert_eq!(cache.storage_stats().disk_tokens_reused, pt as u64);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn histate_24h_write_budget_enforces_cap_and_persists_ledger() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let tmp = unique_test_dir("write_budget");
+    let params = tiny_test_params();
+
+    let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    populate_test_state_to(&mut state, 32);
+    let snap = state.snapshot().unwrap();
+    let p1: Vec<u32> = (10..42).collect();
+    let p2: Vec<u32> = (100..132).collect();
+    let est_one = (snap.approx_memory_bytes() + p1.len() * 4 + 4096) as u64;
+    // Allow 1 snapshot write, block the 2nd.
+    let budget = est_one + est_one / 2;
+
+    let first_written;
+    {
+        let mut cache = HiStatePrefixCache::with_config(
+            Some(tmp.clone()),
+            64 * 1024 * 1024,
+            [0u8; 32],
+            PrefixCacheDiskConfig {
+                write_policy: PrefixCacheWritePolicy::WriteThrough,
+                max_disk_writes_24h: Some(budget),
+                min_free_disk_bytes: 0,
+                ..PrefixCacheDiskConfig::default()
+            },
+        );
+        cache.save_prefix(&p1, &mut state).unwrap();
+        first_written = cache.disk_writes_session_bytes();
+        assert!(first_written > 0);
+        assert_eq!(cache.storage_stats().disk_writes_24h_bytes, first_written);
+
+        // Second prefix exceeds the rolling 24h budget: skipped on disk, still cached in RAM!
+        cache.save_prefix(&p2, &mut state).unwrap();
+        assert_eq!(cache.disk_writes_session_bytes(), first_written);
+        assert!(cache.storage_stats().disk_writes_skipped_budget >= 1);
+
+        let mut p2_next = p2.clone();
+        p2_next.push(777);
+        let mut restored_ram = ModelState::new(&params, 1, 1, 64, false).unwrap();
+        assert_eq!(
+            cache
+                .try_restore_longest(&p2_next, &mut restored_ram)
+                .unwrap(),
+            p2.len()
+        );
+    }
+
+    // Reopening a fresh cache instance in the same dir must reload the persisted 24h ledger.
+    let mut reopened = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        64 * 1024 * 1024,
+        [0u8; 32],
+        PrefixCacheDiskConfig {
+            write_policy: PrefixCacheWritePolicy::WriteThrough,
+            max_disk_writes_24h: Some(budget),
+            min_free_disk_bytes: 0,
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+    assert_eq!(
+        reopened.storage_stats().disk_writes_24h_bytes,
+        first_written
+    );
+    reopened.save_prefix(&p2, &mut state).unwrap();
+    assert_eq!(reopened.disk_writes_session_bytes(), 0);
+    assert!(reopened.storage_stats().disk_writes_skipped_budget >= 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn histate_zero_disk_or_write_cap_disables_disk_and_auto_scales_budgets() {
+    let tmp = unique_test_dir("zero_disk");
+    let c_zero_space = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        1024 * 1024,
+        [0u8; 32],
+        PrefixCacheDiskConfig {
+            max_disk_bytes: Some(0),
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+    assert!(!c_zero_space.has_disk_cache());
+    assert!(!c_zero_space.storage_stats().disk_cache_enabled);
+
+    let c_zero_writes = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        1024 * 1024,
+        [0u8; 32],
+        PrefixCacheDiskConfig {
+            max_disk_writes_24h: Some(0),
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+    assert!(!c_zero_writes.has_disk_cache());
+    assert!(!c_zero_writes.storage_stats().disk_cache_enabled);
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const GB_DEC: u64 = 1_000_000_000;
+    assert_eq!(auto_disk_write_budget_24h(Some(256 * GB_DEC)), 25 * GIB);
+    assert_eq!(auto_disk_write_budget_24h(Some(512 * GB_DEC)), 50 * GIB);
+    assert_eq!(auto_disk_write_budget_24h(Some(1_000 * GB_DEC)), 100 * GIB);
+    assert_eq!(auto_disk_write_budget_24h(Some(2_000 * GB_DEC)), 200 * GIB);
+    assert_eq!(auto_disk_quota_bytes(Some(100 * GIB)), 25 * GIB);
+    assert_eq!(auto_disk_quota_bytes(Some(500 * GIB)), 64 * GIB);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn histate_exact_snapshot_save_enforces_disk_quota_pruning() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let tmp = unique_test_dir("quota_prune");
+    let params = tiny_test_params();
+    let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    populate_test_state_to(&mut state, 48);
+
+    // Quota smaller than 3 snapshots so saving 5 unique snapshots must prune older `.bin` files.
+    let single_est = state.estimated_snapshot_bytes() + 48 * 4;
+    let quota = single_est * 2;
+    let mut cache = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        64 * 1024 * 1024,
+        [0u8; 32],
+        PrefixCacheDiskConfig {
+            write_policy: PrefixCacheWritePolicy::WriteThrough,
+            max_disk_bytes: Some(quota),
+            max_disk_writes_24h: Some(u64::MAX),
+            min_free_disk_bytes: 0,
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+    for i in 0u32..5 {
+        let prefix: Vec<u32> = ((i * 100)..(i * 100 + 48)).collect();
+        cache.save_prefix(&prefix, &mut state).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let total_bin_bytes: u64 = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
+        .map(|e| e.metadata().unwrap().len())
+        .sum();
+    assert!(
+        total_bin_bytes <= quota,
+        "expected exact-snapshot pruning to keep disk <= {quota}, got {total_bin_bytes}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -33,6 +33,12 @@ struct KvSlab {
 }
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static KV_SPILL_WRITE_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative bytes written to Tier-2 NVMe KV spill files across the process lifetime.
+pub fn total_kv_spill_write_bytes() -> u64 {
+    KV_SPILL_WRITE_BYTES_TOTAL.load(Ordering::Relaxed)
+}
 
 fn open_temp_spill_file() -> Option<File> {
     let seq = SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -116,6 +122,7 @@ pub struct MetalDsaState {
     cold_kv_buf: Option<MtlBuf>,
     charged_bytes: u64,
     pub spilled_evictions: u64,
+    pub spilled_write_bytes: u64,
     pub cold_apfs_hits: u64,
     pub cold_apfs_misses: u64,
     pub cold_ssd_read_bytes: u64,
@@ -230,6 +237,7 @@ impl MetalDsaState {
             cold_kv_buf: None,
             charged_bytes: init_bytes,
             spilled_evictions: 0,
+            spilled_write_bytes: 0,
             cold_apfs_hits: 0,
             cold_apfs_misses: 0,
             cold_ssd_read_bytes: 0,
@@ -318,6 +326,9 @@ impl MetalDsaState {
 
         self.has_spilled = true;
         self.spilled_evictions += 1;
+        let written = kv_pg_bytes as u64;
+        self.spilled_write_bytes = self.spilled_write_bytes.saturating_add(written);
+        KV_SPILL_WRITE_BYTES_TOTAL.fetch_add(written, Ordering::Relaxed);
         Ok((vsi, vpi))
     }
 
@@ -801,6 +812,7 @@ impl MetalDsaState {
         self.apfs8_order.clear();
         self.cold_kv_buf = None;
         self.spilled_evictions = 0;
+        self.spilled_write_bytes = 0;
         self.cold_apfs_hits = 0;
         self.cold_apfs_misses = 0;
         self.cold_ssd_read_bytes = 0;

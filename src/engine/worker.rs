@@ -338,11 +338,13 @@ pub(super) fn run_engine_worker(
 
     let worker_info = info.clone();
     let model_fp = HiStatePrefixCache::compute_model_fingerprint(&model_dir);
-    let mut prefix_cache = HiStatePrefixCache::with_model_fingerprint(
+    let mut prefix_cache = HiStatePrefixCache::with_config(
         cfg.prefix_cache_dir,
         HiStatePrefixCache::DEFAULT_MAX_RAM_BYTES,
         model_fp,
+        cfg.prefix_cache_disk,
     );
+    let storage_telemetry = prefix_cache.telemetry();
     let primary_state = match model.new_state(2048) {
         Ok(s) => s,
         Err(e) => {
@@ -367,6 +369,7 @@ pub(super) fn run_engine_worker(
             vision_cfg: model.params.vision_encoder.clone(),
             active_sessions,
             queued_sessions,
+            storage_telemetry,
         }))
         .is_err()
     {

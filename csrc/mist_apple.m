@@ -8,6 +8,7 @@
 #import <ImageIO/ImageIO.h>
 #import <pthread/qos.h>
 #import <sys/sysctl.h>
+#import <sys/statvfs.h>
 #import <mach/mach.h>
 #import <mach/task_info.h>
 #import <malloc/malloc.h>
@@ -116,6 +117,17 @@ int mist_perf_core_count(void) {
     if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &sz, NULL, 0) == 0 && n > 0) {
         return n;
     }
+    return 0;
+}
+
+// Query total and available bytes on the volume containing `path`. Returns 0 on success.
+int mist_macos_volume_space(const char *path, uint64_t *total_out, uint64_t *avail_out) {
+    if (!path || !total_out || !avail_out) return -1;
+    struct statvfs st;
+    if (statvfs(path, &st) != 0) return -1;
+    uint64_t fr = (uint64_t)(st.f_frsize ? st.f_frsize : st.f_bsize);
+    *total_out = (uint64_t)st.f_blocks * fr;
+    *avail_out = (uint64_t)st.f_bavail * fr;
     return 0;
 }
 

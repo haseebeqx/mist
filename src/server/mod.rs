@@ -26,6 +26,7 @@ use tower_http::cors::CorsLayer;
 use crate::engine::{
     ConcurrencyStats, EngineHandle, GenerateEvent, GenerateRequest, ModelInfo, PromptInput,
 };
+use crate::state::StorageStats;
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB for base64 multimodal images
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -40,6 +41,9 @@ pub trait InferenceBackend: Send + Sync + 'static {
             max_sessions: self.model_info().max_sessions,
         }
     }
+    fn storage_stats(&self) -> Option<StorageStats> {
+        None
+    }
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>>;
     fn count_tokens(&self, input: &PromptInput) -> Result<usize>;
     fn shutdown(&self) {}
@@ -52,6 +56,10 @@ impl InferenceBackend for EngineHandle {
 
     fn concurrency_stats(&self) -> ConcurrencyStats {
         EngineHandle::concurrency_stats(self)
+    }
+
+    fn storage_stats(&self) -> Option<StorageStats> {
+        Some(EngineHandle::storage_stats(self))
     }
 
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {

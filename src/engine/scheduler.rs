@@ -232,6 +232,7 @@ struct ActiveSession {
     phase: SessionPhase,
     _claim: ReservationGuard,
     ssd_bytes_start: u64,
+    prefix_write_bytes: u64,
     fetches_start: u64,
     hits_start: u64,
 }
@@ -572,6 +573,7 @@ impl ConcurrentScheduler {
                         phase,
                         _claim: claim,
                         ssd_bytes_start: ssd_start,
+                        prefix_write_bytes: 0,
                         fetches_start,
                         hits_start,
                     });
@@ -1023,6 +1025,7 @@ impl ConcurrentScheduler {
                 if pf.use_prefix_cache {
                     let is_last_radix =
                         is_final_radix_boundary(rem_prefix.len() - pf.chunk_offset, pt);
+                    let w0 = prefix_cache.disk_writes_session_bytes();
                     maybe_save_radix_boundary(
                         prefix_cache,
                         prompt_ids,
@@ -1031,6 +1034,9 @@ impl ConcurrentScheduler {
                         &sess.state,
                         pt,
                         is_last_radix,
+                    );
+                    sess.prefix_write_bytes = sess.prefix_write_bytes.saturating_add(
+                        prefix_cache.disk_writes_session_bytes().saturating_sub(w0),
                     );
                 }
 
@@ -1069,6 +1075,7 @@ impl ConcurrentScheduler {
                                 &mut sess.state,
                             )?;
                         }
+                        let w0 = prefix_cache.disk_writes_session_bytes();
                         maybe_save_radix_boundary(
                             prefix_cache,
                             prompt_ids,
@@ -1077,6 +1084,9 @@ impl ConcurrentScheduler {
                             &sess.state,
                             pt,
                             true,
+                        );
+                        sess.prefix_write_bytes = sess.prefix_write_bytes.saturating_add(
+                            prefix_cache.disk_writes_session_bytes().saturating_sub(w0),
                         );
                     }
                 }
@@ -1104,6 +1114,7 @@ impl ConcurrentScheduler {
             && sess.state.pos == prompt_ids.len() - 1
             && pf.skipped < prompt_ids.len() - 1
         {
+            let w0 = prefix_cache.disk_writes_session_bytes();
             if let Err(e) =
                 prefix_cache.save_prefix(&prompt_ids[..prompt_ids.len() - 1], &mut sess.state)
             {
@@ -1111,6 +1122,9 @@ impl ConcurrentScheduler {
                     eprintln!("[mist-mem] optional prefix snapshot save skipped: {e:#}");
                 }
             }
+            sess.prefix_write_bytes = sess
+                .prefix_write_bytes
+                .saturating_add(prefix_cache.disk_writes_session_bytes().saturating_sub(w0));
         }
 
         let last_idx = prompt_ids.len() - 1;
@@ -1603,7 +1617,7 @@ impl ConcurrentScheduler {
             Ok(Some(mut reason)) => {
                 let mut sess = self.active.remove(idx);
                 if reason == FinishReason::Cancelled {
-                    let stats = match &sess.phase {
+                    let mut stats = match &sess.phase {
                         SessionPhase::Decoding(dec) => make_cancelled_stats(
                             dec.prompt_len,
                             dec.skipped,
@@ -1625,6 +1639,9 @@ impl ConcurrentScheduler {
                             &sess.state,
                         ),
                     };
+                    stats.ssd_write_bytes = stats
+                        .ssd_write_bytes
+                        .saturating_add(sess.prefix_write_bytes);
                     self.retire_session_state(sess, model, Some(GenerateEvent::Done(stats)));
                 } else {
                     if let SessionPhase::Decoding(ref mut dec) = sess.phase {
@@ -1659,6 +1676,9 @@ impl ConcurrentScheduler {
                             mtp_accepted: sess.mtp.accepted,
                             expert_hit_pct,
                             ssd_read_bytes: es.bytes_ssd_read.saturating_sub(sess.ssd_bytes_start),
+                            ssd_write_bytes: sess
+                                .prefix_write_bytes
+                                .saturating_add(sess.state.kv_spill_write_bytes()),
                             state_bytes: sess.state.state_memory_bytes(),
                         };
                         self.retire_session_state(sess, model, Some(GenerateEvent::Done(stats)));

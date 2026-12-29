@@ -18,6 +18,7 @@ use crate::engine::{
     PromptInput,
 };
 use crate::output::{OutputDelta, ParsedToolCall};
+use crate::state::{PrefixCacheWritePolicy, StorageStats};
 use crate::tokenizer::ReasoningEffort;
 
 struct MockBackend {
@@ -58,6 +59,27 @@ impl MockBackend {
 impl InferenceBackend for MockBackend {
     fn model_info(&self) -> &ModelInfo {
         &self.info
+    }
+
+    fn storage_stats(&self) -> Option<StorageStats> {
+        Some(StorageStats {
+            disk_cache_enabled: true,
+            write_policy: PrefixCacheWritePolicy::WriteBack,
+            ram_cache_cap_bytes: 256 * 1024 * 1024,
+            ram_cache_bytes: 0,
+            ram_cache_entries: 0,
+            disk_quota_bytes: 32 * 1024 * 1024 * 1024,
+            disk_write_budget_24h_bytes: Some(50 * 1024 * 1024 * 1024),
+            disk_writes_24h_bytes: 0,
+            disk_writes_session_bytes: 0,
+            kv_spill_writes_session_bytes: 0,
+            total_ssd_writes_session_bytes: 0,
+            disk_writes_skipped_budget: 0,
+            disk_writes_skipped_policy: 0,
+            disk_tokens_reused: 0,
+            ram_tokens_reused: 0,
+            ttl_days: 14,
+        })
     }
 
     fn count_tokens(&self, input: &PromptInput) -> Result<usize> {
@@ -123,6 +145,7 @@ impl InferenceBackend for MockBackend {
                 mtp_accepted: 5,
                 expert_hit_pct: 95.0,
                 ssd_read_bytes: 0,
+                ssd_write_bytes: 0,
                 state_bytes: 1024,
             }));
         } else {
@@ -146,6 +169,7 @@ impl InferenceBackend for MockBackend {
                 mtp_accepted: 2,
                 expert_hit_pct: 100.0,
                 ssd_read_bytes: 0,
+                ssd_write_bytes: 0,
                 state_bytes: 1024,
             }));
         }
@@ -184,6 +208,12 @@ async fn health_and_models_endpoints_work() {
     assert_eq!(v["has_vision"], true);
     assert_eq!(v["max_sessions"], 8);
     assert_eq!(v["sessions"]["max_sessions"], 8);
+    assert_eq!(v["storage"]["disk_cache_enabled"], true);
+    assert_eq!(v["storage"]["write_policy"], "write-back");
+    assert_eq!(
+        v["storage"]["disk_write_budget_24h_bytes"],
+        50u64 * 1024 * 1024 * 1024
+    );
     assert_eq!(v["sessions"]["active_sessions"], 0);
     assert_eq!(v["sessions"]["queued_sessions"], 0);
 
@@ -378,6 +408,7 @@ fn splash_style_speed_log_formatting() {
         mtp_accepted: 94,
         expert_hit_pct: 96.4,
         ssd_read_bytes: 64 * 1024 * 1024,
+        ssd_write_bytes: 0,
         state_bytes: 1024,
     };
     assert_eq!(
@@ -400,6 +431,7 @@ fn splash_style_speed_log_formatting() {
         mtp_accepted: 0,
         expert_hit_pct: 100.0,
         ssd_read_bytes: 0,
+        ssd_write_bytes: 0,
         state_bytes: 1024,
     };
     assert_eq!(

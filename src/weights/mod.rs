@@ -20,7 +20,7 @@ pub use expert::FullLayerGpuSnapshot;
 pub use expert::{ExpertBlob, ExpertStore, ExpertStoreStats, ExpertWeights};
 pub use matrix::{Bf16Backing, Bf16Matrix, Bf16MatrixView, EmbeddingTable, Mxfp4Matrix};
 pub use memory::{
-    detect_auto_headroom_bytes, detect_total_ram_bytes, enable_nocache,
+    detect_auto_headroom_bytes, detect_total_ram_bytes, detect_volume_space, enable_nocache,
     macos_memory_pressure_level, parse_byte_size, routed_expert_byte_size,
     routed_expert_region_bytes, LoadMode, MemoryPlan,
 };

@@ -22,6 +22,7 @@ pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoRe
     let info = state.backend.model_info();
     let concurrency = state.backend.concurrency_stats();
     let memory_snapshot = memory::global().map(|mgr| mgr.snapshot());
+    let storage_snapshot = state.backend.storage_stats();
     Json(serde_json::json!({
         "status": "ok",
         "model": info.id,
@@ -32,6 +33,7 @@ pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoRe
         "max_sessions": info.max_sessions,
         "sessions": concurrency,
         "memory": memory_snapshot,
+        "storage": storage_snapshot,
     }))
 }
 
