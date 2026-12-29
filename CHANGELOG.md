@@ -5,7 +5,7 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-29
 
 ### Fixed
 - **4D-padded GGUF tensor shapes (`llama-gguf-split` / Unsloth sharded GGUFs):** Strip GGML's trailing unit padding dimensions (`ne[i] == 1`) when parsing GGUF tensor headers and ignore leading unit outer dimensions during shape checks, fixing load errors such as `blk.3.ffn_up_exps.weight shape [1, 512, 4096, 768] != [512, 4096, 768]` on Unsloth `UD-Q4_K_XL` and `UD-Q8_K_XL` checkpoints.
