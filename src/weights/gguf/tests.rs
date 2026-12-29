@@ -1101,6 +1101,23 @@ fn nemochonk_gguf_end_to_end_matches_safetensors_and_supports_quant_and_sharding
         "Q8_0 sharded GGUF diverged too far from reference: cos={cos:.6}, max_diff={max_diff}"
     );
 
+    // Some GGML writers pad every tensor to four axes. The payload and logits are identical.
+    let padded_path = gguf_dir.join("nemochonk-q8-padded.gguf");
+    for t in &mut b.q8 {
+        while t.shape.len() < 4 {
+            t.shape.insert(0, 1);
+        }
+    }
+    write_gguf_file(&padded_path, &kv.bytes, kv.count, &b.q8);
+    let padded_store = WeightSource::open(&padded_path, LoadMode::RamFNoCache).unwrap();
+    let padded_model = load_cpu_model(&padded_store, &padded_path, ne, lat, eh);
+    let mut padded_state = padded_model.new_state(16).unwrap();
+    let padded_logits = padded_model
+        .forward_token(5, &mut padded_state, true, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(padded_logits, q8_logits);
+
     // 4. Prefix-cache & 1-blob fingerprints must distinguish different GGUFs (even same name+size).
     let fp_st = HiStatePrefixCache::compute_model_fingerprint(&st_dir);
     let fp_exact = HiStatePrefixCache::compute_model_fingerprint(&exact_gguf_path);

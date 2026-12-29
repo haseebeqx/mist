@@ -5,6 +5,11 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Read NemoChonk GGUFs whose writer pads tensor shapes to four dimensions, including Unsloth Nano UD-Q4_K_XL and UD-Q8_K_XL.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
