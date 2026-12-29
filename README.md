@@ -52,12 +52,11 @@ Other entry points:
 - **A complete local server in one ~5.3 MiB binary.** OpenAI Chat/Completions and Anthropic Messages APIs, SSE streaming, tools, extended thinking, JSON Schema, FIM, multimodal vision, a BLAKE3 paged prefix cache, and concurrent sessions. No Python or other runtime dependencies.
 - **Straight numbers.** On an M1 Max 64 GB, `mist` runs the official checkpoint at 24.8–26.3 tok/s, compared with ~33.5–34.2 tok/s for oMLX's quantized `oQ4e` build (4.667 bpw, ~89% multilingual next-token match). See [Like-for-like comparisons & weight classes](#like-for-like-comparisons--weight-classes) for the full context. If maximum quantized speed is what you need, those engines are faster; `mist` trades some of that for fidelity, determinism, and the low-RAM Flash path.
 
-## What's new in v0.3.0
+## What's new in v0.4.0
 
-- **Anthropic Messages API and Claude Code:** streaming and non-streaming `POST /v1/messages`, `POST /v1/messages/count_tokens`, extended thinking (`enabled`/`adaptive`/`disabled`), `output_config` effort and JSON Schema, tools, multimodal image blocks, and prefix-cache accounting.
-- **Concurrent multi-session serving:** a continuous batching scheduler, auto-calibrated `--max-sessions`, chunked radix-aligned prefill interleaved with decode, single-flight shared-prefix coalescing, and a `B == 1` fast path with native MTP-3 that avoids regressions.
-- **`mist bench`:** context-frontier prefill/decode sweeps (`--frontiers`, `--1m`), Markdown/JSON output, and `--compare` baseline regression diffs.
-- **Strict lossless parity:** removed the lossy `--kv-bf16` path (F32 KV everywhere), made decode, MTP-3, and batching bit-exact with one another, switched to deterministic zero-atomic GPU radix Top-K, and fixed f64 LM-head screening and sampling.
+- **MXFP4-expert NemoChonk GGUF support:** load standalone or sharded NemoChonk `.gguf` checkpoints (and cached Hugging Face GGUF handles) whose routed experts are native `MXFP4`—experts de-interleave bit-exactly with zero re-quantization, non-MXFP4 experts are rejected upfront, and quantized trunk tensors expand to BF16 at load time.
+- **Hugging Face handle resolution in `--model`:** `serve`, `run`, `chat`, and `bench` now accept `org/model` or `org/model@revision`, resolved automatically from your local Hugging Face cache.
+- **SSD endurance protection and write telemetry:** RAM-first `write-back` prefix-cache policy (default) plus `selective` and `write-through`, a rolling 24-hour SSD write budget (`--max-cache-disk-writes`), free-space-aware disk quota (`--max-cache-disk`), 14-day TTL expiry, and live SSD write telemetry in `/health`, `GenerateStats`, and `--stats`.
 - See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
 **Got a Mac with the checkpoint?** Run `mist bench --format markdown --reps 3` and share the output through the [benchmark issue template](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md). M5 and 96 GB+ results are especially welcome.
@@ -116,7 +115,7 @@ By default, `install.sh`:
 
 ```bash
 # Install a specific release tag
-MIST_VERSION=v0.3.0 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
+MIST_VERSION=v0.4.0 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
 
 # Install into a custom directory (e.g. /usr/local/bin)
 MIST_INSTALL_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
@@ -147,7 +146,7 @@ rm -rf ~/.cache/mist
 
 ## Downloading a Model
 
-`mist` loads official unmodified MXFP4 Mistral checkpoints directly, so there's no GGUF/MLX conversion step. Download either model with the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli):
+`mist` loads official unmodified MXFP4 Mistral checkpoints directly, so there's no conversion or re-quantization step. Download either model with the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli):
 
 ```bash
 # NemoChonk-Nano-95B-A7B-Preview (~60 GiB across 4 safetensors shards)
@@ -396,7 +395,7 @@ On 64 GiB Macs, MTP-3 is disabled automatically to maximize expert cache (overri
 
 ## Performance on Apple M1 Max (64 GiB)
 
-All measurements below were recorded with the production `mist 0.2.0` release binary (`5.3 MiB`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP enabled). These remain the reference M1 Max figures for v0.3.0; there are no public `mist` benchmarks above 64 GiB or on M5 yet.
+All measurements below were recorded with the production `mist 0.2.0` release binary (`5.3 MiB`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP enabled). These remain the reference M1 Max figures for v0.4.0; there are no public `mist` benchmarks above 64 GiB or on M5 yet.
 
 ### Like-for-like comparisons & weight classes
 
@@ -548,7 +547,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 ## Development & Releases
 
 ```bash
-# Run the full unit and integration test suite (102 tests)
+# Run the full unit and integration test suite (103 tests)
 cargo test --release
 
 # Lint with zero warnings allowed
@@ -558,7 +557,7 @@ cargo clippy --release --all-targets -- -D warnings
 sh -n install.sh
 ```
 
-Tagging a release (for example `git tag v0.3.0 && git push origin v0.3.0`) triggers `.github/workflows/release.yml` on an Apple Silicon runner. The workflow runs all tests, compiles `aarch64-apple-darwin` (targeting macOS 13+ with weak-linked macOS 15/26 Metal APIs), packages `mist-<tag>-aarch64-apple-darwin.tar.gz` plus its `.sha256`, and publishes a GitHub Release that `install.sh` picks up automatically. See [CHANGELOG.md](CHANGELOG.md) for release history.
+Tagging a release (for example `git tag v0.4.0 && git push origin v0.4.0`) triggers `.github/workflows/release.yml` on an Apple Silicon runner. The workflow runs all tests, compiles `aarch64-apple-darwin` (targeting macOS 13+ with weak-linked macOS 15/26 Metal APIs), packages `mist-<tag>-aarch64-apple-darwin.tar.gz` plus its `.sha256`, and publishes a GitHub Release that `install.sh` picks up automatically. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 

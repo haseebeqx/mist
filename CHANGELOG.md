@@ -5,7 +5,7 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-29
 
 ### Added
 - **MXFP4-expert NemoChonk GGUF support via `WeightSource` backend enum:** `--model` now accepts standalone or multi-shard NemoChonk `.gguf` files (`general.architecture = "nemochonk"`) and HF GGUF cache handles whose routed experts are native `GGML_TYPE_MXFP4` (e.g., `MXFP4_MOE`, Unsloth `UD-Q4_K_XL`/`UD-Q8_K_XL`). `SafetensorsStore` and strict official checkpoint validation remain untouched; GGUF `MXFP4` experts de-interleave bit-exactly with zero re-quantization, non-MXFP4 expert GGUFs are rejected upfront, quantized trunk tensors (`Q4_0`–`Q8_0`, `Q2_K`–`Q6_K`, `IQ4_NL`/`IQ4_XS`, `F16`, `F32`) expand to BF16 at load time with a startup notice, and embedded Tekken vocabularies are decoded directly from GGUF metadata.
@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Rolling 24-hour SSD write budget (**`--max-cache-disk-writes`** / `MIST_MAX_CACHE_DISK_WRITES`, auto-calibrated `25–200 GiB/24h` by volume capacity with lightweight persisted ledger `.write_budget_v1`); falls back cleanly to RAM-only caching once exhausted until the rolling window refills.
   - Free-space-aware disk quota (**`--max-cache-disk`** / `MIST_MAX_CACHE_DISK`, auto-capped to `min(64 GiB, 25% of available APFS space)` with an `8 GiB` minimum free-space write pause guard), 14-day TTL expiry (`MIST_PREFIX_CACHE_TTL_DAYS`), startup orphan `.tmp` cleanup, and quota pruning on exact-snapshot writes.
   - Live SSD write & cache telemetry (`storage` object in `/health`, `ssd_write_bytes` in `GenerateStats`, `ssd_w` in `--stats`, and startup cache/write-budget banner line) covering both `HiState v3` writes and Tier-2 NVMe KV spill writes.
+
+### Changed
+- HTTP server startup log now includes the `mist` version alongside the model and backend (e.g., `[mist v0.4.0] HTTP server listening on ...`).
+- CI now runs the full check suite on macOS 26 (arm64) only.
 
 ## [0.3.0] - 2026-12-28
 
