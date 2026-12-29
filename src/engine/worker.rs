@@ -15,7 +15,7 @@ use crate::pool;
 use crate::state::{HiStatePrefixCache, ModelState};
 use crate::tokenizer::TekkenTokenizer;
 use crate::weights::{
-    default_model_dir, detect_auto_headroom_bytes, detect_total_ram_bytes, AnyExpertStore,
+    detect_auto_headroom_bytes, detect_total_ram_bytes, resolve_model_dir, AnyExpertStore,
     ExpertBlobFile, LoadMode, LruExpertStore, MemoryPlan, SafetensorsStore, ScaleCompressionMode,
 };
 
@@ -34,6 +34,8 @@ pub(super) fn run_engine_worker(
     shutdown: Arc<AtomicBool>,
 ) {
     let init_res = (|| -> Result<_> {
+        let model_dir = resolve_model_dir(cfg.model_dir.as_deref())?;
+
         let n_threads = pool::default_perf_threads();
         pool::set_high_qos();
         pool::init_global_pool(n_threads);
@@ -46,13 +48,6 @@ pub(super) fn run_engine_worker(
             false
         } else {
             metal::init_metal()
-        };
-
-        let model_dir = match cfg.model_dir.clone().or_else(default_model_dir) {
-            Some(p) => p,
-            None => bail!(
-                "could not auto-detect official MXFP4 Mistral checkpoint in ~/.cache/huggingface/hub; pass --model <PATH>"
-            ),
         };
 
         let t_load = Instant::now();

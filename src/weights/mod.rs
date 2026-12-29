@@ -24,7 +24,7 @@ pub use memory::{
     macos_memory_pressure_level, parse_byte_size, routed_expert_byte_size,
     routed_expert_region_bytes, LoadMode, MemoryPlan,
 };
-pub use safetensors::{default_model_dir, SafetensorsStore, TensorMeta};
+pub use safetensors::{default_model_dir, resolve_model_dir, SafetensorsStore, TensorMeta};
 pub use scales::{Pezzulli3Scales, ScaleCompressionMode};
 pub use store::{AnyExpertStore, ExpertBlobFile, LruExpertStore, MmapExpertStore};
 

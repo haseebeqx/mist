@@ -156,7 +156,7 @@ hf download mistralai/NemoChonk-Nano-95B-A7B-Preview
 hf download mistralai/NemoChonk-Flash-422B-A24B-Preview
 ```
 
-`mist` automatically discovers cached checkpoints under `HF_HUB_CACHE`, `HF_HOME/hub`, and `~/.cache/huggingface/hub` (preferring Nano-95B if both are installed, otherwise falling back to Flash-422B). Pass `--model /path/to/snapshot` to select a specific checkpoint.
+`mist` automatically discovers cached checkpoints under `HF_HUB_CACHE`, `HF_HOME/hub`, `XDG_CACHE_HOME/huggingface/hub`, and `~/.cache/huggingface/hub` (preferring Nano-95B if both are installed, otherwise falling back to Flash-422B). Pass `--model <org/model>` (optionally `org/model@revision`, resolved from the Hugging Face cache) or `--model /path/to/checkpoint` to select a specific model.
 
 > **First run:** For Nano-95B (`3.19 MiB`/expert), `mist` builds a one-time 16 KiB APFS-aligned expert blob at `~/.cache/mist/experts_<fingerprint>.blob` (`46.2 GiB`) so later startups take under a second. For Flash-422B (`11.16 MiB`/expert), `mist` streams directly from the official safetensors shards (`4-pread-shards`), saturating Apple Silicon NVMe without duplicating `206 GiB` on disk (`MIST_FORCE_BLOB=1` overrides).
 
@@ -168,8 +168,9 @@ hf download mistralai/NemoChonk-Flash-422B-A24B-Preview
 
 ```bash
 mist serve
-# Custom bind address or explicit model path:
-mist serve --host 0.0.0.0 --port 8080 --model /path/to/checkpoint
+# Select a cached Hugging Face model handle or explicit checkpoint path:
+mist serve --host 0.0.0.0 --port 8080 --model mistralai/NemoChonk-Flash-422B-A24B-Preview
+mist serve --model /path/to/checkpoint
 ```
 
 **Endpoints:**
@@ -209,7 +210,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=mist \
 ```bash
 curl -LsSf https://mistral.ai/vibe/install.sh | bash
 
-# In another terminal (add --model "$FLASH_MODEL" for Flash-422B)
+# In another terminal (add --model mistralai/NemoChonk-Flash-422B-A24B-Preview for Flash-422B)
 mist serve
 ```
 
@@ -366,14 +367,12 @@ mist bench --1m --json-out m1max-1m.json
 
 ### 5. Running Flash-422B
 
-If Flash-422B is the only downloaded model, `mist serve`, `mist run`, and `mist chat` pick it up automatically. If Nano-95B is also cached, pass `--model` with the Flash-422B snapshot directory:
+If Flash-422B is the only downloaded model, `mist serve`, `mist run`, and `mist chat` pick it up automatically. If Nano-95B is also cached, pass its Hugging Face handle (or a full checkpoint directory path) to `--model`:
 
 ```bash
-FLASH_MODEL=$(ls -d ~/.cache/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/* | head -n 1)
-
-mist serve --model "$FLASH_MODEL"
-mist run --model "$FLASH_MODEL" "Explain Apple Silicon unified memory in 3 bullets."
-mist chat --model "$FLASH_MODEL"
+mist serve --model mistralai/NemoChonk-Flash-422B-A24B-Preview
+mist run --model mistralai/NemoChonk-Flash-422B-A24B-Preview "Explain Apple Silicon unified memory in 3 bullets."
+mist chat --model mistralai/NemoChonk-Flash-422B-A24B-Preview
 ```
 
 On 64 GiB Macs, MTP-3 is disabled automatically to maximize expert cache (override with `MIST_FORCE_MTP=1 MIST_MTP_EXPERT_BUDGET=1G`). On 128+ GiB Macs it is enabled automatically.
@@ -469,7 +468,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--model <PATH>` | Auto-detected | Path to official MXFP4 Mistral checkpoint directory |
+| `--model <MODEL_OR_PATH>` | Auto-detected | Hugging Face handle (`org/model` or `org/model@revision`, resolved from local HF cache) or path to an official MXFP4 Mistral checkpoint directory |
 | `--headroom <SIZE>` | `auto` | RAM reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`) |
 | `--prefix-cache <DIR>` | `~/.cache/mist/prefix-cache` | Directory for `HiState v3` prefix cache (`none` disables disk writes while keeping RAM cache) |
 | `--max-cache-disk <SIZE>` | `auto` | Max SSD quota for `HiState v3` (`auto` = `min(64 GiB, 25% of free space)`, `0`/`none` = RAM-only, or e.g. `16G`, `32G`) |

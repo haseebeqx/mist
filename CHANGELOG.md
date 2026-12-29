@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Hugging Face handle resolution in `--model`:** `--model` across `serve`, `run`, `chat`, and `bench` now accepts Hugging Face repository handles (`org/model` and `org/model@revision`, e.g., `--model mistralai/NemoChonk-Flash-422B-A24B-Preview`), resolving them automatically from the local Hugging Face Hub cache (`HF_HUB_CACHE`, `HF_HOME/hub`, `XDG_CACHE_HOME/huggingface/hub`, and `~/.cache/huggingface/hub`, honoring `refs/main` / requested revisions), while continuing to use explicit local/full paths directly.
 - **SSD endurance protection & write telemetry for `HiState v3` and NVMe KV Tiering:**
   - RAM-first **`write-back`** default policy (`--prefix-cache-policy` / `MIST_PREFIX_CACHE_POLICY`): keeps `< ~10K` exact snapshots in the `256 MiB` RAM LRU and only flushes them to SSD on eviction/shutdown if actually reused (`hits >= 1`), plus **`selective`** mode (persists 1,024-token radix pages only on 2nd observation, yielding zero SSD writes for unique batch prompts) and **`write-through`**.
   - Rolling 24-hour SSD write budget (**`--max-cache-disk-writes`** / `MIST_MAX_CACHE_DISK_WRITES`, auto-calibrated `25–200 GiB/24h` by volume capacity with lightweight persisted ledger `.write_budget_v1`); falls back cleanly to RAM-only caching once exhausted until the rolling window refills.

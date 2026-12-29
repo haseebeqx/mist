@@ -42,8 +42,9 @@ fn is_retryable_batch_scratch_error(err: &anyhow::Error) -> bool {
 /// Configuration for initializing the `mist` engine.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
-    /// Checkpoint directory (`params.json`, `tekken.json`, `consolidated*.safetensors`).
-    /// Auto-detected from `~/.cache/huggingface/hub` when `None`.
+    /// Hugging Face model handle (`org/model` or `org/model@revision`, resolved from the local HF
+    /// cache) or checkpoint directory (`params.json`, `tekken.json`, `consolidated*.safetensors`).
+    /// Auto-detected from the local Hugging Face cache when `None`.
     pub model_dir: Option<PathBuf>,
     /// Explicit RAM headroom in bytes (`None` = live 16 KiB compressor-aware auto-headroom).
     pub headroom_bytes: Option<u64>,

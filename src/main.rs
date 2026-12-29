@@ -91,8 +91,8 @@ fn parse_optional_cache_size(flag: &str, raw: Option<&str>) -> Result<Option<u64
 
 #[derive(Args, Debug, Clone)]
 struct BenchEngineArgs {
-    /// Path to official MXFP4 Mistral checkpoint directory (auto-detected from HF cache if omitted).
-    #[arg(long)]
+    /// Hugging Face handle (`org/model` or `org/model@revision`, resolved from HF cache) or checkpoint path (auto-detected if omitted).
+    #[arg(long, value_name = "MODEL_OR_PATH")]
     model: Option<PathBuf>,
 
     /// RAM headroom reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`).
@@ -128,8 +128,8 @@ impl BenchEngineArgs {
 
 #[derive(Args, Debug, Clone)]
 struct EngineArgs {
-    /// Path to official MXFP4 Mistral checkpoint directory (auto-detected from HF cache if omitted).
-    #[arg(long)]
+    /// Hugging Face handle (`org/model` or `org/model@revision`, resolved from HF cache) or checkpoint path (auto-detected if omitted).
+    #[arg(long, value_name = "MODEL_OR_PATH")]
     model: Option<PathBuf>,
 
     /// RAM headroom reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`).
@@ -1039,6 +1039,43 @@ mod tests {
                 );
             }
             other => panic!("expected Run subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_accepts_hf_model_handles_and_full_paths() {
+        let cli = Cli::try_parse_from([
+            "mist",
+            "serve",
+            "--model",
+            "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Serve { engine, .. } => {
+                assert_eq!(
+                    engine.into_config().unwrap().model_dir,
+                    Some(PathBuf::from("mistralai/NemoChonk-Flash-422B-A24B-Preview"))
+                );
+            }
+            other => panic!("expected Serve subcommand, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mist",
+            "bench",
+            "--model",
+            "/Volumes/SSD/NemoChonk-Nano-95B-A7B-Preview",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Bench { engine, .. } => {
+                assert_eq!(
+                    engine.into_config().unwrap().model_dir,
+                    Some(PathBuf::from("/Volumes/SSD/NemoChonk-Nano-95B-A7B-Preview"))
+                );
+            }
+            other => panic!("expected Bench subcommand, got {other:?}"),
         }
     }
 }
