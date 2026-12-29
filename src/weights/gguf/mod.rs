@@ -713,6 +713,13 @@ impl GgufStore {
                     sp.display()
                 );
                 let mut shape = ne;
+                // GGML can write a full ne[4] for every tensor, as in Unsloth's Nano GGUFs.
+                // Only the outer unit axes are padding. Keep compact ranks as written.
+                if shape.len() == 4 {
+                    while shape.len() > 1 && shape.last() == Some(&1) {
+                        shape.pop();
+                    }
+                }
                 shape.reverse(); // GGUF column-major -> row-major
                 tensors.insert(
                     name,
