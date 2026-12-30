@@ -1,13 +1,10 @@
 # mist
 
 [![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-black?logo=apple)](https://github.com/haseebeqx/mist)
-[![Metal](https://img.shields.io/badge/GPU-Direct%20Metal%203%20%7C%204-blue)](https://github.com/haseebeqx/mist)
-[![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)](https://www.rust-lang.org/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/haseebeqx/mist?color=success)](https://github.com/haseebeqx/mist/releases)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/haseeb)
 
-![mist — Official Mistral 5. Bit-Exact on Your Mac.](docs/assets/mist-banner.png)
+![mist: Run official Mistral 5. Bit-Exact on Your Mac.](docs/assets/mist-banner.png)
 
 `mist` runs Mistral's official Mistral 5 checkpoints locally on Apple Silicon. It is a Rust + Direct Metal 3 inference engine with an OpenAI- and Anthropic-compatible HTTP server, shipped as one ~5.3 MiB native binary with no Python or runtime dependencies.
 
@@ -50,7 +47,6 @@ Other entry points:
 - **The actual official checkpoint, bit-exact.** BF16 dense weights and MXFP4 experts are loaded straight from `params.json`, `tekken.json`, and `safetensors`. Strict IEEE-754 GPU math, F32 KV caches, deterministic radix Top-K with no atomics, and output-neutral MTP-3 keep single-session decode, MTP verification, and concurrent batching identical bit-for-bit. There's no quantization step and no conversion.
 - **Runs where quantized stacks don't.** Nano-95B needs 32 GiB minimum (with NVMe KV tiering for 1M context) and 64 GiB is recommended. Flash-422B can run on a 64 GiB Mac by streaming experts directly from NVMe in 4-pread shards; expect 2.3–3.3 tok/s there, which is fine for batch or feasibility work but not an everyday interactive setup.
 - **A complete local server in one ~5.3 MiB binary.** OpenAI Chat/Completions and Anthropic Messages APIs, SSE streaming, tools, extended thinking, JSON Schema, FIM, multimodal vision, a BLAKE3 paged prefix cache, and concurrent sessions. No Python or other runtime dependencies.
-- **Straight numbers.** On an M1 Max 64 GB, `mist` runs the official checkpoint at 24.8–26.3 tok/s, compared with ~33.5–34.2 tok/s for oMLX's quantized `oQ4e` build (4.667 bpw, ~89% multilingual next-token match). See [Like-for-like comparisons & weight classes](#like-for-like-comparisons--weight-classes) for the full context. If maximum quantized speed is what you need, those engines are faster; `mist` trades some of that for fidelity, determinism, and the low-RAM Flash path.
 
 ## What's new in v0.4.2
 
