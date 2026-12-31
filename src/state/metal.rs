@@ -5,7 +5,7 @@ use std::fs::{self, File};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -15,6 +15,7 @@ use crate::memory::{self, MemoryAccount};
 use crate::metal::MtlBuf;
 
 use super::cpu::DsaLayerState;
+use super::crypto::SpillCipher;
 
 /// Zero-copy UMA Metal GPU state buffers for one sequence (allocated only when `--metal` is active).
 pub struct MetalGdpState {
@@ -34,10 +35,23 @@ struct KvSlab {
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static KV_SPILL_WRITE_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static KV_SPILL_ENCRYPT_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Cumulative bytes written to Tier-2 NVMe KV spill files across the process lifetime.
 pub fn total_kv_spill_write_bytes() -> u64 {
     KV_SPILL_WRITE_BYTES_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Enable or disable per-file ephemeral `ChaCha20` encryption for Tier-2 NVMe KV spill files
+/// (`kv_spill_*.bin`). Enabled automatically when `HiState v3` SSD encryption is active or
+/// `MIST_KV_SPILL_ENCRYPT=1` is set.
+pub fn set_kv_spill_encryption(enabled: bool) {
+    KV_SPILL_ENCRYPT_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether Tier-2 NVMe KV spill encryption is globally enabled.
+pub fn kv_spill_encryption_enabled() -> bool {
+    KV_SPILL_ENCRYPT_ENABLED.load(Ordering::Relaxed)
 }
 
 fn open_temp_spill_file() -> Option<File> {
@@ -48,13 +62,14 @@ fn open_temp_spill_file() -> Option<File> {
         .unwrap_or_else(std::env::temp_dir);
     let _ = fs::create_dir_all(&dir);
     let path = dir.join(format!("kv_spill_{pid}_{seq}.bin"));
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .ok()?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path).ok()?;
     let _ = crate::weights::enable_nocache(&file);
     #[cfg(unix)]
     let _ = fs::remove_file(&path);
@@ -117,6 +132,7 @@ pub struct MetalDsaState {
     page_table_cap: usize,
     has_spilled: bool,
     spill_file: Option<File>,
+    spill_cipher: Option<SpillCipher>,
     apfs8_cache: HashMap<usize, Box<[u8; 16384]>>,
     apfs8_order: VecDeque<usize>,
     cold_kv_buf: Option<MtlBuf>,
@@ -232,6 +248,7 @@ impl MetalDsaState {
             page_table_cap,
             has_spilled: false,
             spill_file: None,
+            spill_cipher: None,
             apfs8_cache: HashMap::new(),
             apfs8_order: VecDeque::new(),
             cold_kv_buf: None,
@@ -300,6 +317,9 @@ impl MetalDsaState {
 
         if self.spill_file.is_none() {
             self.spill_file = open_temp_spill_file();
+            if kv_spill_encryption_enabled() {
+                self.spill_cipher = Some(SpillCipher::new_random()?);
+            }
         }
         let file = self
             .spill_file
@@ -320,8 +340,12 @@ impl MetalDsaState {
                 &src[v_byte_off + tok * row_bytes..v_byte_off + (tok + 1) * row_bytes],
             );
         }
+        let file_off = (vpg as u64) * (kv_pg_bytes as u64);
+        if let Some(ref cipher) = self.spill_cipher {
+            cipher.xor_at_offset(file_off, &mut interleaved)?;
+        }
         #[cfg(unix)]
-        file.write_all_at(&interleaved, (vpg as u64) * (kv_pg_bytes as u64))
+        file.write_all_at(&interleaved, file_off)
             .context("NVMe KV page spill write failed")?;
 
         self.has_spilled = true;
@@ -580,28 +604,22 @@ impl MetalDsaState {
         if !missing_blks.is_empty() {
             missing_blks.sort_unstable();
             let file = self.spill_file.as_ref().context("spill file missing")?;
+            let cipher = self.spill_cipher.as_ref();
+            let read_blk = |blk: usize| -> Result<(usize, Box<[u8; 16384]>)> {
+                let mut data = Box::new([0u8; 16384]);
+                let byte_off = (blk as u64) * 16384;
+                #[cfg(unix)]
+                file.read_exact_at(&mut data[..], byte_off)
+                    .context("NVMe cold KV block pread failed")?;
+                if let Some(c) = cipher {
+                    c.xor_at_offset(byte_off, &mut data[..])?;
+                }
+                Ok((blk, data))
+            };
             let fetched: Result<Vec<(usize, Box<[u8; 16384]>)>> = if missing_blks.len() >= 4 {
-                missing_blks
-                    .par_iter()
-                    .map(|&blk| -> Result<(usize, Box<[u8; 16384]>)> {
-                        let mut data = Box::new([0u8; 16384]);
-                        #[cfg(unix)]
-                        file.read_exact_at(&mut data[..], (blk as u64) * 16384)
-                            .context("NVMe cold KV block pread failed")?;
-                        Ok((blk, data))
-                    })
-                    .collect()
+                missing_blks.par_iter().map(|&blk| read_blk(blk)).collect()
             } else {
-                missing_blks
-                    .iter()
-                    .map(|&blk| -> Result<(usize, Box<[u8; 16384]>)> {
-                        let mut data = Box::new([0u8; 16384]);
-                        #[cfg(unix)]
-                        file.read_exact_at(&mut data[..], (blk as u64) * 16384)
-                            .context("NVMe cold KV block pread failed")?;
-                        Ok((blk, data))
-                    })
-                    .collect()
+                missing_blks.iter().map(|&blk| read_blk(blk)).collect()
             };
             let fetched = fetched?;
             self.cold_apfs_misses += fetched.len() as u64;
@@ -714,6 +732,11 @@ impl MetalDsaState {
                 #[cfg(unix)]
                 file.read_exact_at(&mut spill_buf[..take * tok_bytes], byte_off)
                     .expect("NVMe KV copy_range_to_cpu pread failed");
+                if let Some(ref cipher) = self.spill_cipher {
+                    cipher
+                        .xor_at_offset(byte_off, &mut spill_buf[..take * tok_bytes])
+                        .expect("NVMe KV spill decrypt failed");
+                }
                 let f32s = unsafe {
                     std::slice::from_raw_parts(spill_buf.as_ptr() as *const f32, take * 512)
                 };
@@ -808,6 +831,7 @@ impl MetalDsaState {
         self.len = 0;
         self.has_spilled = false;
         self.spill_file = None;
+        self.spill_cipher = None;
         self.apfs8_cache.clear();
         self.apfs8_order.clear();
         self.cold_kv_buf = None;

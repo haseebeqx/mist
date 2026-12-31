@@ -1,11 +1,13 @@
 //! Axum route handlers for health, model discovery, memory release, chat completions and completions.
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use crate::engine::{GenerateEvent, GenerateRequest, GenerateStats, PromptInput, SamplingParams};
-use crate::lora::{LoraInfo, ModelResolution};
+use crate::lora::{infer_adapter_name, LoraInfo, ModelResolution};
 use crate::memory;
 use crate::output::{OutputDelta, ParsedCompletion, TokenLogprob};
 use crate::prompt::{parse_openai_messages_value, RawPart};
@@ -19,7 +21,7 @@ use super::types::{
     ChatCompletionRequest, CompletionRequest, LoadLoraRequest, OpenAiToolCall, ResponseFormat,
     StopParam, UnloadLoraRequest, UsagePayload,
 };
-use super::{is_shutting_down, wait_for_shutdown, AppState};
+use super::{is_shutting_down, wait_for_shutdown, AppState, ModelAliasTarget};
 
 pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let info = state.backend.model_info();
@@ -27,6 +29,17 @@ pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoRe
     let memory_snapshot = memory::global().map(|mgr| mgr.snapshot());
     let storage_snapshot = state.backend.storage_stats();
     let loras = state.backend.list_loras();
+    let model_aliases: BTreeMap<&str, &str> = state
+        .model_aliases
+        .iter()
+        .map(|(alias, target)| {
+            let target_id = match target {
+                ModelAliasTarget::Base => info.id.as_str(),
+                ModelAliasTarget::Lora(name) => name.as_str(),
+            };
+            (alias.as_str(), target_id)
+        })
+        .collect();
     Json(serde_json::json!({
         "status": "ok",
         "model": info.id,
@@ -37,6 +50,7 @@ pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoRe
         "max_sessions": info.max_sessions,
         "sessions": concurrency,
         "loras": loras,
+        "model_aliases": model_aliases,
         "memory": memory_snapshot,
         "storage": storage_snapshot,
     }))
@@ -49,6 +63,17 @@ fn model_object_json(info: &crate::engine::ModelInfo) -> serde_json::Value {
         "created": unix_timestamp(),
         "owned_by": "mistral",
         "max_model_len": info.max_context,
+    })
+}
+
+fn alias_base_model_object_json(alias: &str, info: &crate::engine::ModelInfo) -> serde_json::Value {
+    serde_json::json!({
+        "id": alias,
+        "object": "model",
+        "created": unix_timestamp(),
+        "owned_by": "mistral",
+        "max_model_len": info.max_context,
+        "alias_for": info.id,
     })
 }
 
@@ -68,11 +93,42 @@ fn lora_model_object_json(
     })
 }
 
+fn alias_lora_model_object_json(
+    alias: &str,
+    base_info: &crate::engine::ModelInfo,
+    lora: &LoraInfo,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": alias,
+        "object": "model",
+        "created": unix_timestamp(),
+        "owned_by": "mistral",
+        "parent": base_info.id,
+        "root": lora.path,
+        "max_model_len": base_info.max_context,
+        "alias_for": lora.name,
+        "lora": lora,
+    })
+}
+
 pub(super) async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
     let info = state.backend.model_info();
     let mut data = vec![model_object_json(info)];
-    for lora in state.backend.list_loras() {
-        data.push(lora_model_object_json(info, &lora));
+    let loras = state.backend.list_loras();
+    for lora in &loras {
+        data.push(lora_model_object_json(info, lora));
+    }
+    for (alias, target) in state.model_aliases.iter() {
+        match target {
+            ModelAliasTarget::Base => {
+                data.push(alias_base_model_object_json(alias, info));
+            }
+            ModelAliasTarget::Lora(lora_name) => {
+                if let Some(lora) = loras.iter().find(|l| l.name == *lora_name) {
+                    data.push(alias_lora_model_object_json(alias, info, lora));
+                }
+            }
+        }
     }
     Json(serde_json::json!({
         "object": "list",
@@ -91,6 +147,27 @@ pub(super) async fn model_get_handler(
     }
     if let Some(lora) = state.backend.find_lora_by_model_id(requested) {
         return Ok(Json(lora_model_object_json(info, &lora)).into_response());
+    }
+    if let Some(target) = state.model_aliases.get(requested) {
+        match target {
+            ModelAliasTarget::Base => {
+                return Ok(Json(alias_base_model_object_json(requested, info)).into_response());
+            }
+            ModelAliasTarget::Lora(lora_name) => {
+                if let Some(lora) = state.backend.find_lora_by_model_id(lora_name) {
+                    return Ok(
+                        Json(alias_lora_model_object_json(requested, info, &lora)).into_response()
+                    );
+                }
+                return Err(ApiError::not_found(
+                    format!(
+                        "Model alias '{requested}' targets LoRA adapter '{lora_name}', which is not currently loaded"
+                    ),
+                    Some("model"),
+                    Some("model_not_found"),
+                ));
+            }
+        }
     }
     Err(ApiError::not_found(
         format!("The model '{requested}' does not exist"),
@@ -130,6 +207,17 @@ pub(super) async fn load_lora_handler(
         .lora_name
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let candidate_name = match name.as_deref() {
+        Some(n) => Some(n.to_string()),
+        None => infer_adapter_name(std::path::Path::new(&path_str)).ok(),
+    };
+    if let Some(ref cname) = candidate_name {
+        if state.model_aliases.contains_key(cname) {
+            return Err(ApiError::conflict(format!(
+                "LoRA adapter name '{cname}' conflicts with configured model alias"
+            )));
+        }
+    }
     let backend = std::sync::Arc::clone(&state.backend);
     let loaded = tokio::task::spawn_blocking(move || {
         backend.load_lora(name, std::path::Path::new(&path_str), scale)
@@ -280,10 +368,7 @@ pub(super) async fn chat_completions_handler(
         tool_choice,
     };
 
-    let lora = match state
-        .backend
-        .resolve_model(body.model.as_deref(), body.lora.as_deref())
-    {
+    let lora = match state.resolve_model_request(body.model.as_deref(), body.lora.as_deref()) {
         Ok(ModelResolution::Base) => None,
         Ok(ModelResolution::Lora(a)) => Some(a),
         Err(e) => {
@@ -474,10 +559,7 @@ pub(super) async fn completions_handler(
         ..SamplingParams::default()
     };
 
-    let lora = match state
-        .backend
-        .resolve_model(body.model.as_deref(), body.lora.as_deref())
-    {
+    let lora = match state.resolve_model_request(body.model.as_deref(), body.lora.as_deref()) {
         Ok(ModelResolution::Base) => None,
         Ok(ModelResolution::Lora(a)) => Some(a),
         Err(e) => {

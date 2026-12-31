@@ -17,7 +17,10 @@ use serde::Serialize;
 use crate::memory::{self, MemoryAccount};
 
 use super::codec::{blake3_hash, hex16, splitzip_f32_compress, splitzip_f32_decompress};
-use super::metal::total_kv_spill_write_bytes;
+use super::crypto::{
+    zeroize_bytes, EncryptedPayloadKind, PrefixCacheCipher, PrefixCacheKeySource, OVERHEAD_LEN,
+};
+use super::metal::{kv_spill_encryption_enabled, total_kv_spill_write_bytes};
 use super::serialize::{
     deserialize_snapshot, read_blob, read_bytes, read_u32_le, read_u64_le, write_blob,
     write_snapshot,
@@ -90,6 +93,8 @@ pub struct PrefixCacheDiskConfig {
     pub ttl_days: u64,
     /// Minimum free volume space floor below which optional prefix-cache disk writes pause.
     pub min_free_disk_bytes: u64,
+    /// Optional AEAD cipher (`XChaCha20-Poly1305`) encrypting all on-disk `HiState v3` files.
+    pub cipher: Option<Arc<PrefixCacheCipher>>,
 }
 
 impl Default for PrefixCacheDiskConfig {
@@ -100,6 +105,7 @@ impl Default for PrefixCacheDiskConfig {
             write_policy: PrefixCacheWritePolicy::WriteBack,
             ttl_days: DEFAULT_TTL_DAYS,
             min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_BYTES,
+            cipher: None,
         }
     }
 }
@@ -107,11 +113,29 @@ impl Default for PrefixCacheDiskConfig {
 impl PrefixCacheDiskConfig {
     /// Resolve `PrefixCacheDiskConfig` from CLI overrides and environment fallbacks
     /// (`MIST_MAX_CACHE_DISK`, `MIST_PREFIX_CACHE_MAX_GB`, `MIST_MAX_CACHE_DISK_WRITES`,
-    /// `MIST_PREFIX_CACHE_POLICY`, `MIST_PREFIX_CACHE_TTL_DAYS`).
+    /// `MIST_PREFIX_CACHE_POLICY`, `MIST_PREFIX_CACHE_TTL_DAYS`, `MIST_PREFIX_CACHE_ENCRYPT`,
+    /// `MIST_PREFIX_CACHE_KEY`).
     pub fn from_env_and_overrides(
         max_disk_bytes: Option<u64>,
         max_disk_writes_24h: Option<u64>,
         write_policy: Option<PrefixCacheWritePolicy>,
+    ) -> Result<Self> {
+        Self::from_env_and_overrides_with_encryption(
+            max_disk_bytes,
+            max_disk_writes_24h,
+            write_policy,
+            false,
+            None,
+        )
+    }
+
+    /// Resolve `PrefixCacheDiskConfig` including optional SSD encryption CLI flags and env vars.
+    pub fn from_env_and_overrides_with_encryption(
+        max_disk_bytes: Option<u64>,
+        max_disk_writes_24h: Option<u64>,
+        write_policy: Option<PrefixCacheWritePolicy>,
+        encrypt_flag: bool,
+        key_spec_override: Option<&str>,
     ) -> Result<Self> {
         let resolved_disk = match max_disk_bytes {
             Some(v) => Some(v),
@@ -137,14 +161,50 @@ impl PrefixCacheDiskConfig {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_TTL_DAYS);
+
+        let key_source =
+            if let Some(raw) = key_spec_override.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(PrefixCacheKeySource::parse(raw)?)
+            } else if let Ok(env_key) = std::env::var("MIST_PREFIX_CACHE_KEY") {
+                let trimmed = env_key.trim();
+                if !trimmed.is_empty() {
+                    Some(PrefixCacheKeySource::parse(trimmed)?)
+                } else if encrypt_flag || parse_bool_env("MIST_PREFIX_CACHE_ENCRYPT") {
+                    Some(PrefixCacheKeySource::Ephemeral)
+                } else {
+                    None
+                }
+            } else if encrypt_flag || parse_bool_env("MIST_PREFIX_CACHE_ENCRYPT") {
+                Some(PrefixCacheKeySource::Ephemeral)
+            } else {
+                None
+            };
+
+        let cipher = key_source
+            .as_ref()
+            .map(PrefixCacheCipher::from_source)
+            .transpose()?
+            .map(Arc::new);
+
         Ok(Self {
             max_disk_bytes: resolved_disk,
             max_disk_writes_24h: resolved_writes,
             write_policy: resolved_policy,
             ttl_days,
             min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_BYTES,
+            cipher,
         })
     }
+}
+
+fn parse_bool_env(name: &str) -> bool {
+    let Ok(raw) = std::env::var(name) else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on" | "ephemeral"
+    )
 }
 
 fn parse_optional_size_env(name: &str) -> Result<Option<u64>> {
@@ -188,6 +248,10 @@ pub fn auto_disk_quota_bytes(avail_volume_bytes: Option<u64>) -> u64 {
 #[derive(Debug, Clone, Serialize)]
 pub struct StorageStats {
     pub disk_cache_enabled: bool,
+    pub disk_cache_encrypted: bool,
+    pub kv_spill_encrypted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encryption_mode: Option<String>,
     pub write_policy: PrefixCacheWritePolicy,
     pub ram_cache_cap_bytes: usize,
     pub ram_cache_bytes: usize,
@@ -337,6 +401,8 @@ struct PrefixRamState {
 /// Thread-safe handle to live SSD write & prefix-cache telemetry, shareable with `EngineHandle`.
 pub struct StorageTelemetry {
     disk_enabled: bool,
+    disk_encrypted: bool,
+    encryption_mode: Option<String>,
     write_policy: PrefixCacheWritePolicy,
     ram_cap_bytes: usize,
     disk_quota_bytes: u64,
@@ -366,6 +432,9 @@ impl StorageTelemetry {
         let kv_spill_writes_session_bytes = total_kv_spill_write_bytes();
         StorageStats {
             disk_cache_enabled: self.disk_enabled,
+            disk_cache_encrypted: self.disk_encrypted,
+            kv_spill_encrypted: kv_spill_encryption_enabled(),
+            encryption_mode: self.encryption_mode.clone(),
             write_policy: self.write_policy,
             ram_cache_cap_bytes: self.ram_cap_bytes,
             ram_cache_bytes,
@@ -468,10 +537,28 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
+fn create_cache_file(path: &Path, private: bool) -> io::Result<File> {
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        return fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    File::create(path)
+}
+
 /// Stage 2 + Experiment 9 + Experiment 14: HiState v3 BLAKE3 Paged Radix SSD Prefix Cache.
 /// - Exact full-prefix snapshots (`MISTHS02`) with zero-copy `mmap` hydration
 /// - 1,024-token hash-chained **Paged Radix SSD pages** (`MISTPGK3` SplitZip KV + `MISTPGG3`
 ///   Hybrid GDP boundary snapshots) enabling **instant partial-prefix reuse** on branching prompts
+/// - Optional **AEAD SSD encryption (`MISTENC1`, `XChaCha20-Poly1305`)** with key-isolated
+///   filenames, `0600` file permissions, AAD file-swap protection, and ephemeral shutdown cleanup
 /// - **Bounded RAM LRU (`DEFAULT_MAX_RAM_BYTES = 256 MiB`)** with RAM-first write-back / selective
 ///   write policies, rolling 24h SSD write budgets, free-space-aware disk quotas, and TTL expiry.
 pub struct HiStatePrefixCache {
@@ -481,18 +568,22 @@ pub struct HiStatePrefixCache {
     disk_quota_bytes: u64,
     write_policy: PrefixCacheWritePolicy,
     ttl_days: u64,
+    cipher: Option<Arc<PrefixCacheCipher>>,
+    ephemeral_files: Mutex<Vec<PathBuf>>,
     seen_radix_keys: Mutex<HashMap<[u8; 32], u64>>,
     telemetry: Arc<StorageTelemetry>,
 }
 
 impl Drop for HiStatePrefixCache {
     fn drop(&mut self) {
+        let is_ephemeral = self.cipher.as_ref().is_some_and(|c| c.is_ephemeral());
         // Under WriteBack / Selective, flush any reused (`hits >= 1`) RAM entries that were not
         // yet written to disk so hot conversations survive clean server restarts without writing
-        // one-off prompts to SSD.
+        // one-off prompts to SSD. Skip write-back when using an ephemeral key since the key is
+        // about to be destroyed.
         let mut to_flush: Vec<([u8; 32], Vec<u32>, StateSnapshot)> = Vec::new();
         if let Ok(mut g) = self.ram.lock() {
-            if self.disk_dir.is_some() {
+            if self.disk_dir.is_some() && !is_ephemeral {
                 for (key, entry) in g.ram.drain() {
                     if !entry.persisted_to_disk && entry.hits >= 1 {
                         to_flush.push((key, entry.prefix_ids, entry.snap));
@@ -508,8 +599,16 @@ impl Drop for HiStatePrefixCache {
             g.ram_bytes = 0;
         }
         if let Some(ref dir) = self.disk_dir {
-            for (key, ids, snap) in to_flush {
-                let _ = self.write_exact_snapshot_to_disk(dir, &key, &ids, &snap);
+            if is_ephemeral {
+                if let Ok(mut paths) = self.ephemeral_files.lock() {
+                    for p in paths.drain(..) {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            } else {
+                for (key, ids, snap) in to_flush {
+                    let _ = self.write_exact_snapshot_to_disk(dir, &key, &ids, &snap);
+                }
             }
             self.telemetry.flush_ledger(dir);
         }
@@ -617,8 +716,18 @@ impl HiStatePrefixCache {
             });
         }
 
+        let active_cipher = if active_dir.is_some() {
+            disk_cfg.cipher
+        } else {
+            None
+        };
+        let disk_encrypted = active_cipher.is_some();
+        let encryption_mode = active_cipher.as_ref().map(|c| c.mode_label().to_string());
+
         let telemetry = Arc::new(StorageTelemetry {
             disk_enabled: active_dir.is_some(),
+            disk_encrypted,
+            encryption_mode,
             write_policy: disk_cfg.write_policy,
             ram_cap_bytes: max_ram_bytes,
             disk_quota_bytes,
@@ -641,6 +750,8 @@ impl HiStatePrefixCache {
             disk_quota_bytes,
             write_policy: disk_cfg.write_policy,
             ttl_days: disk_cfg.ttl_days,
+            cipher: active_cipher,
+            ephemeral_files: Mutex::new(Vec::new()),
             seen_radix_keys: Mutex::new(HashMap::new()),
             telemetry,
         };
@@ -666,18 +777,32 @@ impl HiStatePrefixCache {
         &self.model_fingerprint
     }
 
-    /// Derive the effective cache scope seed for a request with optional LoRA adapter fingerprint.
-    /// Returns `self.model_fingerprint` unchanged when `adapter_fp` is `None` (100% compatible with
-    /// existing base-model cache files) and a distinct BLAKE3 seed when an adapter is active so
-    /// base and LoRA prefix states never cross-contaminate in RAM or on SSD.
+    pub fn is_encrypted(&self) -> bool {
+        self.cipher.is_some()
+    }
+
+    /// Derive the effective cache scope seed for a request with optional LoRA adapter fingerprint
+    /// and optional SSD encryption key salt.
+    /// Returns `self.model_fingerprint` unchanged when both `adapter_fp` and encryption are `None`
+    /// (100% compatible with existing unencrypted base-model cache files).
     pub fn scoped_fingerprint(&self, adapter_fp: Option<&[u8; 32]>) -> [u8; 32] {
-        let Some(afp) = adapter_fp else {
-            return self.model_fingerprint;
+        let base_or_lora = match adapter_fp {
+            None => self.model_fingerprint,
+            Some(afp) => {
+                let mut buf = [0u8; 16 + 32 + 32];
+                buf[..16].copy_from_slice(b"MIST_LORA_FP_V1\0");
+                buf[16..48].copy_from_slice(&self.model_fingerprint);
+                buf[48..80].copy_from_slice(afp);
+                blake3_hash(&buf)
+            }
+        };
+        let Some(ref cipher) = self.cipher else {
+            return base_or_lora;
         };
         let mut buf = [0u8; 16 + 32 + 32];
-        buf[..16].copy_from_slice(b"MIST_LORA_FP_V1\0");
-        buf[16..48].copy_from_slice(&self.model_fingerprint);
-        buf[48..80].copy_from_slice(afp);
+        buf[..16].copy_from_slice(b"MIST_ENC_FP_V1\0\0");
+        buf[16..48].copy_from_slice(&base_or_lora);
+        buf[48..80].copy_from_slice(cipher.scope_salt());
         blake3_hash(&buf)
     }
 
@@ -853,6 +978,67 @@ impl HiStatePrefixCache {
         raw * 85 / 100
     }
 
+    fn track_ephemeral_file(&self, path: &Path) {
+        if self.cipher.as_ref().is_some_and(|c| c.is_ephemeral()) {
+            if let Ok(mut paths) = self.ephemeral_files.lock() {
+                paths.push(path.to_path_buf());
+            }
+        }
+    }
+
+    fn write_payload_atomic<F>(
+        &self,
+        path: &Path,
+        kind: EncryptedPayloadKind,
+        key: &[u8; 32],
+        write_plain: F,
+    ) -> Result<u64>
+    where
+        F: FnOnce(&mut dyn Write) -> Result<()>,
+    {
+        let tmp = path.with_extension("tmp");
+        let bytes_written = if let Some(ref cipher) = self.cipher {
+            let mut plain = Vec::new();
+            write_plain(&mut plain)?;
+            let sealed = cipher.seal(kind, key, &plain)?;
+            zeroize_bytes(&mut plain);
+            let write_res = (|| -> Result<u64> {
+                let mut f = create_cache_file(&tmp, true)?;
+                f.write_all(&sealed)?;
+                f.flush()?;
+                Ok(sealed.len() as u64)
+            })();
+            match write_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        } else {
+            let write_res = (|| -> Result<u64> {
+                let f = create_cache_file(&tmp, false)?;
+                let mut w = CountingWriter::new(BufWriter::with_capacity(1024 * 1024, f));
+                write_plain(&mut w)?;
+                w.flush()?;
+                Ok(w.written)
+            })();
+            match write_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        };
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        self.track_ephemeral_file(path);
+        Ok(bytes_written)
+    }
+
     fn write_radix_kv_page(
         &self,
         dir: &Path,
@@ -867,7 +1053,12 @@ impl HiStatePrefixCache {
         if kv_path.exists() {
             return Ok(true);
         }
-        let est = Self::estimate_radix_kv_page_bytes(state, end_tok);
+        let enc_extra = if self.cipher.is_some() {
+            OVERHEAD_LEN as u64
+        } else {
+            0
+        };
+        let est = Self::estimate_radix_kv_page_bytes(state, end_tok).saturating_add(enc_extra);
         if !self.telemetry.can_write(dir, est) {
             self.telemetry
                 .disk_writes_skipped_budget
@@ -876,61 +1067,62 @@ impl HiStatePrefixCache {
         }
 
         // Stream ONLY this page's 1,024 tokens of DSA KV + mtp_dsa KV via SplitZip F32!
-        let kv_tmp = kv_path.with_extension("tmp");
-        let bytes_written = {
-            let f = File::create(&kv_tmp)?;
-            let mut w = CountingWriter::new(BufWriter::with_capacity(1024 * 1024, f));
-            w.write_all(b"MISTPGK3")?;
-            w.write_all(key)?;
-            w.write_all(&(pt as u32).to_le_bytes())?;
-            if let Some(ref m) = state.metal {
-                w.write_all(&(m.dsa.len() as u32).to_le_bytes())?;
-                let mut k_tmp = memory::try_vec(pt * 256, 0.0f32, "radix page K temp")?;
-                let mut v_tmp = memory::try_vec(pt * 256, 0.0f32, "radix page V temp")?;
-                let mut ik_tmp = memory::try_vec(pt * 128, 0.0f32, "radix page idx K temp")?;
-                for md in &m.dsa {
-                    md.copy_range_to_cpu(start_tok, pt, &mut k_tmp, &mut v_tmp, &mut ik_tmp);
-                    write_blob(&mut w, &splitzip_f32_compress(&k_tmp)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&v_tmp)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&ik_tmp)?)?;
+        let bytes_written =
+            self.write_payload_atomic(&kv_path, EncryptedPayloadKind::RadixKvPage, key, |w| {
+                w.write_all(b"MISTPGK3")?;
+                w.write_all(key)?;
+                w.write_all(&(pt as u32).to_le_bytes())?;
+                if let Some(ref m) = state.metal {
+                    w.write_all(&(m.dsa.len() as u32).to_le_bytes())?;
+                    let mut k_tmp = memory::try_vec(pt * 256, 0.0f32, "radix page K temp")?;
+                    let mut v_tmp = memory::try_vec(pt * 256, 0.0f32, "radix page V temp")?;
+                    let mut ik_tmp = memory::try_vec(pt * 128, 0.0f32, "radix page idx K temp")?;
+                    for md in &m.dsa {
+                        md.copy_range_to_cpu(start_tok, pt, &mut k_tmp, &mut v_tmp, &mut ik_tmp);
+                        write_blob(w, &splitzip_f32_compress(&k_tmp)?)?;
+                        write_blob(w, &splitzip_f32_compress(&v_tmp)?)?;
+                        write_blob(w, &splitzip_f32_compress(&ik_tmp)?)?;
+                    }
+                    let has_mtp = m.mtp_dsa.len >= end_tok;
+                    w.write_all(&[if has_mtp { 1 } else { 0 }])?;
+                    if has_mtp {
+                        m.mtp_dsa.copy_range_to_cpu(
+                            start_tok,
+                            pt,
+                            &mut k_tmp,
+                            &mut v_tmp,
+                            &mut ik_tmp,
+                        );
+                        write_blob(w, &splitzip_f32_compress(&k_tmp)?)?;
+                        write_blob(w, &splitzip_f32_compress(&v_tmp)?)?;
+                        write_blob(w, &splitzip_f32_compress(&ik_tmp)?)?;
+                    }
+                } else {
+                    w.write_all(&(state.dsa.len() as u32).to_le_bytes())?;
+                    for cd in &state.dsa {
+                        let k_sl = &cd.k_cache[start_tok * cd.head_dim..end_tok * cd.head_dim];
+                        let v_sl = &cd.v_cache[start_tok * cd.head_dim..end_tok * cd.head_dim];
+                        let ik_sl =
+                            &cd.idx_k_cache[start_tok * cd.idx_head_dim..end_tok * cd.idx_head_dim];
+                        write_blob(w, &splitzip_f32_compress(k_sl)?)?;
+                        write_blob(w, &splitzip_f32_compress(v_sl)?)?;
+                        write_blob(w, &splitzip_f32_compress(ik_sl)?)?;
+                    }
+                    let has_mtp = state.mtp_dsa.len >= end_tok;
+                    w.write_all(&[if has_mtp { 1 } else { 0 }])?;
+                    if has_mtp {
+                        let cd = &state.mtp_dsa;
+                        let k_sl = &cd.k_cache[start_tok * cd.head_dim..end_tok * cd.head_dim];
+                        let v_sl = &cd.v_cache[start_tok * cd.head_dim..end_tok * cd.head_dim];
+                        let ik_sl =
+                            &cd.idx_k_cache[start_tok * cd.idx_head_dim..end_tok * cd.idx_head_dim];
+                        write_blob(w, &splitzip_f32_compress(k_sl)?)?;
+                        write_blob(w, &splitzip_f32_compress(v_sl)?)?;
+                        write_blob(w, &splitzip_f32_compress(ik_sl)?)?;
+                    }
                 }
-                let has_mtp = m.mtp_dsa.len >= end_tok;
-                w.write_all(&[if has_mtp { 1 } else { 0 }])?;
-                if has_mtp {
-                    m.mtp_dsa
-                        .copy_range_to_cpu(start_tok, pt, &mut k_tmp, &mut v_tmp, &mut ik_tmp);
-                    write_blob(&mut w, &splitzip_f32_compress(&k_tmp)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&v_tmp)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&ik_tmp)?)?;
-                }
-            } else {
-                w.write_all(&(state.dsa.len() as u32).to_le_bytes())?;
-                for cd in &state.dsa {
-                    let k_sl = &cd.k_cache[start_tok * cd.head_dim..end_tok * cd.head_dim];
-                    let v_sl = &cd.v_cache[start_tok * cd.head_dim..end_tok * cd.head_dim];
-                    let ik_sl =
-                        &cd.idx_k_cache[start_tok * cd.idx_head_dim..end_tok * cd.idx_head_dim];
-                    write_blob(&mut w, &splitzip_f32_compress(k_sl)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(v_sl)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(ik_sl)?)?;
-                }
-                let has_mtp = state.mtp_dsa.len >= end_tok;
-                w.write_all(&[if has_mtp { 1 } else { 0 }])?;
-                if has_mtp {
-                    let cd = &state.mtp_dsa;
-                    let k_sl = &cd.k_cache[start_tok * cd.head_dim..end_tok * cd.head_dim];
-                    let v_sl = &cd.v_cache[start_tok * cd.head_dim..end_tok * cd.head_dim];
-                    let ik_sl =
-                        &cd.idx_k_cache[start_tok * cd.idx_head_dim..end_tok * cd.idx_head_dim];
-                    write_blob(&mut w, &splitzip_f32_compress(k_sl)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(v_sl)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(ik_sl)?)?;
-                }
-            }
-            w.flush()?;
-            w.written
-        };
-        fs::rename(&kv_tmp, &kv_path)?;
+                Ok(())
+            })?;
         self.telemetry.record_write(dir, bytes_written);
         Ok(true)
     }
@@ -1019,51 +1211,56 @@ impl HiStatePrefixCache {
         if gdp_path.exists() {
             return Ok(true);
         }
-        let est = Self::estimate_radix_gdp_bytes(state);
+        let enc_extra = if self.cipher.is_some() {
+            OVERHEAD_LEN as u64
+        } else {
+            0
+        };
+        let est = Self::estimate_radix_gdp_bytes(state).saturating_add(enc_extra);
         if !self.telemetry.can_write(dir, est) {
             self.telemetry
                 .disk_writes_skipped_budget
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
-        let gdp_tmp = gdp_path.with_extension("tmp");
-        let bytes_written = {
-            let f = File::create(&gdp_tmp)?;
-            let mut w = CountingWriter::new(BufWriter::with_capacity(1024 * 1024, f));
-            w.write_all(b"MISTPGG3")?;
-            w.write_all(key)?;
-            w.write_all(&(end_tok as u64).to_le_bytes())?;
-            if let Some(ref m) = state.metal {
-                w.write_all(&(m.gdp.len() as u32).to_le_bytes())?;
-                for mg in &m.gdp {
-                    w.write_all(&mg.q_head.to_le_bytes())?;
-                    w.write_all(&mg.k_head.to_le_bytes())?;
-                    w.write_all(&mg.v_head.to_le_bytes())?;
-                    write_blob(&mut w, &splitzip_f32_compress(mg.q_conv.as_f32())?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(mg.k_conv.as_f32())?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(mg.v_conv.as_f32())?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(mg.ssm.as_f32())?)?;
+        let bytes_written = self.write_payload_atomic(
+            &gdp_path,
+            EncryptedPayloadKind::RadixGdpBoundary,
+            key,
+            |w| {
+                w.write_all(b"MISTPGG3")?;
+                w.write_all(key)?;
+                w.write_all(&(end_tok as u64).to_le_bytes())?;
+                if let Some(ref m) = state.metal {
+                    w.write_all(&(m.gdp.len() as u32).to_le_bytes())?;
+                    for mg in &m.gdp {
+                        w.write_all(&mg.q_head.to_le_bytes())?;
+                        w.write_all(&mg.k_head.to_le_bytes())?;
+                        w.write_all(&mg.v_head.to_le_bytes())?;
+                        write_blob(w, &splitzip_f32_compress(mg.q_conv.as_f32())?)?;
+                        write_blob(w, &splitzip_f32_compress(mg.k_conv.as_f32())?)?;
+                        write_blob(w, &splitzip_f32_compress(mg.v_conv.as_f32())?)?;
+                        write_blob(w, &splitzip_f32_compress(mg.ssm.as_f32())?)?;
+                    }
+                } else {
+                    w.write_all(&(state.gdp.len() as u32).to_le_bytes())?;
+                    for cg in &state.gdp {
+                        w.write_all(&(cg.q_head as u32).to_le_bytes())?;
+                        w.write_all(&(cg.k_head as u32).to_le_bytes())?;
+                        w.write_all(&(cg.v_head as u32).to_le_bytes())?;
+                        write_blob(w, &splitzip_f32_compress(&cg.q_conv)?)?;
+                        write_blob(w, &splitzip_f32_compress(&cg.k_conv)?)?;
+                        write_blob(w, &splitzip_f32_compress(&cg.v_conv)?)?;
+                        write_blob(w, &splitzip_f32_compress(&cg.ssm)?)?;
+                    }
                 }
-            } else {
-                w.write_all(&(state.gdp.len() as u32).to_le_bytes())?;
-                for cg in &state.gdp {
-                    w.write_all(&(cg.q_head as u32).to_le_bytes())?;
-                    w.write_all(&(cg.k_head as u32).to_le_bytes())?;
-                    w.write_all(&(cg.v_head as u32).to_le_bytes())?;
-                    write_blob(&mut w, &splitzip_f32_compress(&cg.q_conv)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&cg.k_conv)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&cg.v_conv)?)?;
-                    write_blob(&mut w, &splitzip_f32_compress(&cg.ssm)?)?;
-                }
-            }
-            write_blob(
-                &mut w,
-                &splitzip_f32_compress(&state.scratch.last_hidden_pre_norm)?,
-            )?;
-            w.flush()?;
-            w.written
-        };
-        fs::rename(&gdp_tmp, &gdp_path)?;
+                write_blob(
+                    w,
+                    &splitzip_f32_compress(&state.scratch.last_hidden_pre_norm)?,
+                )?;
+                Ok(())
+            },
+        )?;
         self.telemetry.record_write(dir, bytes_written);
         Ok(true)
     }
@@ -1271,7 +1468,19 @@ impl HiStatePrefixCache {
         let b3_path = dir.join(format!("histate_b3_{}_{}.bin", hex16(&b3), prefix.len()));
         if let Ok(file) = File::open(&b3_path) {
             if let Ok(mmap) = unsafe { Mmap::map(&file) } {
-                match self.try_restore_deserialized(&mmap, prefix, state) {
+                let res = if let Some(ref cipher) = self.cipher {
+                    match cipher.open(EncryptedPayloadKind::ExactSnapshot, &b3, &mmap) {
+                        Ok(mut plain) => {
+                            let r = self.try_restore_deserialized(&plain, prefix, state);
+                            zeroize_bytes(&mut plain);
+                            r
+                        }
+                        Err(_) => Ok(false),
+                    }
+                } else {
+                    self.try_restore_deserialized(&mmap, prefix, state)
+                };
+                match res {
                     Ok(true) => {
                         self.telemetry
                             .disk_tokens_reused
@@ -1286,8 +1495,9 @@ impl HiStatePrefixCache {
                 }
             }
         }
-        // Only fall back to un-fingerprinted legacy snapshot filenames when no model/adapter seed is set.
-        if *seed == [0u8; 32] {
+        // Only fall back to un-fingerprinted legacy snapshot filenames when no model/adapter seed
+        // is set AND encryption is disabled.
+        if self.cipher.is_none() && *seed == [0u8; 32] {
             let leg_h = Self::legacy_hash_tokens(prefix);
             let leg_path = dir.join(format!("histate_{:016x}_{}.bin", leg_h, prefix.len()));
             if let Ok(file) = File::open(&leg_path) {
@@ -1566,74 +1776,32 @@ impl HiStatePrefixCache {
             let tag = hex16(key);
             let f = File::open(dir.join(format!("page_{tag}_kv.bin")))?;
             let mmap = unsafe { Mmap::map(&f)? };
-            anyhow::ensure!(mmap.len() >= 48 && &mmap[0..8] == b"MISTPGK3");
-            anyhow::ensure!(&mmap[8..40] == key);
-            let mut pos = 40usize;
-            let file_pt = read_u32_le(&mmap, &mut pos)? as usize;
-            anyhow::ensure!(file_pt == pt);
-            let n_dsa = read_u32_le(&mmap, &mut pos)? as usize;
             let start_tok = pi * pt;
-
-            if let Some(ref mut m) = state.metal {
-                anyhow::ensure!(n_dsa == m.dsa.len());
-                for md in &mut m.dsa {
-                    let kb = read_blob(&mmap, &mut pos)?;
-                    let vb = read_blob(&mmap, &mut pos)?;
-                    let ikb = read_blob(&mmap, &mut pos)?;
-                    splitzip_f32_decompress(kb, &mut k_tmp)?;
-                    splitzip_f32_decompress(vb, &mut v_tmp)?;
-                    splitzip_f32_decompress(ikb, &mut ik_tmp)?;
-                    md.copy_range_from_cpu(start_tok, pt, &k_tmp, &v_tmp, &ik_tmp)?;
-                    md.len = start_tok + pt;
-                }
-                let has_mtp = read_bytes(&mmap, &mut pos, 1)?[0] != 0;
-                if has_mtp {
-                    let kb = read_blob(&mmap, &mut pos)?;
-                    let vb = read_blob(&mmap, &mut pos)?;
-                    let ikb = read_blob(&mmap, &mut pos)?;
-                    splitzip_f32_decompress(kb, &mut k_tmp)?;
-                    splitzip_f32_decompress(vb, &mut v_tmp)?;
-                    splitzip_f32_decompress(ikb, &mut ik_tmp)?;
-                    m.mtp_dsa
-                        .copy_range_from_cpu(start_tok, pt, &k_tmp, &v_tmp, &ik_tmp)?;
-                    m.mtp_dsa.len = start_tok + pt;
-                }
+            if let Some(ref cipher) = self.cipher {
+                let mut plain = cipher.open(EncryptedPayloadKind::RadixKvPage, key, &mmap)?;
+                let parse_res = Self::hydrate_radix_kv_payload(
+                    &plain,
+                    key,
+                    pt,
+                    start_tok,
+                    &mut k_tmp,
+                    &mut v_tmp,
+                    &mut ik_tmp,
+                    state,
+                );
+                zeroize_bytes(&mut plain);
+                parse_res?;
             } else {
-                anyhow::ensure!(n_dsa == state.dsa.len());
-                for cd in &mut state.dsa {
-                    let kb = read_blob(&mmap, &mut pos)?;
-                    let vb = read_blob(&mmap, &mut pos)?;
-                    let ikb = read_blob(&mmap, &mut pos)?;
-                    let mut kt = memory::try_vec(pt * cd.head_dim, 0.0f32, "radix hydrate CPU K")?;
-                    let mut vt = memory::try_vec(pt * cd.head_dim, 0.0f32, "radix hydrate CPU V")?;
-                    let mut ikt =
-                        memory::try_vec(pt * cd.idx_head_dim, 0.0f32, "radix hydrate CPU idx K")?;
-                    splitzip_f32_decompress(kb, &mut kt)?;
-                    splitzip_f32_decompress(vb, &mut vt)?;
-                    splitzip_f32_decompress(ikb, &mut ikt)?;
-                    cd.k_cache.extend_from_slice(&kt);
-                    cd.v_cache.extend_from_slice(&vt);
-                    cd.idx_k_cache.extend_from_slice(&ikt);
-                    cd.len = start_tok + pt;
-                }
-                let has_mtp = read_bytes(&mmap, &mut pos, 1)?[0] != 0;
-                if has_mtp {
-                    let cd = &mut state.mtp_dsa;
-                    let kb = read_blob(&mmap, &mut pos)?;
-                    let vb = read_blob(&mmap, &mut pos)?;
-                    let ikb = read_blob(&mmap, &mut pos)?;
-                    let mut kt = memory::try_vec(pt * cd.head_dim, 0.0f32, "radix hydrate CPU K")?;
-                    let mut vt = memory::try_vec(pt * cd.head_dim, 0.0f32, "radix hydrate CPU V")?;
-                    let mut ikt =
-                        memory::try_vec(pt * cd.idx_head_dim, 0.0f32, "radix hydrate CPU idx K")?;
-                    splitzip_f32_decompress(kb, &mut kt)?;
-                    splitzip_f32_decompress(vb, &mut vt)?;
-                    splitzip_f32_decompress(ikb, &mut ikt)?;
-                    cd.k_cache.extend_from_slice(&kt);
-                    cd.v_cache.extend_from_slice(&vt);
-                    cd.idx_k_cache.extend_from_slice(&ikt);
-                    cd.len = start_tok + pt;
-                }
+                Self::hydrate_radix_kv_payload(
+                    &mmap,
+                    key,
+                    pt,
+                    start_tok,
+                    &mut k_tmp,
+                    &mut v_tmp,
+                    &mut ik_tmp,
+                    state,
+                )?;
             }
         }
 
@@ -1642,23 +1810,124 @@ impl HiStatePrefixCache {
         let last_tag = hex16(last_key);
         let gf = File::open(dir.join(format!("page_{last_tag}_gdp.bin")))?;
         let gmmap = unsafe { Mmap::map(&gf)? };
-        anyhow::ensure!(gmmap.len() >= 52 && &gmmap[0..8] == b"MISTPGG3");
-        anyhow::ensure!(&gmmap[8..40] == last_key);
+        if let Some(ref cipher) = self.cipher {
+            let mut plain =
+                cipher.open(EncryptedPayloadKind::RadixGdpBoundary, last_key, &gmmap)?;
+            let parse_res = Self::hydrate_radix_gdp_payload(&plain, last_key, total_toks, state);
+            zeroize_bytes(&mut plain);
+            parse_res?;
+        } else {
+            Self::hydrate_radix_gdp_payload(&gmmap, last_key, total_toks, state)?;
+        }
+        state.pos = total_toks;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hydrate_radix_kv_payload(
+        buf: &[u8],
+        key: &[u8; 32],
+        pt: usize,
+        start_tok: usize,
+        k_tmp: &mut [f32],
+        v_tmp: &mut [f32],
+        ik_tmp: &mut [f32],
+        state: &mut ModelState,
+    ) -> Result<()> {
+        anyhow::ensure!(buf.len() >= 48 && &buf[0..8] == b"MISTPGK3");
+        anyhow::ensure!(&buf[8..40] == key);
         let mut pos = 40usize;
-        let end_tok = read_u64_le(&gmmap, &mut pos)? as usize;
+        let file_pt = read_u32_le(buf, &mut pos)? as usize;
+        anyhow::ensure!(file_pt == pt);
+        let n_dsa = read_u32_le(buf, &mut pos)? as usize;
+
+        if let Some(ref mut m) = state.metal {
+            anyhow::ensure!(n_dsa == m.dsa.len());
+            for md in &mut m.dsa {
+                let kb = read_blob(buf, &mut pos)?;
+                let vb = read_blob(buf, &mut pos)?;
+                let ikb = read_blob(buf, &mut pos)?;
+                splitzip_f32_decompress(kb, k_tmp)?;
+                splitzip_f32_decompress(vb, v_tmp)?;
+                splitzip_f32_decompress(ikb, ik_tmp)?;
+                md.copy_range_from_cpu(start_tok, pt, k_tmp, v_tmp, ik_tmp)?;
+                md.len = start_tok + pt;
+            }
+            let has_mtp = read_bytes(buf, &mut pos, 1)?[0] != 0;
+            if has_mtp {
+                let kb = read_blob(buf, &mut pos)?;
+                let vb = read_blob(buf, &mut pos)?;
+                let ikb = read_blob(buf, &mut pos)?;
+                splitzip_f32_decompress(kb, k_tmp)?;
+                splitzip_f32_decompress(vb, v_tmp)?;
+                splitzip_f32_decompress(ikb, ik_tmp)?;
+                m.mtp_dsa
+                    .copy_range_from_cpu(start_tok, pt, k_tmp, v_tmp, ik_tmp)?;
+                m.mtp_dsa.len = start_tok + pt;
+            }
+        } else {
+            anyhow::ensure!(n_dsa == state.dsa.len());
+            for cd in &mut state.dsa {
+                let kb = read_blob(buf, &mut pos)?;
+                let vb = read_blob(buf, &mut pos)?;
+                let ikb = read_blob(buf, &mut pos)?;
+                let mut kt = memory::try_vec(pt * cd.head_dim, 0.0f32, "radix hydrate CPU K")?;
+                let mut vt = memory::try_vec(pt * cd.head_dim, 0.0f32, "radix hydrate CPU V")?;
+                let mut ikt =
+                    memory::try_vec(pt * cd.idx_head_dim, 0.0f32, "radix hydrate CPU idx K")?;
+                splitzip_f32_decompress(kb, &mut kt)?;
+                splitzip_f32_decompress(vb, &mut vt)?;
+                splitzip_f32_decompress(ikb, &mut ikt)?;
+                cd.k_cache.extend_from_slice(&kt);
+                cd.v_cache.extend_from_slice(&vt);
+                cd.idx_k_cache.extend_from_slice(&ikt);
+                cd.len = start_tok + pt;
+            }
+            let has_mtp = read_bytes(buf, &mut pos, 1)?[0] != 0;
+            if has_mtp {
+                let cd = &mut state.mtp_dsa;
+                let kb = read_blob(buf, &mut pos)?;
+                let vb = read_blob(buf, &mut pos)?;
+                let ikb = read_blob(buf, &mut pos)?;
+                let mut kt = memory::try_vec(pt * cd.head_dim, 0.0f32, "radix hydrate CPU K")?;
+                let mut vt = memory::try_vec(pt * cd.head_dim, 0.0f32, "radix hydrate CPU V")?;
+                let mut ikt =
+                    memory::try_vec(pt * cd.idx_head_dim, 0.0f32, "radix hydrate CPU idx K")?;
+                splitzip_f32_decompress(kb, &mut kt)?;
+                splitzip_f32_decompress(vb, &mut vt)?;
+                splitzip_f32_decompress(ikb, &mut ikt)?;
+                cd.k_cache.extend_from_slice(&kt);
+                cd.v_cache.extend_from_slice(&vt);
+                cd.idx_k_cache.extend_from_slice(&ikt);
+                cd.len = start_tok + pt;
+            }
+        }
+        Ok(())
+    }
+
+    fn hydrate_radix_gdp_payload(
+        buf: &[u8],
+        last_key: &[u8; 32],
+        total_toks: usize,
+        state: &mut ModelState,
+    ) -> Result<()> {
+        anyhow::ensure!(buf.len() >= 52 && &buf[0..8] == b"MISTPGG3");
+        anyhow::ensure!(&buf[8..40] == last_key);
+        let mut pos = 40usize;
+        let end_tok = read_u64_le(buf, &mut pos)? as usize;
         anyhow::ensure!(end_tok == total_toks);
-        let n_gdp = read_u32_le(&gmmap, &mut pos)? as usize;
+        let n_gdp = read_u32_le(buf, &mut pos)? as usize;
 
         if let Some(ref mut m) = state.metal {
             anyhow::ensure!(n_gdp == m.gdp.len());
             for mg in &mut m.gdp {
-                mg.q_head = read_u32_le(&gmmap, &mut pos)?;
-                mg.k_head = read_u32_le(&gmmap, &mut pos)?;
-                mg.v_head = read_u32_le(&gmmap, &mut pos)?;
-                let qb = read_blob(&gmmap, &mut pos)?;
-                let kb = read_blob(&gmmap, &mut pos)?;
-                let vb = read_blob(&gmmap, &mut pos)?;
-                let sb = read_blob(&gmmap, &mut pos)?;
+                mg.q_head = read_u32_le(buf, &mut pos)?;
+                mg.k_head = read_u32_le(buf, &mut pos)?;
+                mg.v_head = read_u32_le(buf, &mut pos)?;
+                let qb = read_blob(buf, &mut pos)?;
+                let kb = read_blob(buf, &mut pos)?;
+                let vb = read_blob(buf, &mut pos)?;
+                let sb = read_blob(buf, &mut pos)?;
                 splitzip_f32_decompress(qb, mg.q_conv.as_f32_mut())?;
                 splitzip_f32_decompress(kb, mg.k_conv.as_f32_mut())?;
                 splitzip_f32_decompress(vb, mg.v_conv.as_f32_mut())?;
@@ -1667,22 +1936,21 @@ impl HiStatePrefixCache {
         } else {
             anyhow::ensure!(n_gdp == state.gdp.len());
             for cg in &mut state.gdp {
-                cg.q_head = read_u32_le(&gmmap, &mut pos)? as usize;
-                cg.k_head = read_u32_le(&gmmap, &mut pos)? as usize;
-                cg.v_head = read_u32_le(&gmmap, &mut pos)? as usize;
-                let qb = read_blob(&gmmap, &mut pos)?;
-                let kb = read_blob(&gmmap, &mut pos)?;
-                let vb = read_blob(&gmmap, &mut pos)?;
-                let sb = read_blob(&gmmap, &mut pos)?;
+                cg.q_head = read_u32_le(buf, &mut pos)? as usize;
+                cg.k_head = read_u32_le(buf, &mut pos)? as usize;
+                cg.v_head = read_u32_le(buf, &mut pos)? as usize;
+                let qb = read_blob(buf, &mut pos)?;
+                let kb = read_blob(buf, &mut pos)?;
+                let vb = read_blob(buf, &mut pos)?;
+                let sb = read_blob(buf, &mut pos)?;
                 splitzip_f32_decompress(qb, &mut cg.q_conv)?;
                 splitzip_f32_decompress(kb, &mut cg.k_conv)?;
                 splitzip_f32_decompress(vb, &mut cg.v_conv)?;
                 splitzip_f32_decompress(sb, &mut cg.ssm)?;
             }
         }
-        let hb = read_blob(&gmmap, &mut pos)?;
+        let hb = read_blob(buf, &mut pos)?;
         splitzip_f32_decompress(hb, &mut state.scratch.last_hidden_pre_norm)?;
-        state.pos = total_toks;
         Ok(())
     }
 
@@ -1701,22 +1969,22 @@ impl HiStatePrefixCache {
         if path.exists() {
             return Ok(true);
         }
-        let est = (snap.approx_memory_bytes() + prefix_ids.len() * 4 + 4096) as u64;
+        let enc_extra = if self.cipher.is_some() {
+            OVERHEAD_LEN as u64
+        } else {
+            0
+        };
+        let est = (snap.approx_memory_bytes() + prefix_ids.len() * 4 + 4096) as u64 + enc_extra;
         if !self.telemetry.can_write(dir, est) {
             self.telemetry
                 .disk_writes_skipped_budget
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
-        let tmp = path.with_extension("tmp");
-        let bytes_written = {
-            let f = File::create(&tmp)?;
-            let mut w = CountingWriter::new(BufWriter::with_capacity(1024 * 1024, f));
-            write_snapshot(&mut w, prefix_ids, snap)?;
-            w.flush()?;
-            w.written
-        };
-        fs::rename(&tmp, &path)?;
+        let bytes_written =
+            self.write_payload_atomic(&path, EncryptedPayloadKind::ExactSnapshot, key, |w| {
+                write_snapshot(w, prefix_ids, snap)
+            })?;
         self.telemetry.record_write(dir, bytes_written);
         self.prune_disk_cache_if_needed(dir);
         Ok(true)

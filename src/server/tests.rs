@@ -73,6 +73,9 @@ impl InferenceBackend for MockBackend {
     fn storage_stats(&self) -> Option<StorageStats> {
         Some(StorageStats {
             disk_cache_enabled: true,
+            disk_cache_encrypted: false,
+            kv_spill_encrypted: false,
+            encryption_mode: None,
             write_policy: PrefixCacheWritePolicy::WriteBack,
             ram_cache_cap_bytes: 256 * 1024 * 1024,
             ram_cache_bytes: 0,
@@ -635,7 +638,8 @@ async fn shutdown_cancels_active_streaming_chat_response() {
     let (backend, started_rx) = HangingBackend::new();
     let backend = Arc::new(backend);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let app = build_router_with_shutdown(backend.clone(), shutdown_rx, None);
+    let app =
+        build_router_with_shutdown(backend.clone(), shutdown_rx, RouterOptions::default()).unwrap();
 
     let req_json = serde_json::json!({
         "messages": [{"role": "user", "content": "Write a very long story"}],
@@ -689,7 +693,8 @@ async fn shutdown_cancels_active_streaming_completion_response() {
     let (backend, started_rx) = HangingBackend::new();
     let backend = Arc::new(backend);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let app = build_router_with_shutdown(backend.clone(), shutdown_rx, None);
+    let app =
+        build_router_with_shutdown(backend.clone(), shutdown_rx, RouterOptions::default()).unwrap();
 
     let req_json = serde_json::json!({
         "prompt": "Once upon a time",
@@ -740,7 +745,8 @@ async fn shutdown_cancels_active_non_streaming_chat_request() {
     let (backend, started_rx) = HangingBackend::new();
     let backend = Arc::new(backend);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let app = build_router_with_shutdown(backend.clone(), shutdown_rx, None);
+    let app =
+        build_router_with_shutdown(backend.clone(), shutdown_rx, RouterOptions::default()).unwrap();
 
     let req_json = serde_json::json!({
         "messages": [{"role": "user", "content": "Hello"}],
@@ -788,7 +794,7 @@ async fn serve_exits_promptly_on_shutdown_during_active_sse_generation() {
         serve_on_listener(
             listener,
             server_backend,
-            None,
+            RouterOptions::default(),
             async move {
                 let _ = sig_rx.await;
             },
@@ -1225,7 +1231,8 @@ async fn shutdown_cancels_active_anthropic_streaming_and_non_streaming() {
     let (backend, started_rx) = HangingBackend::new();
     let backend = Arc::new(backend);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let app = build_router_with_shutdown(backend.clone(), shutdown_rx, None);
+    let app =
+        build_router_with_shutdown(backend.clone(), shutdown_rx, RouterOptions::default()).unwrap();
 
     let req_json = serde_json::json!({
         "max_tokens": 128,
@@ -1271,7 +1278,8 @@ async fn shutdown_cancels_active_anthropic_streaming_and_non_streaming() {
     let (backend2, started_rx2) = HangingBackend::new();
     let backend2 = Arc::new(backend2);
     let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
-    let app2 = build_router_with_shutdown(backend2.clone(), shutdown_rx2, None);
+    let app2 = build_router_with_shutdown(backend2.clone(), shutdown_rx2, RouterOptions::default())
+        .unwrap();
 
     let req_json2 = serde_json::json!({
         "max_tokens": 128,
@@ -2301,6 +2309,716 @@ async fn runtime_lora_http_lifecycle_and_multi_endpoint_routing() {
                 .method("DELETE")
                 .uri("/v1/loras/coder")
                 .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn cors_config_parses_and_validates_origins() {
+    assert_eq!(CorsConfig::parse_origins(&[]).unwrap(), CorsConfig::Any);
+    assert_eq!(
+        CorsConfig::parse_origins(&["*".into()]).unwrap(),
+        CorsConfig::Any
+    );
+    assert_eq!(
+        CorsConfig::parse_origins(&["none".into()]).unwrap(),
+        CorsConfig::Disabled
+    );
+    assert_eq!(
+        CorsConfig::parse_origins(&["OFF".into()]).unwrap(),
+        CorsConfig::Disabled
+    );
+    assert_eq!(
+        CorsConfig::parse_origins(&[
+            "http://localhost:3000/".into(),
+            "HTTPS://app.example.com,http://localhost:3000".into(),
+            "TAURI://localhost,chrome-extension://abcdefghijklmnop,moz-extension://1234-5678,vscode-webview://panel-1".into(),
+        ])
+        .unwrap(),
+        CorsConfig::AllowList(vec![
+            "http://localhost:3000".into(),
+            "https://app.example.com".into(),
+            "tauri://localhost".into(),
+            "chrome-extension://abcdefghijklmnop".into(),
+            "moz-extension://1234-5678".into(),
+            "vscode-webview://panel-1".into(),
+        ])
+    );
+
+    // Invalid combinations and malformed/unsafe origins are rejected upfront.
+    assert!(CorsConfig::parse_origins(&["".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["*".into(), "http://localhost:3000".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["none".into(), "http://localhost:3000".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["*".into(), "none".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["localhost:3000".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["ftp://example.com".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["file:///etc/passwd".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["javascript://alert(1)".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["https://example.com/path".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["https://example.com?q=1".into()]).is_err());
+    assert!(CorsConfig::parse_origins(&["https://user@example.com".into()]).is_err());
+}
+
+#[tokio::test]
+async fn cors_origin_allowlist_and_disabled_enforce_browser_policy() {
+    let backend = Arc::new(MockBackend::new());
+
+    // 1. Restricted allowlist permits configured HTTP & custom desktop webview origins, and
+    // actively rejects unlisted origins with 403 Forbidden BEFORE running handlers.
+    let app = build_router_with_options(
+        backend.clone(),
+        RouterOptions {
+            api_key: Some("sk-cors-test".into()),
+            cors: CorsConfig::parse_origins(&[
+                "http://localhost:3000,https://chat.local,tauri://localhost".into(),
+            ])
+            .unwrap(),
+            allowed_hosts: HostConfig::Any,
+            model_aliases: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    // Allowed preflight OPTIONS (including Anthropic/OpenAI custom headers)
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/messages")
+                .header("origin", "http://localhost:3000")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "content-type,x-api-key,anthropic-version",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://localhost:3000")
+    );
+    let allow_headers = res
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(allow_headers.contains("anthropic-version"));
+    assert!(allow_headers.contains("x-api-key"));
+
+    // Allowed custom desktop webview origin (`tauri://localhost`) on GET /health
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("origin", "tauri://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("tauri://localhost")
+    );
+
+    // Non-browser caller without Origin header still succeeds
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Disallowed origin gets active 403 Forbidden BEFORE side-effecting handler executes!
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/memory/release")
+                .header("authorization", "Bearer sk-cors-test")
+                .header("origin", "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+    assert_eq!(backend.release_call_count(), 0);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "cors_origin_denied");
+
+    // Disallowed `Origin: null` on Anthropic route returns 403 Anthropic permission_error
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("x-api-key", "sk-cors-test")
+                .header("origin", "null")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["type"], "error");
+    assert_eq!(v["error"]["type"], "permission_error");
+
+    // 2. Disabled CORS rejects any request carrying an Origin header with 403, while allowing
+    // non-browser requests with no Origin header.
+    let disabled_app = build_router_with_options(
+        backend,
+        RouterOptions {
+            api_key: None,
+            cors: CorsConfig::Disabled,
+            allowed_hosts: HostConfig::Any,
+            model_aliases: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let res = disabled_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+
+    let res = disabled_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("origin", "http://localhost:3000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+
+    let res = disabled_app
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/models")
+                .header("origin", "http://localhost:3000")
+                .header("access-control-request-method", "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(res.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn host_config_parses_and_enforces_dns_rebinding_protection() {
+    // Default policy depends on whether bind address is loopback.
+    assert_eq!(
+        HostConfig::parse_hosts(&[], "127.0.0.1").unwrap(),
+        HostConfig::Loopback
+    );
+    assert_eq!(
+        HostConfig::parse_hosts(&[], "::1").unwrap(),
+        HostConfig::Loopback
+    );
+    assert_eq!(
+        HostConfig::parse_hosts(&[], "localhost").unwrap(),
+        HostConfig::Loopback
+    );
+    assert_eq!(
+        HostConfig::parse_hosts(&[], "0.0.0.0").unwrap(),
+        HostConfig::Any
+    );
+    assert_eq!(
+        HostConfig::parse_hosts(&["*".into()], "127.0.0.1").unwrap(),
+        HostConfig::Any
+    );
+    assert_eq!(
+        HostConfig::parse_hosts(
+            &[
+                "Mac-Studio.local".into(),
+                "100.64.0.1:9000,mac-studio.local".into()
+            ],
+            "127.0.0.1"
+        )
+        .unwrap(),
+        HostConfig::AllowList(vec!["mac-studio.local".into(), "100.64.0.1:9000".into(),])
+    );
+    assert!(HostConfig::parse_hosts(&["http://mac.local".into()], "127.0.0.1").is_err());
+    assert!(HostConfig::parse_hosts(&["mac.local/path".into()], "127.0.0.1").is_err());
+    assert!(HostConfig::parse_hosts(&["*".into(), "mac.local".into()], "127.0.0.1").is_err());
+
+    // Loopback-only guard blocks DNS-rebinding Host headers with 403 before handlers run.
+    let backend = Arc::new(MockBackend::new());
+    let app = build_router_with_options(
+        backend.clone(),
+        RouterOptions {
+            api_key: None,
+            cors: CorsConfig::Any,
+            allowed_hosts: HostConfig::Loopback,
+            model_aliases: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    for ok_host in [
+        "localhost",
+        "localhost:8080",
+        "127.0.0.1:8080",
+        "[::1]:8080",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("host", ok_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "expected host {ok_host} allowed"
+        );
+    }
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/memory/release")
+                .header("host", "evil-rebind.example:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(backend.release_call_count(), 0);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "host_not_allowed");
+
+    // Explicit allowlist permits loopback + listed hostnames and exact host:port entries.
+    let app2 = build_router_with_options(
+        backend,
+        RouterOptions {
+            api_key: None,
+            cors: CorsConfig::Any,
+            allowed_hosts: HostConfig::parse_hosts(
+                &["mac-studio.local,100.64.0.1:9000".into()],
+                "0.0.0.0",
+            )
+            .unwrap(),
+            model_aliases: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    for ok_host in [
+        "127.0.0.1:8080",
+        "mac-studio.local:8080",
+        "MAC-STUDIO.LOCAL",
+        "100.64.0.1:9000",
+    ] {
+        let res = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("host", ok_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "expected host {ok_host} allowed"
+        );
+    }
+
+    for bad_host in ["100.64.0.1:8080", "attacker.test:8080"] {
+        let res = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("host", bad_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "expected host {bad_host} blocked"
+        );
+    }
+}
+
+#[test]
+fn model_alias_spec_parsing_and_validation() {
+    let parsed = ModelAliasSpec::parse_many(&[
+        "claude-sonnet-4-5,gpt-4o=base".into(),
+        "openai/gpt-4o-mini=coder".into(),
+    ])
+    .unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].alias, "claude-sonnet-4-5");
+    assert_eq!(parsed[0].target, None);
+    assert_eq!(parsed[1].alias, "gpt-4o");
+    assert_eq!(parsed[1].target.as_deref(), Some("base"));
+    assert_eq!(parsed[2].alias, "openai/gpt-4o-mini");
+    assert_eq!(parsed[2].target.as_deref(), Some("coder"));
+
+    assert!(ModelAliasSpec::parse_many(&["".into()]).is_err());
+    assert!(ModelAliasSpec::parse_many(&["=base".into()]).is_err());
+    assert!(ModelAliasSpec::parse_many(&["gpt-4o=".into()]).is_err());
+    assert!(ModelAliasSpec::parse_many(&["/bad-leading".into()]).is_err());
+    assert!(ModelAliasSpec::parse_many(&["bad space".into()]).is_err());
+
+    let base_id = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+    let ok = resolve_model_aliases(
+        &ModelAliasSpec::parse_many(&[
+            "claude-sonnet-4-5".into(),
+            "gpt-4o=NemoChonk-Nano-95B-A7B-Preview".into(),
+        ])
+        .unwrap(),
+        base_id,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(ok.get("claude-sonnet-4-5"), Some(&ModelAliasTarget::Base));
+    assert_eq!(ok.get("gpt-4o"), Some(&ModelAliasTarget::Base));
+
+    // Duplicate alias rejected
+    assert!(resolve_model_aliases(
+        &ModelAliasSpec::parse_many(&["gpt-4o,gpt-4o=base".into()]).unwrap(),
+        base_id,
+        &[],
+    )
+    .is_err());
+    // Alias colliding with base model ID rejected
+    assert!(resolve_model_aliases(
+        &ModelAliasSpec::parse_many(&[base_id.into()]).unwrap(),
+        base_id,
+        &[],
+    )
+    .is_err());
+    // Alias targeting unknown LoRA rejected
+    assert!(resolve_model_aliases(
+        &ModelAliasSpec::parse_many(&["gpt-4o=missing-lora".into()]).unwrap(),
+        base_id,
+        &[],
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn model_aliases_expose_on_models_and_route_base_and_lora_requests() {
+    let backend = Arc::new(MockBackend::new());
+    let base_id = backend.model_info().id.clone();
+    // Preload a `coder` LoRA so we can alias to both base and LoRA.
+    backend
+        .load_lora(
+            Some("coder".into()),
+            std::path::Path::new("/tmp/coder-lora"),
+            1.0,
+        )
+        .unwrap();
+
+    let aliases = ModelAliasSpec::parse_many(&[
+        "claude-sonnet-4-5".into(),
+        "gpt-4o=base".into(),
+        "openai/gpt-4o-mini".into(),
+        "claude-opus-4-5=coder".into(),
+    ])
+    .unwrap();
+
+    let app = build_router_with_options(
+        backend.clone(),
+        RouterOptions {
+            api_key: None,
+            cors: CorsConfig::Any,
+            allowed_hosts: HostConfig::Any,
+            model_aliases: aliases,
+        },
+    )
+    .unwrap();
+
+    // 1. GET /health exposes model_aliases map
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["model_aliases"]["claude-sonnet-4-5"], base_id);
+    assert_eq!(v["model_aliases"]["gpt-4o"], base_id);
+    assert_eq!(v["model_aliases"]["claude-opus-4-5"], "coder");
+
+    // 2. GET /v1/models lists base + LoRA + all aliases
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&base_id.as_str()));
+    assert!(ids.contains(&"coder"));
+    assert!(ids.contains(&"claude-sonnet-4-5"));
+    assert!(ids.contains(&"gpt-4o"));
+    assert!(ids.contains(&"openai/gpt-4o-mini"));
+    assert!(ids.contains(&"claude-opus-4-5"));
+
+    // 3. GET /v1/models/{id} resolves base aliases, slash aliases (raw & %2F), and LoRA aliases
+    for (uri, want_id, want_target) in [
+        (
+            "/v1/models/claude-sonnet-4-5",
+            "claude-sonnet-4-5",
+            base_id.as_str(),
+        ),
+        ("/v1/models/gpt-4o", "gpt-4o", base_id.as_str()),
+        (
+            "/v1/models/openai/gpt-4o-mini",
+            "openai/gpt-4o-mini",
+            base_id.as_str(),
+        ),
+        (
+            "/v1/models/openai%2Fgpt-4o-mini",
+            "openai/gpt-4o-mini",
+            base_id.as_str(),
+        ),
+        ("/v1/models/claude-opus-4-5", "claude-opus-4-5", "coder"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "failed GET {uri}");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["id"], want_id);
+        assert_eq!(v["object"], "model");
+        assert_eq!(v["alias_for"], want_target);
+    }
+
+    // 4. POST /v1/chat/completions with base alias echoes alias and uses base model
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "gpt-4o",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["model"], "gpt-4o");
+    assert!(backend.take_last_req().unwrap().lora.is_none());
+
+    // 5. POST /v1/messages with LoRA-targeted alias routes to `coder` LoRA and echoes alias
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "claude-opus-4-5",
+                        "max_tokens": 32,
+                        "messages": [{"role": "user", "content": "write rust"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["model"], "claude-opus-4-5");
+    assert_eq!(
+        backend
+            .take_last_req()
+            .unwrap()
+            .lora
+            .as_ref()
+            .map(|l| l.info.name.as_str()),
+        Some("coder")
+    );
+
+    // 6. POST /v1/responses with LoRA-targeted alias routes to `coder` LoRA and echoes alias
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "claude-opus-4-5",
+                        "input": "hello"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["model"], "claude-opus-4-5");
+    assert_eq!(
+        backend
+            .take_last_req()
+            .unwrap()
+            .lora
+            .as_ref()
+            .map(|l| l.info.name.as_str()),
+        Some("coder")
+    );
+
+    // 7. Hot-loading a LoRA whose name conflicts with a configured alias returns 409 Conflict
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/loras")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "lora_name": "gpt-4o",
+                        "lora_path": "/tmp/conflict-lora"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+
+    // 8. After unloading `coder`, LoRA-targeted alias returns 404 on GET /v1/models/{alias} & POST
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/loras/coder")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/claude-opus-4-5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "claude-opus-4-5",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
                 .unwrap(),
         )
         .await

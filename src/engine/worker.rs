@@ -449,6 +449,16 @@ pub(super) fn run_engine_worker(
     }
     let loras_arc = Arc::new(RwLock::new(lora_registry));
 
+    let kv_spill_env = std::env::var("MIST_KV_SPILL_ENCRYPT")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+    crate::state::set_kv_spill_encryption(cfg.prefix_cache_disk.cipher.is_some() || kv_spill_env);
+
     let model_fp = HiStatePrefixCache::compute_model_fingerprint(&model_dir);
     let mut prefix_cache = HiStatePrefixCache::with_config(
         cfg.prefix_cache_dir,

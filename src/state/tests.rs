@@ -1,5 +1,7 @@
 //! State accounting, snapshot roundtrip, SplitZip and prefix-cache tests.
 
+use std::sync::Arc;
+
 use super::serialize::*;
 use super::*;
 
@@ -907,4 +909,538 @@ fn histate_exact_snapshot_save_enforces_disk_quota_pruning() {
         "expected exact-snapshot pruning to keep disk <= {quota}, got {total_bin_bytes}"
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn decode_hex_bytes(hex: &str) -> Vec<u8> {
+    let clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(clean.len() % 2, 0);
+    (0..clean.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn chacha20_poly1305_and_xchacha20_match_rfc8439_and_cfrg_vectors() {
+    use super::crypto::{
+        chacha20_block, chacha20_poly1305_open_in_place, chacha20_poly1305_seal_in_place,
+        hchacha20, poly1305_mac, xchacha20_poly1305_open_in_place,
+        xchacha20_poly1305_seal_in_place,
+    };
+
+    // 1. RFC 8439 §2.3.2 ChaCha20 Block Function
+    let key: [u8; 32] =
+        decode_hex_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+            .try_into()
+            .unwrap();
+    let nonce: [u8; 12] = decode_hex_bytes("000000090000004a00000000")
+        .try_into()
+        .unwrap();
+    let block = chacha20_block(&key, 1, &nonce);
+    let expected_block = decode_hex_bytes(
+        "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e\
+         d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e",
+    );
+    assert_eq!(block.as_slice(), expected_block.as_slice());
+
+    // 2. RFC 8439 §2.5.2 Poly1305 Test Vector
+    let poly_key: [u8; 32] =
+        decode_hex_bytes("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+            .try_into()
+            .unwrap();
+    let poly_msg = b"Cryptographic Forum Research Group";
+    let poly_tag = poly1305_mac(&poly_key, poly_msg);
+    let expected_poly_tag = decode_hex_bytes("a8061dc1305136c6c22b8baf0c0127a9");
+    assert_eq!(poly_tag.as_slice(), expected_poly_tag.as_slice());
+
+    // 3. RFC 8439 §2.8.2 AEAD_CHACHA20_POLY1305 Test Vector
+    let aead_key: [u8; 32] =
+        decode_hex_bytes("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+            .try_into()
+            .unwrap();
+    let aead_nonce: [u8; 12] = decode_hex_bytes("070000004041424344454647")
+        .try_into()
+        .unwrap();
+    let aad = decode_hex_bytes("50515253c0c1c2c3c4c5c6c7");
+    let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let mut buf = plaintext.to_vec();
+    let tag = chacha20_poly1305_seal_in_place(&aead_key, &aead_nonce, &aad, &mut buf).unwrap();
+    let expected_ct = decode_hex_bytes(
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6\
+         3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36\
+         92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc\
+         3ff4def08e4b7a9de576d26586cec64b6116",
+    );
+    let expected_tag = decode_hex_bytes("1ae10b594f09e26a7e902ecbd0600691");
+    assert_eq!(buf, expected_ct);
+    assert_eq!(tag.as_slice(), expected_tag.as_slice());
+    assert!(chacha20_poly1305_open_in_place(&aead_key, &aead_nonce, &aad, &mut buf, &tag).unwrap());
+    assert_eq!(buf.as_slice(), plaintext.as_slice());
+
+    // 4. draft-irtf-cfrg-xchacha §2.2.1 HChaCha20 Test Vector
+    let hc_nonce: [u8; 16] = decode_hex_bytes("000000090000004a0000000031415927")
+        .try_into()
+        .unwrap();
+    let subkey = hchacha20(&key, &hc_nonce);
+    let expected_subkey =
+        decode_hex_bytes("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc");
+    assert_eq!(subkey.as_slice(), expected_subkey.as_slice());
+
+    // 5. draft-irtf-cfrg-xchacha §A.3.1 AEAD_XCHACHA20_POLY1305 Test Vector
+    let x_nonce: [u8; 24] = decode_hex_bytes("404142434445464748494a4b4c4d4e4f5051525354555657")
+        .try_into()
+        .unwrap();
+    let mut x_buf = plaintext.to_vec();
+    let x_tag = xchacha20_poly1305_seal_in_place(&aead_key, &x_nonce, &aad, &mut x_buf).unwrap();
+    let expected_x_ct = decode_hex_bytes(
+        "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb\
+         731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b452\
+         2f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9\
+         21f9664c97637da9768812f615c68b13b52e",
+    );
+    let expected_x_tag = decode_hex_bytes("c0875924c1c7987947deafd8780acf49");
+    assert_eq!(x_buf, expected_x_ct);
+    assert_eq!(x_tag.as_slice(), expected_x_tag.as_slice());
+    assert!(
+        xchacha20_poly1305_open_in_place(&aead_key, &x_nonce, &aad, &mut x_buf, &x_tag).unwrap()
+    );
+    assert_eq!(x_buf.as_slice(), plaintext.as_slice());
+}
+
+#[test]
+fn prefix_cache_cipher_detects_tampering_swaps_and_redacts_debug() {
+    let cipher_a = PrefixCacheCipher::from_master_key(&[0x11u8; 32], false, "test-a");
+    let cipher_b = PrefixCacheCipher::from_master_key(&[0x22u8; 32], false, "test-b");
+    let key_a = [0xAAu8; 32];
+    let key_b = [0xBBu8; 32];
+    let payload = b"secret KV cache payload bytes 1234567890";
+
+    // Debug output never leaks key bytes.
+    let dbg = format!("{cipher_a:?}");
+    assert!(dbg.contains("test-a"));
+    assert!(!dbg.contains("111111"));
+
+    let sealed = cipher_a
+        .seal(EncryptedPayloadKind::ExactSnapshot, &key_a, payload)
+        .unwrap();
+    assert_eq!(&sealed[..8], b"MISTENC1");
+    assert!(!sealed.windows(payload.len()).any(|w| w == payload));
+
+    let opened = cipher_a
+        .open(EncryptedPayloadKind::ExactSnapshot, &key_a, &sealed)
+        .unwrap();
+    assert_eq!(opened.as_slice(), payload);
+
+    // Wrong key fails
+    assert!(cipher_b
+        .open(EncryptedPayloadKind::ExactSnapshot, &key_a, &sealed)
+        .is_err());
+    // Swapped lookup key (file swap attack) fails AAD check
+    assert!(cipher_a
+        .open(EncryptedPayloadKind::ExactSnapshot, &key_b, &sealed)
+        .is_err());
+    // Kind confusion fails
+    assert!(cipher_a
+        .open(EncryptedPayloadKind::RadixKvPage, &key_a, &sealed)
+        .is_err());
+    // Plaintext rejected
+    assert!(cipher_a
+        .open(
+            EncryptedPayloadKind::ExactSnapshot,
+            &key_a,
+            b"MISTHS02plaintextpayload00000000000000000000000000000000"
+        )
+        .is_err());
+    // Flipping header, ciphertext, or tag bit fails
+    for idx in [8usize, 15, 40, sealed.len() - 1] {
+        let mut tampered = sealed.clone();
+        tampered[idx] ^= 0x01;
+        assert!(
+            cipher_a
+                .open(EncryptedPayloadKind::ExactSnapshot, &key_a, &tampered)
+                .is_err(),
+            "expected tamper detection at offset {idx}"
+        );
+    }
+}
+
+#[test]
+fn prefix_cache_key_source_parses_and_loads_files() {
+    assert_eq!(
+        PrefixCacheKeySource::parse("ephemeral").unwrap(),
+        PrefixCacheKeySource::Ephemeral
+    );
+    assert_eq!(
+        PrefixCacheKeySource::parse("random").unwrap(),
+        PrefixCacheKeySource::Ephemeral
+    );
+    assert_eq!(
+        PrefixCacheKeySource::parse("keychain").unwrap(),
+        PrefixCacheKeySource::Keychain {
+            account: "default".into()
+        }
+    );
+    assert_eq!(
+        PrefixCacheKeySource::parse("keychain:work").unwrap(),
+        PrefixCacheKeySource::Keychain {
+            account: "work".into()
+        }
+    );
+    assert_eq!(
+        PrefixCacheKeySource::parse(&format!("hex:{}", "ab".repeat(32))).unwrap(),
+        PrefixCacheKeySource::RawKey([0xab; 32])
+    );
+    assert!(matches!(
+        PrefixCacheKeySource::parse("passphrase:correct-horse").unwrap(),
+        PrefixCacheKeySource::Passphrase(ref s) if s == "correct-horse"
+    ));
+    assert!(PrefixCacheKeySource::parse("").is_err());
+    assert!(PrefixCacheKeySource::parse("hex:short").is_err());
+    assert!(PrefixCacheKeySource::parse("file:").is_err());
+    assert!(PrefixCacheKeySource::parse("env:").is_err());
+
+    let tmp = unique_test_dir("keyfile");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let raw_path = tmp.join("raw.key");
+    let hex_path = tmp.join("hex.key");
+    std::fs::write(&raw_path, [0x42u8; 32]).unwrap();
+    std::fs::write(&hex_path, format!("{}\n", "42".repeat(32))).unwrap();
+
+    let c_raw = PrefixCacheCipher::from_source(&PrefixCacheKeySource::File(raw_path)).unwrap();
+    let c_hex = PrefixCacheCipher::from_source(&PrefixCacheKeySource::File(hex_path)).unwrap();
+    assert_eq!(c_raw.scope_salt(), c_hex.scope_salt());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn histate_encrypted_exact_and_radix_roundtrip_and_reject_tamper_or_wrong_key() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let tmp = unique_test_dir("encrypted_roundtrip");
+    let params = tiny_test_params();
+    let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
+    let model_fp = [0x33u8; 32];
+
+    let cipher_a = Arc::new(PrefixCacheCipher::from_master_key(
+        &[0xA1u8; 32],
+        false,
+        "XChaCha20-Poly1305 (key)",
+    ));
+    let cipher_b = Arc::new(PrefixCacheCipher::from_master_key(
+        &[0xB2u8; 32],
+        false,
+        "XChaCha20-Poly1305 (key)",
+    ));
+
+    // 1. Exact snapshot encrypted write + cold restore + file permission & magic checks.
+    let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    populate_test_state_to(&mut state, 32);
+    let prefix: Vec<u32> = (100..132).collect();
+    let prompt_next: Vec<u32> = (100..133).collect();
+
+    let mut cache_a = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        64 * 1024 * 1024,
+        model_fp,
+        PrefixCacheDiskConfig {
+            write_policy: PrefixCacheWritePolicy::WriteThrough,
+            max_disk_writes_24h: Some(u64::MAX),
+            min_free_disk_bytes: 0,
+            cipher: Some(Arc::clone(&cipher_a)),
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+    assert!(cache_a.is_encrypted());
+    let stats = cache_a.storage_stats();
+    assert!(stats.disk_cache_encrypted);
+    assert_eq!(
+        stats.encryption_mode.as_deref(),
+        Some("XChaCha20-Poly1305 (key)")
+    );
+    cache_a.save_prefix(&prefix, &mut state).unwrap();
+
+    // Verify encrypted exact file on disk has MISTENC1 magic and 0600 permissions.
+    let bin_files: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("bin"))
+        .collect();
+    assert_eq!(bin_files.len(), 1);
+    let raw_disk = std::fs::read(&bin_files[0]).unwrap();
+    assert_eq!(&raw_disk[..8], b"MISTENC1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&bin_files[0])
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Cold restore with same key succeeds bit-exactly.
+    let cold_a = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        0,
+        model_fp,
+        PrefixCacheDiskConfig {
+            cipher: Some(Arc::clone(&cipher_a)),
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+    let mut restored = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cold_a
+            .try_restore_longest(&prompt_next, &mut restored)
+            .unwrap(),
+        prefix.len()
+    );
+    assert_eq!(restored.pos, 32);
+    assert_eq!(restored.dsa[0].k_cache, state.dsa[0].k_cache);
+    assert_eq!(restored.gdp[0].ssm, state.gdp[0].ssm);
+
+    // Cold restore with wrong key OR unencrypted cache misses cleanly.
+    let cold_b = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        0,
+        model_fp,
+        PrefixCacheDiskConfig {
+            cipher: Some(Arc::clone(&cipher_b)),
+            ..PrefixCacheDiskConfig::default()
+        },
+    );
+    let mut restored_b = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cold_b
+            .try_restore_longest(&prompt_next, &mut restored_b)
+            .unwrap(),
+        0
+    );
+    let cold_plain = HiStatePrefixCache::with_config(
+        Some(tmp.clone()),
+        0,
+        model_fp,
+        PrefixCacheDiskConfig::default(),
+    );
+    assert_eq!(
+        cold_plain
+            .try_restore_longest(&prompt_next, &mut restored_b)
+            .unwrap(),
+        0
+    );
+
+    // Flipping a bit in the encrypted exact snapshot causes clean rejection (cache miss).
+    let mut corrupted = raw_disk.clone();
+    corrupted[48] ^= 0x80;
+    std::fs::write(&bin_files[0], &corrupted).unwrap();
+    let mut restored_corrupt = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    assert_eq!(
+        cold_a
+            .try_restore_longest(&prompt_next, &mut restored_corrupt)
+            .unwrap(),
+        0
+    );
+
+    // 2. Encrypted 1,024-token radix KV + GDP pages roundtrip & tamper detection.
+    let mut long_state = ModelState::new(&params, 1, 1, pt + 16, false).unwrap();
+    populate_test_state_to(&mut long_state, pt);
+    let long_tokens: Vec<u32> = (0..(pt as u32 + 5)).collect();
+    let scope_seed = cache_a.scoped_fingerprint(None);
+    cache_a
+        .save_radix_chunk_range(&long_tokens[..pt], 0, &scope_seed, &long_state, true)
+        .unwrap();
+
+    let mut restored_radix = ModelState::new(&params, 1, 1, pt + 16, false).unwrap();
+    assert_eq!(
+        cold_a
+            .try_restore_longest(&long_tokens, &mut restored_radix)
+            .unwrap(),
+        pt
+    );
+    assert_eq!(restored_radix.pos, pt);
+    assert_eq!(restored_radix.dsa[0].k_cache, long_state.dsa[0].k_cache);
+    assert_eq!(restored_radix.gdp[0].ssm, long_state.gdp[0].ssm);
+
+    // Tampering with encrypted radix KV page fails cleanly and resets state.
+    let kv_page = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with("_kv.bin")
+        })
+        .unwrap();
+    let mut kv_bytes = std::fs::read(&kv_page).unwrap();
+    assert_eq!(&kv_bytes[..8], b"MISTENC1");
+    kv_bytes[64] ^= 0x01;
+    std::fs::write(&kv_page, &kv_bytes).unwrap();
+    let mut restored_tampered_radix = ModelState::new(&params, 1, 1, pt + 16, false).unwrap();
+    assert_eq!(
+        cold_a
+            .try_restore_longest(&long_tokens, &mut restored_tampered_radix)
+            .unwrap(),
+        0
+    );
+    assert_eq!(restored_tampered_radix.pos, 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn histate_ephemeral_encryption_cleans_session_files_on_drop() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    let tmp = unique_test_dir("ephemeral_cleanup");
+    let params = tiny_test_params();
+    let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
+    populate_test_state_to(&mut state, 24);
+    let prefix: Vec<u32> = (500..524).collect();
+
+    let cipher =
+        Arc::new(PrefixCacheCipher::from_source(&PrefixCacheKeySource::Ephemeral).unwrap());
+    assert!(cipher.is_ephemeral());
+    {
+        let mut cache = HiStatePrefixCache::with_config(
+            Some(tmp.clone()),
+            64 * 1024 * 1024,
+            [0x55u8; 32],
+            PrefixCacheDiskConfig {
+                write_policy: PrefixCacheWritePolicy::WriteThrough,
+                max_disk_writes_24h: Some(u64::MAX),
+                min_free_disk_bytes: 0,
+                cipher: Some(cipher),
+                ..PrefixCacheDiskConfig::default()
+            },
+        );
+        cache.save_prefix(&prefix, &mut state).unwrap();
+        let count_during = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
+            .count();
+        assert_eq!(count_during, 1);
+    }
+
+    // After Drop, ephemeral encrypted session files are unlinked cleanly.
+    let count_after = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
+        .count();
+    assert_eq!(count_after, 0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spill_cipher_seekable_roundtrip_and_alignment() {
+    let cipher = SpillCipher::new_random().unwrap();
+    assert_eq!(format!("{cipher:?}"), "SpillCipher([REDACTED])");
+
+    // Simulate a 512 KiB KV page (32 × 16 KiB APFS blocks, 256 × 2 KiB tokens) at page 3.
+    let page_off = 3u64 * 524_288;
+    let mut plain = vec![0u8; 524_288];
+    for (i, b) in plain.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8;
+    }
+    let mut encrypted = plain.clone();
+    cipher.xor_at_offset(page_off, &mut encrypted).unwrap();
+    assert_ne!(encrypted, plain);
+
+    // Random-access 16 KiB APFS block decrypt (block #17 inside page 3).
+    let blk_idx = 17usize;
+    let mut apfs_blk = encrypted[blk_idx * 16_384..(blk_idx + 1) * 16_384].to_vec();
+    cipher
+        .xor_at_offset(page_off + (blk_idx as u64) * 16_384, &mut apfs_blk)
+        .unwrap();
+    assert_eq!(
+        apfs_blk.as_slice(),
+        &plain[blk_idx * 16_384..(blk_idx + 1) * 16_384]
+    );
+
+    // Random-access arbitrary token slice decrypt (tokens 19..27, each 2 KiB).
+    let tok_start = 19usize * 2048;
+    let tok_end = 27usize * 2048;
+    let mut tok_slice = encrypted[tok_start..tok_end].to_vec();
+    cipher
+        .xor_at_offset(page_off + tok_start as u64, &mut tok_slice)
+        .unwrap();
+    assert_eq!(tok_slice.as_slice(), &plain[tok_start..tok_end]);
+
+    // Unaligned offsets are rejected.
+    let mut tiny = [0u8; 16];
+    assert!(cipher.xor_at_offset(13, &mut tiny).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_kv_spill_encrypts_cold_pages_bit_exactly() {
+    if !crate::metal::init_metal() {
+        return;
+    }
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    struct SpillEncReset;
+    impl Drop for SpillEncReset {
+        fn drop(&mut self) {
+            set_kv_spill_encryption(false);
+        }
+    }
+    set_kv_spill_encryption(true);
+    let _reset = SpillEncReset;
+
+    // `MetalDsaState::new` floors `max_ram_kv_pages` at 8, so writing 12 pages (3072 tokens)
+    // page-by-page forces pages 1..4 to spill to the encrypted unlinked SSD file.
+    let mut params = tiny_test_params();
+    params.head_dim = 256;
+    params.dsa.head_dim = 128;
+    let n_pages = 12usize;
+    let n_tokens = n_pages * MetalDsaState::PAGE_TOKENS;
+    let mut dsa = MetalDsaState::new(&params, MetalDsaState::PAGE_TOKENS, 8).unwrap();
+    let k_in: Vec<f32> = (0..n_tokens * 256)
+        .map(|i| ((i % 997) as f32 - 400.0) * 0.0125)
+        .collect();
+    let v_in: Vec<f32> = (0..n_tokens * 256)
+        .map(|i| ((i % 881) as f32 - 350.0) * -0.0075)
+        .collect();
+    let ik_in: Vec<f32> = (0..n_tokens * 128)
+        .map(|i| ((i % 251) as f32) * 0.05)
+        .collect();
+
+    // Write page-by-page so `protect_from` advances past page 8 and evicts page 1+ to encrypted SSD.
+    for pg in 0..n_pages {
+        let s = pg * MetalDsaState::PAGE_TOKENS;
+        let cnt = MetalDsaState::PAGE_TOKENS;
+        dsa.copy_range_from_cpu(
+            s,
+            cnt,
+            &k_in[s * 256..(s + cnt) * 256],
+            &v_in[s * 256..(s + cnt) * 256],
+            &ik_in[s * 128..(s + cnt) * 128],
+        )
+        .unwrap();
+        dsa.len = s + cnt;
+    }
+    assert!(
+        dsa.has_spilled(),
+        "expected Tier-2 NVMe KV spill to occur under 2-page RAM cap"
+    );
+
+    // 1. Verify bit-exact readback across spilled + resident pages via `copy_range_to_cpu`.
+    let mut k_out = vec![0.0f32; n_tokens * 256];
+    let mut v_out = vec![0.0f32; n_tokens * 256];
+    let mut ik_out = vec![0.0f32; n_tokens * 128];
+    dsa.copy_range_to_cpu(0, n_tokens, &mut k_out, &mut v_out, &mut ik_out);
+    assert_eq!(k_out, k_in);
+    assert_eq!(v_out, v_in);
+    assert_eq!(ik_out, ik_in);
+
+    // 2. Verify cold gather path (`prepare_cold_kv_gather`) also decrypts spilled APFS blocks.
+    let mut sel_idx: Vec<u32> = (256..272).collect(); // tokens in spilled page 1
+    let gathered = dsa.prepare_cold_kv_gather(&mut sel_idx, None).unwrap();
+    assert!(gathered.is_some());
+    assert!(sel_idx.iter().all(|&x| (x & 0x8000_0000) != 0));
 }

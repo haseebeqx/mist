@@ -6,6 +6,7 @@
 #import <Accelerate/Accelerate.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
+#import <Security/Security.h>
 #import <pthread/qos.h>
 #import <sys/sysctl.h>
 #import <sys/statvfs.h>
@@ -219,6 +220,104 @@ int mist_decode_image_rgb(const uint8_t *data, size_t len,
 
 void mist_free_bytes(uint8_t *ptr) {
     if (ptr) free(ptr);
+}
+
+// ============================================================================
+// macOS Keychain Helper for Encrypted HiState v3 Prefix Cache Keys
+// ============================================================================
+int mist_macos_keychain_get_or_create_key(const char *service,
+                                          const char *account,
+                                          int create_if_missing,
+                                          uint8_t out_key[32],
+                                          int32_t *out_os_status) {
+    if (!service || !account || !out_key) {
+        if (out_os_status) *out_os_status = (int32_t)errSecParam;
+        return -1;
+    }
+    if (out_os_status) *out_os_status = 0;
+
+    @autoreleasepool {
+        NSString *ns_service = [NSString stringWithUTF8String:service];
+        NSString *ns_account = [NSString stringWithUTF8String:account];
+        if (!ns_service || !ns_account) {
+            if (out_os_status) *out_os_status = (int32_t)errSecParam;
+            return -1;
+        }
+
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: ns_service,
+            (__bridge id)kSecAttrAccount: ns_account,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        };
+
+        CFTypeRef result = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (st == errSecSuccess && result != NULL) {
+            NSData *data = (__bridge_transfer NSData *)result;
+            if ([data length] != 32) {
+                if (out_os_status) *out_os_status = (int32_t)errSecDecode;
+                return -2;
+            }
+            memcpy(out_key, [data bytes], 32);
+            return 0;
+        }
+        if (result != NULL) {
+            CFRelease(result);
+        }
+
+        if (st != errSecItemNotFound || !create_if_missing) {
+            if (out_os_status) *out_os_status = (int32_t)st;
+            return -3;
+        }
+
+        uint8_t generated[32];
+        int rng_st = SecRandomCopyBytes(kSecRandomDefault, sizeof(generated), generated);
+        if (rng_st != errSecSuccess) {
+            memset_s(generated, sizeof(generated), 0, sizeof(generated));
+            if (out_os_status) *out_os_status = (int32_t)rng_st;
+            return -4;
+        }
+
+        NSData *secret = [NSData dataWithBytes:generated length:sizeof(generated)];
+        NSDictionary *add_query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: ns_service,
+            (__bridge id)kSecAttrAccount: ns_account,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            (__bridge id)kSecValueData: secret,
+        };
+
+        OSStatus add_st = SecItemAdd((__bridge CFDictionaryRef)add_query, NULL);
+        if (add_st == errSecSuccess) {
+            memcpy(out_key, generated, sizeof(generated));
+            memset_s(generated, sizeof(generated), 0, sizeof(generated));
+            return 0;
+        }
+        memset_s(generated, sizeof(generated), 0, sizeof(generated));
+
+        if (add_st == errSecDuplicateItem) {
+            // Concurrent startup race: another mist instance created the item first.
+            CFTypeRef retry_res = NULL;
+            OSStatus retry_st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &retry_res);
+            if (retry_st == errSecSuccess && retry_res != NULL) {
+                NSData *data = (__bridge_transfer NSData *)retry_res;
+                if ([data length] == 32) {
+                    memcpy(out_key, [data bytes], 32);
+                    return 0;
+                }
+            }
+            if (retry_res != NULL) {
+                CFRelease(retry_res);
+            }
+            if (out_os_status) *out_os_status = (int32_t)retry_st;
+            return -5;
+        }
+
+        if (out_os_status) *out_os_status = (int32_t)add_st;
+        return -5;
+    }
 }
 
 // ============================================================================

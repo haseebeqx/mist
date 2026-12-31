@@ -22,7 +22,7 @@ use mist::engine::{
 use mist::lora::LoraSpec;
 use mist::output::OutputDelta;
 use mist::prompt::{split_prompt_with_images, RawChatMessage};
-use mist::server::{serve, ServerConfig};
+use mist::server::{serve, CorsConfig, HostConfig, ModelAliasSpec, ServerConfig};
 use mist::state::{PrefixCacheDiskConfig, PrefixCacheWritePolicy};
 use mist::tokenizer::{ModelSettings, ReasoningEffort};
 use mist::weights::parse_byte_size;
@@ -181,6 +181,14 @@ struct EngineArgs {
     #[arg(long, value_enum)]
     prefix_cache_policy: Option<CachePolicyArg>,
 
+    /// Encrypt `HiState v3` SSD cache files with `XChaCha20-Poly1305` AEAD (defaults to an ephemeral OS-CSPRNG key unless `--prefix-cache-key` or `MIST_PREFIX_CACHE_KEY` is set; env fallback `MIST_PREFIX_CACHE_ENCRYPT=1`).
+    #[arg(long = "prefix-cache-encrypt")]
+    prefix_cache_encrypt: bool,
+
+    /// Encryption key source for `HiState v3` SSD cache (`ephemeral`, `keychain[:ACCOUNT]`, `file:<PATH>`, `env:<VAR>`, `hex:<64-HEX>`, or `passphrase:<TEXT>`; implies `--prefix-cache-encrypt`; falls back to `MIST_PREFIX_CACHE_KEY`).
+    #[arg(long = "prefix-cache-key", value_name = "SPEC")]
+    prefix_cache_key: Option<String>,
+
     /// Runtime LoRA adapter(s) to load without duplicating base weights (`[NAME=]PATH[@SCALE]`, PEFT safetensors or GGUF), repeatable.
     #[arg(long = "lora", value_name = "SPEC")]
     loras: Vec<String>,
@@ -211,10 +219,12 @@ impl EngineArgs {
             "--max-cache-disk-writes",
             self.max_cache_disk_writes.as_deref(),
         )?;
-        let prefix_cache_disk = PrefixCacheDiskConfig::from_env_and_overrides(
+        let prefix_cache_disk = PrefixCacheDiskConfig::from_env_and_overrides_with_encryption(
             max_disk,
             max_writes,
             self.prefix_cache_policy.map(Into::into),
+            self.prefix_cache_encrypt,
+            self.prefix_cache_key.as_deref(),
         )?;
         let mut loras = Vec::with_capacity(self.loras.len());
         for raw in &self.loras {
@@ -262,6 +272,18 @@ enum Command {
         /// Optional API key required on `/v1/*` endpoints (`Authorization: Bearer <KEY>` or `x-api-key: <KEY>`); falls back to `MIST_API_KEY` env var when unset.
         #[arg(long, value_name = "KEY")]
         api_key: Option<String>,
+
+        /// Allowed CORS origin(s) (`http(s)://...`, desktop/extension schemes like `tauri://localhost`, `*`, or `none`/`off`), repeatable or comma-separated; falls back to `MIST_CORS_ORIGIN` env var (default `*`). Unlisted origins are rejected with 403.
+        #[arg(long = "cors-origin", value_name = "ORIGIN")]
+        cors_origin: Vec<String>,
+
+        /// Allowed `Host` header(s) for DNS-rebinding protection (`<HOST[:PORT]>` or `*`), repeatable or comma-separated; falls back to `MIST_ALLOWED_HOSTS` (defaults to loopback-only when bound to `127.0.0.1`/`::1`/`localhost`).
+        #[arg(long = "allowed-host", value_name = "HOST")]
+        allowed_host: Vec<String>,
+
+        /// Model alias(es) exposed on `/v1/models` and routed on `/v1/*` (`ALIAS` -> base model, or `ALIAS=TARGET` -> base/LoRA), repeatable or comma-separated (e.g. `--model-alias claude-sonnet-4-5 --model-alias gpt-4o`); falls back to `MIST_MODEL_ALIASES`.
+        #[arg(long = "model-alias", value_name = "ALIAS[=TARGET]")]
+        model_alias: Vec<String>,
 
         /// Maximum concurrent active sessions (auto-calibrated by RAM & expert residency if omitted: 4 on Deep-NVMe/<=40G, 8 on 48-96G, 16 on 128G+).
         #[arg(long)]
@@ -400,8 +422,47 @@ async fn main() -> Result<()> {
             host,
             port,
             api_key,
+            cors_origin,
+            allowed_host,
+            model_alias,
             max_sessions,
         } => {
+            let cors_raw = if cors_origin.is_empty() {
+                std::env::var("MIST_CORS_ORIGIN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            } else {
+                cors_origin
+            };
+            let cors = CorsConfig::parse_origins(&cors_raw)?;
+
+            let hosts_raw = if allowed_host.is_empty() {
+                std::env::var("MIST_ALLOWED_HOSTS")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            } else {
+                allowed_host
+            };
+            let allowed_hosts = HostConfig::parse_hosts(&hosts_raw, &host)?;
+
+            let aliases_raw = if model_alias.is_empty() {
+                std::env::var("MIST_MODEL_ALIASES")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            } else {
+                model_alias
+            };
+            let model_aliases = ModelAliasSpec::parse_many(&aliases_raw)?;
+
             let mut cfg = engine.into_config()?;
             cfg.max_sessions = max_sessions;
             let resolved_api_key = api_key
@@ -416,6 +477,9 @@ async fn main() -> Result<()> {
                     host,
                     port,
                     api_key: resolved_api_key,
+                    cors,
+                    allowed_hosts,
+                    model_aliases,
                 },
             )
             .await;
@@ -599,8 +663,12 @@ fn print_startup_banner(handle: &EngineHandle) {
                 storage.disk_writes_24h_bytes as f64 / GIB
             ),
         };
+        let enc_str = match storage.encryption_mode.as_deref() {
+            Some(mode) => format!(", encrypted: {mode}"),
+            None => String::new(),
+        };
         eprintln!(
-            "[mist] cache:  HiState v3 ({}) | RAM={:.0} MiB | disk<={:.1} GiB | write_budget={budget_str}",
+            "[mist] cache:  HiState v3 ({}{enc_str}) | RAM={:.0} MiB | disk<={:.1} GiB | write_budget={budget_str}",
             storage.write_policy.as_str(),
             storage.ram_cache_cap_bytes as f64 / MIB,
             storage.disk_quota_bytes as f64 / GIB,
@@ -1198,6 +1266,87 @@ mod tests {
                 assert_eq!(cfg.loras[1].resolved_name().unwrap(), "coder");
             }
             other => panic!("expected Serve subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_encryption_cors_and_model_aliases() {
+        let cli = Cli::try_parse_from([
+            "mist",
+            "serve",
+            "--prefix-cache-encrypt",
+            "--cors-origin",
+            "http://localhost:3000",
+            "--cors-origin",
+            "tauri://localhost",
+            "--allowed-host",
+            "mac-studio.local",
+            "--model-alias",
+            "claude-sonnet-4-5",
+            "--model-alias",
+            "gpt-4o=base,claude-opus-4-5=coder",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Serve {
+                engine,
+                host,
+                cors_origin,
+                allowed_host,
+                model_alias,
+                ..
+            } => {
+                let cfg = engine.into_config().unwrap();
+                assert!(cfg.prefix_cache_disk.cipher.is_some());
+                assert!(cfg
+                    .prefix_cache_disk
+                    .cipher
+                    .as_ref()
+                    .unwrap()
+                    .is_ephemeral());
+                assert_eq!(
+                    CorsConfig::parse_origins(&cors_origin).unwrap(),
+                    CorsConfig::AllowList(vec![
+                        "http://localhost:3000".into(),
+                        "tauri://localhost".into(),
+                    ])
+                );
+                assert_eq!(
+                    HostConfig::parse_hosts(&allowed_host, &host).unwrap(),
+                    HostConfig::AllowList(vec!["mac-studio.local".into()])
+                );
+                assert_eq!(
+                    HostConfig::parse_hosts(&[], &host).unwrap(),
+                    HostConfig::Loopback
+                );
+                let aliases = ModelAliasSpec::parse_many(&model_alias).unwrap();
+                assert_eq!(aliases.len(), 3);
+                assert_eq!(aliases[0].alias, "claude-sonnet-4-5");
+                assert_eq!(aliases[0].target, None);
+                assert_eq!(aliases[1].alias, "gpt-4o");
+                assert_eq!(aliases[1].target.as_deref(), Some("base"));
+                assert_eq!(aliases[2].alias, "claude-opus-4-5");
+                assert_eq!(aliases[2].target.as_deref(), Some("coder"));
+            }
+            other => panic!("expected Serve subcommand, got {other:?}"),
+        }
+
+        // `--prefix-cache-key` implies encryption without needing `--prefix-cache-encrypt`.
+        let cli = Cli::try_parse_from([
+            "mist",
+            "run",
+            "hi",
+            "--prefix-cache-key",
+            &format!("hex:{}", "11".repeat(32)),
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run { engine, .. } => {
+                let cfg = engine.into_config().unwrap();
+                let cipher = cfg.prefix_cache_disk.cipher.as_ref().unwrap();
+                assert!(!cipher.is_ephemeral());
+            }
+            other => panic!("expected Run subcommand, got {other:?}"),
         }
     }
 }

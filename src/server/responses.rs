@@ -639,10 +639,7 @@ pub(super) async fn responses_handler(
         Vec::new()
     };
 
-    let lora = match state
-        .backend
-        .resolve_model(body.model.as_deref(), body.lora.as_deref())
-    {
+    let lora = match state.resolve_model_request(body.model.as_deref(), body.lora.as_deref()) {
         Ok(ModelResolution::Base) => None,
         Ok(ModelResolution::Lora(a)) => Some(a),
         Err(e) => {

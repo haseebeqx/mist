@@ -65,7 +65,7 @@ Other entry points:
 - **Automatic RAM and NVMe MoE streaming.** Live 16 KiB compressor-aware auto-headroom calibrated to `MTLDevice.recommendedMaxWorkingSetSize`; regime-driven expert I/O (a 1-blob APFS-aligned expert cache at `~/.cache/mist/experts_<fp>.blob` for experts under 8 MiB like Nano-95B, or direct 4-pread-shards for 8 MiB+ experts like Flash-422B so it doesn't duplicate 200+ GiB on disk); exact shortcut routing before the mixer; adaptive Wave-256 mixer/NVMe overlap; lossless speculative next-layer router lookahead prefetching (`MIST_NO_LOOKAHEAD=1` disables it); fair per-layer hot-expert retention; zero-allocation UMA slab recycling; `F_NOCACHE` pread; and a live macOS memory-pressure watchdog.
 - **1M context window (`NoPE`).** All $O(1)$-state GDP layers (`30.2 MiB` on Nano-95B, `62.9 MiB` on Flash-422B) and compact Lightning Indexer keys (`idx_k`, F32) stay in unified memory, while cold DSA `K+V` pages are tiered to APFS NVMe (`MIST_KV_RAM_BUDGET` controls the RAM cap).
 - **Native MTP-3 speculative decoding.** Supports both shortcut-MoE MTP-3 (Nano-95B) and post-attention MTP-3 (Flash-422B), with an `FR-Spec` Top-32K draft head and per-step confidence-gated `Bayes-SVIP` (`L-Exact` for deterministic greedy and `L-Dist` for exact residual rejection sampling). An optional bounded MTP expert LRU is available via `MIST_MTP_EXPERT_BUDGET`. Deep-NVMe streaming is disabled automatically when expert residency is below 15%, since RAM is better spent on the main expert cache (`MIST_FORCE_MTP=1` overrides).
-- **BLAKE3 paged radix prefix cache (`HiState v3`).** Automatic model-fingerprinted exact and branching partial-prefix reuse across turns and HTTP requests, with bit-exact `SplitZip` F32 KV compression, RAM-first `write-back` / `selective` SSD write policies, a rolling 24-hour SSD write budget (`--max-cache-disk-writes`), free-space-aware LRU disk quota (`--max-cache-disk`), 14-day TTL expiry, and live SSD write telemetry in `/health` and `--stats`.
+- **BLAKE3 paged radix prefix cache (`HiState v3`).** Automatic model-fingerprinted exact and branching partial-prefix reuse across turns and HTTP requests, with bit-exact `SplitZip` F32 KV compression, optional **`XChaCha20-Poly1305` AEAD SSD encryption** (`--prefix-cache-encrypt` / `--prefix-cache-key` supporting ephemeral OS-CSPRNG keys with automatic shutdown cleanup, macOS Keychain, `file:<PATH>`, `env:<VAR>`, `hex:<64-HEX>`, and hardened passphrases, key-isolated filenames, `0600` permissions, and AAD file-swap protection), RAM-first `write-back` / `selective` SSD write policies, a rolling 24-hour SSD write budget (`--max-cache-disk-writes`), free-space-aware LRU disk quota (`--max-cache-disk`), 14-day TTL expiry, and live SSD write telemetry in `/health` and `--stats`.
 - **Multimodal vision and structured I/O.** The Pixtral ViT vision tower (`3.11 GiB`) loads on demand and is freed right after image encoding, so it doesn't take RAM from MoE experts. Also supports native tool calling (`tools`/`tool_calls`), `reasoning_content` and `reasoning_effort`, JSON Schema conditioning (`response_format` via `[MODEL_SETTINGS]`), and Fill-In-The-Middle (FIM).
 - **Runtime LoRA / multi-LoRA adapters (zero base-weight duplication).** Load PEFT/Mistral `safetensors` (`adapter_config.json` + `*.safetensors`, including `use_rslora`, `alpha_pattern`, `fan_in_fan_out`, and F32/BF16/F16) or GGUF LoRA (`*.gguf`) adapters on top of shared immutable 60–240 GiB base weights via `--lora [NAME=]PATH[@SCALE]` or hot-load/unload over HTTP (`/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, `/v1/loras`). Supports all BF16 trunk projections (GDP, DSA, Dense FFN, MoE gate/latent/shared), embeddings, and LM head, with single-launch heterogeneous multi-LoRA continuous batching (`B >= 2`) bit-exact to single-session decode and adapter-scoped `HiState v3` prefix caching.
 - **Optional GGUF support for MXFP4-expert NemoChonk checkpoints.** Accepts standalone or multi-shard `.gguf` files (`general.architecture = "nemochonk"`) and Hugging Face GGUF cache handles via a clean `WeightSource` backend enum—leaving `SafetensorsStore` and strict official checkpoint validation completely untouched. Routed MoE experts **must** be native `GGML_TYPE_MXFP4` and are de-interleaved bit-exactly (zero floating-point math, zero lossy re-quantization) into `mist`'s native MXFP4 pipeline; non-MXFP4 expert GGUFs are rejected upfront. Quantized trunk tensors (`Q4_0`–`Q8_0`, `Q2_K`–`Q6_K`, `IQ4_NL`/`IQ4_XS`, `F16`, `F32`) are expanded to BF16 at load time with a clear startup notice, and embedded Tekken vocabularies are read from GGUF metadata when no sibling `tekken.json` is present.
@@ -188,9 +188,9 @@ mist serve --model /path/to/checkpoint
 
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /health` | Liveness status, loaded model, backend, `max_context`, vision/MTP flags, and live memory telemetry (unauthenticated) |
-| `GET /v1/models` | OpenAI model list with `max_model_len` (includes loaded runtime LoRA adapters with `parent` and adapter metadata) |
-| `GET /v1/models/{id}` | Retrieve a single OpenAI model or LoRA adapter object by ID (supports `<base>`, `<adapter>`, and `<base>:<adapter>`, plus unencoded `/` and `%2F`; returns 404 `model_not_found` for unknown IDs) |
+| `GET /health` | Liveness status, loaded model, backend, `max_context`, vision/MTP flags, active `loras`, `model_aliases`, and live memory/storage telemetry (unauthenticated) |
+| `GET /v1/models` | OpenAI model list with `max_model_len` (includes loaded runtime LoRA adapters and configured `--model-alias` entries with `alias_for`) |
+| `GET /v1/models/{id}` | Retrieve a single OpenAI model, LoRA adapter, or configured model alias object by ID (supports `<base>`, `<adapter>`, `<base>:<adapter>`, and aliases with unencoded `/` or `%2F`; returns 404 `model_not_found` for unknown IDs) |
 | `GET /v1/loras` | List all loaded runtime LoRA adapters with rank, format, scale, module count, memory footprint, and content fingerprint |
 | `POST /v1/load_lora_adapter` / `POST /v1/loras` | Hot-load a PEFT `safetensors` or GGUF LoRA adapter (`{"lora_name": "sql", "lora_path": "/path/to/adapter", "scale": 1.0}`) with zero base-weight duplication |
 | `POST /v1/unload_lora_adapter` / `DELETE /v1/loras/{name}` | Hot-unload a LoRA adapter safely (in-flight requests finish cleanly and Metal memory releases automatically on drop) |
@@ -216,9 +216,11 @@ curl -N http://127.0.0.1:8080/v1/messages \
     "stream": true
   }'
 
-# Point Claude Code at local mist
+# Point Claude Code at local mist (or use --model-alias claude-sonnet-4-5 for clients that validate model names)
+mist serve --model-alias claude-sonnet-5-5 --model-alias gpt-6 --cors-origin http://localhost:3000 --prefix-cache-encrypt
+
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=mist \
-  claude --model mistralai/NemoChonk-Nano-95B-A7B-Preview
+  claude --model claude-sonnet-5-5
 ```
 
 **Mistral Vibe CLI:**
@@ -514,10 +516,12 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | `--max-cache-disk <SIZE>` | `auto` | Max SSD quota for `HiState v3` (`auto` = `min(64 GiB, 25% of free space)`, `0`/`none` = RAM-only, or e.g. `16G`, `32G`) |
 | `--max-cache-disk-writes <SIZE>` | `auto` | Rolling 24-hour SSD write budget for `HiState v3` (`auto` = `25–200 GiB` by drive capacity, `0`/`none` = RAM-only, `unlimited`, or e.g. `25G`, `50G`) |
 | `--prefix-cache-policy <POLICY>` | `write-back` | Disk write policy: `write-back` (RAM-first exact snapshots, flush only if reused), `selective` (write radix pages only on 2nd hit), or `write-through` |
+| `--prefix-cache-encrypt` | Off | Encrypt `HiState v3` SSD cache files with `XChaCha20-Poly1305` AEAD (defaults to an ephemeral OS-CSPRNG key unless `--prefix-cache-key` or `MIST_PREFIX_CACHE_KEY` is set) |
+| `--prefix-cache-key <SPEC>` | Unset | Encryption key source for `HiState v3` SSD cache (`ephemeral`, `keychain[:ACCOUNT]`, `file:<PATH>`, `env:<VAR>`, `hex:<64-HEX>`, or `passphrase:<TEXT>`; implies `--prefix-cache-encrypt`) |
 
 ### Subcommand Flags
 
-- **`mist serve`:** `--host <ADDR>` (default `127.0.0.1`), `--port <PORT>` (default `8080`), `--api-key <KEY>` (optional auth key required on `/v1/*` via `Authorization: Bearer <KEY>` or `x-api-key: <KEY>`; falls back to `MIST_API_KEY`), `--max-sessions <N>`.
+- **`mist serve`:** `--host <ADDR>` (default `127.0.0.1`), `--port <PORT>` (default `8080`), `--api-key <KEY>` (optional auth key required on `/v1/*` via `Authorization: Bearer <KEY>` or `x-api-key: <KEY>`; falls back to `MIST_API_KEY`), `--cors-origin <ORIGIN>` (repeatable/comma-separated CORS allowlist: `http(s)://...`, desktop/extension schemes such as `tauri://localhost` or `chrome-extension://...`, `*`, or `none`/`off`; unlisted origins are actively rejected with `403 Forbidden`; falls back to `MIST_CORS_ORIGIN`, default `*`), `--allowed-host <HOST>` (repeatable/comma-separated `Host` allowlist for DNS-rebinding protection, or `*`; defaults to loopback-only when bound to `127.0.0.1`/`::1`/`localhost`; falls back to `MIST_ALLOWED_HOSTS`), `--model-alias <ALIAS[=TARGET]>` (repeatable/comma-separated model aliases exposed on `/v1/models` and routed on `/v1/*`, targeting the base model or a loaded LoRA; falls back to `MIST_MODEL_ALIASES`), `--max-sessions <N>`.
 - **`mist run <PROMPT>`:** `-i, --image <PATH>` (repeatable, file path or data URI; interleave with `<image>`), `--system <TEXT>`, `-n, --max-tokens <N>` (default `1024`), `--temp <F32>` (default `0.0`), `--reasoning-effort <low|high|max|none>` (default `low`), `--hide-thinking`, `--stats`.
 - **`mist chat`:** `--system <TEXT>`, `-n, --max-tokens <N>`, `--temp <F32>`, `--reasoning-effort <low|high|max|none>`, `--hide-thinking`, `--stats`.
 - **`mist bench`:** `--frontiers <LIST>` (default `0,2k,4k,8k,16k,32k`, supports `K`/`M` binary suffixes), `--1m` / `--full-context` (sweeps the full power-of-two ladder `0, 2K, 4K, ..., 512K, ~1M` up to `max_context`), `--pp <N>` (default `1024`), `--tg <N>` (default `64`), `--warmup <N>` (default `512`, `0` = cold), `--reps <N>` (default `1`), `--temp <F32>` (default `0.0`), `--seed <U64>` (default `42`), `--prompt-file <PATH>`, `--format <table|markdown|json>` (default `table`), `--json-out <PATH>`, `--compare <BASELINE.json>`.
@@ -532,7 +536,13 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | `MIST_MAX_CACHE_DISK_WRITES` | `auto` | Rolling 24-hour SSD write budget for `HiState v3` prefix cache (`auto` = `25–200 GiB` by volume size, `0` = RAM-only, `unlimited` disables cap) |
 | `MIST_PREFIX_CACHE_POLICY` | `write-back` | Disk write policy for `HiState v3` (`write-back`, `selective`, or `write-through`) |
 | `MIST_PREFIX_CACHE_TTL_DAYS` | `14` | Auto-expire `HiState v3` prefix cache files untouched for longer than `N` days (`0` disables) |
+| `MIST_PREFIX_CACHE_ENCRYPT` | Unset | Set to `1`/`true` to enable `HiState v3` SSD cache and Tier-2 NVMe KV spill encryption (`ephemeral` key when `MIST_PREFIX_CACHE_KEY` is unset) |
+| `MIST_PREFIX_CACHE_KEY` | Unset | Fallback key source for encrypted `HiState v3` SSD cache (`ephemeral`, `keychain[:ACCOUNT]`, `file:<PATH>`, `env:<VAR>`, `hex:<64-HEX>`, or passphrase); also enables Tier-2 NVMe KV spill encryption |
+| `MIST_KV_SPILL_ENCRYPT` | Unset | Set to `1`/`true` to encrypt Tier-2 NVMe KV spill files (`kv_spill_*.bin`) with per-file ephemeral `ChaCha20` even when `HiState v3` prefix-cache encryption is off |
 | `MIST_API_KEY` | Unset | Optional fallback API key for `mist serve` when `--api-key` is omitted (enforced on `/v1/*`, `/health` exempt) |
+| `MIST_CORS_ORIGIN` | `*` | Fallback CORS origin policy for `mist serve` when `--cors-origin` is omitted (`*`, `none`/`off`, or comma-separated `http(s)://...` / desktop-webview / extension origins) |
+| `MIST_ALLOWED_HOSTS` | Loopback on loopback bind | Fallback `Host` allowlist for DNS-rebinding protection (`*` or comma-separated hostnames/`host:port`) |
+| `MIST_MODEL_ALIASES` | Unset | Fallback comma-separated `ALIAS[=TARGET]` model aliases for `mist serve` when `--model-alias` is omitted |
 | `MIST_IDLE_RELEASE_SECS` | `600` | Seconds of server idleness before releasing reclaimable caches back to macOS (`0` disables) |
 | `MIST_PREFILL_CHUNK` | `auto` | Override prefill chunk size (default up to `8192`) |
 | `MIST_FULL_EMBEDDINGS` | Unset | Keep full uncompressed BF16 token embedding table in RAM instead of tiered hot embeddings |

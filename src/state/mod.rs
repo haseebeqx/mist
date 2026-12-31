@@ -3,6 +3,7 @@
 mod cache;
 mod codec;
 mod cpu;
+mod crypto;
 mod metal;
 mod serialize;
 #[cfg(test)]
@@ -14,10 +15,11 @@ pub use cache::{
 };
 pub use codec::{blake3_hash, splitzip_f32_compress, splitzip_f32_decompress};
 pub use cpu::{DsaLayerState, GdpLayerState, ScratchBuffers};
+pub use crypto::{EncryptedPayloadKind, PrefixCacheCipher, PrefixCacheKeySource, SpillCipher};
 pub use metal::{
-    resolve_kv_ram_pages_per_layer, total_kv_spill_write_bytes, MetalBatchDecodeScratch,
-    MetalDsaState, MetalGdpSnap, MetalGdpState, MetalModelState, MetalMtpScratch, MetalScratch,
-    MetalVerifyScratch,
+    kv_spill_encryption_enabled, resolve_kv_ram_pages_per_layer, set_kv_spill_encryption,
+    total_kv_spill_write_bytes, MetalBatchDecodeScratch, MetalDsaState, MetalGdpSnap,
+    MetalGdpState, MetalModelState, MetalMtpScratch, MetalScratch, MetalVerifyScratch,
 };
 
 use anyhow::Result;

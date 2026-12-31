@@ -8,7 +8,7 @@ use crate::memory;
 
 use super::{DsaLayerState, GdpLayerState, StateSnapshot};
 
-pub(super) fn write_blob<W: Write>(out: &mut W, data: &[u8]) -> Result<()> {
+pub(super) fn write_blob<W: Write + ?Sized>(out: &mut W, data: &[u8]) -> Result<()> {
     out.write_all(&(data.len() as u64).to_le_bytes())?;
     out.write_all(data)?;
     Ok(())
@@ -61,14 +61,14 @@ pub(super) fn read_f32_slice(buf: &[u8], pos: &mut usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-pub(super) fn write_f32_slice<W: Write>(out: &mut W, s: &[f32]) -> Result<()> {
+pub(super) fn write_f32_slice<W: Write + ?Sized>(out: &mut W, s: &[f32]) -> Result<()> {
     out.write_all(&(s.len() as u64).to_le_bytes())?;
     let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) };
     out.write_all(bytes)?;
     Ok(())
 }
 
-pub(super) fn write_dsa_layer<W: Write>(out: &mut W, d: &DsaLayerState) -> Result<()> {
+pub(super) fn write_dsa_layer<W: Write + ?Sized>(out: &mut W, d: &DsaLayerState) -> Result<()> {
     out.write_all(&(d.len as u64).to_le_bytes())?;
     out.write_all(&(d.head_dim as u32).to_le_bytes())?;
     out.write_all(&(d.idx_head_dim as u32).to_le_bytes())?;
@@ -81,7 +81,7 @@ pub(super) fn write_dsa_layer<W: Write>(out: &mut W, d: &DsaLayerState) -> Resul
     Ok(())
 }
 
-pub(super) fn write_snapshot<W: Write>(
+pub(super) fn write_snapshot<W: Write + ?Sized>(
     out: &mut W,
     prefix_ids: &[u32],
     snap: &StateSnapshot,
