@@ -56,7 +56,7 @@ Want to add your Mac? See [How to submit](#how-to-submit) or open a [benchmark i
 **Notes:**
 - Recorded on `mist v0.4.2`, prior to the `v0.6.0` Metal 3/4 kernel and M5 NAX prefill optimizations.
 - First real-hardware execution of `mist`'s `MTL4` + `Apple10` path; completed all 6 frontiers with zero crashes and 100% decode expert residency.
-- Decode at `32K` dropped from `63.4` to `46.8 tok/s` (`+5.6 ms/tok`) despite `79.4%` MTP acceptance and `100.0%` decode hit; under investigation alongside Metal 4 vs Metal 3 A/B comparison (`MIST_NO_METAL4=1`).
+- Decode at `32K` dropped from `63.4` to `46.8 tok/s` (`+5.6 ms/tok`) despite `79.4%` MTP acceptance and `100.0%` decode hit; `v0.6.0` adds GPU-bucketed `GpuFullLayer` MTP-3 verify and multi-TG concurrent radix Top-K targeting this bottleneck — a `v0.6.0` re-run (plus `MIST_NO_NAX=1` / `MIST_NO_METAL4=1` A/B) is welcome.
 
 ### Apple M1 Max (64 GiB, `MacBookPro18,2`) — `NemoChonk-Nano-95B-A7B-Preview`
 
