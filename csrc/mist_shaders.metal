@@ -3848,3 +3848,167 @@ kernel void vision_gelu_exact_k(
         x[gid] = 0.5f * v * (1.0f + erf_z);
     }
 }
+
+// ============================================================================
+// Runtime LoRA / Multi-LoRA Kernels (Strictly Lossless & Deterministic F32)
+// ============================================================================
+
+struct MistLoraMultiEntry {
+    ulong a_addr;
+    ulong bt_addr;
+    uint  rank;
+    float scale;
+};
+
+// L1. Single-adapter LoRA A projection: H[t, i] = scale * dot(A[i, :], X[t, :])
+// 4 simdgroups (128 threads) per TG -> 4 rank rows per TG; bit-exact K-reduction for all T >= 1.
+kernel void lora_a_proj_k(
+    device const float *A        [[buffer(0)]], // [R, K]
+    device const float *X        [[buffer(1)]], // [T, x_stride]
+    device float       *H        [[buffer(2)]], // [T, R]
+    constant uint      &R        [[buffer(3)]],
+    constant uint      &K        [[buffer(4)]],
+    constant uint      &T        [[buffer(5)]],
+    constant uint      &x_stride [[buffer(6)]],
+    constant float     &scale    [[buffer(7)]],
+    uint2 tgid     [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint i = tgid.x * 4u + simd_id;
+    uint t = tgid.y;
+    if (i >= R || t >= T) return;
+    device const float *arow = A + (ulong)i * K;
+    device const float *xrow = X + (ulong)t * x_stride;
+    float acc = 0.0f;
+    uint k4 = (((K & 3u) == 0u) && ((x_stride & 3u) == 0u)) ? K : 0u;
+    for (uint k = simd_lane * 4u; k < k4; k += 128u) {
+        float4 av = *(device const float4 *)(arow + k);
+        float4 xv = *(device const float4 *)(xrow + k);
+        acc += dot(av, xv);
+    }
+    for (uint k = k4 + simd_lane; k < K; k += 32u) {
+        acc += arow[k] * xrow[k];
+    }
+    acc = simd_sum(acc);
+    if (simd_lane == 0u) {
+        H[(ulong)t * R + i] = acc * scale;
+    }
+}
+
+// L2. Single-adapter LoRA B accumulate: Y[t, y_col_off + m] += sum_{i=0..R-1} Bt[i, m] * H[t, i]
+// Unit-stride coalesced loads across m; arbitrary rank R via 256-rank TG tiling.
+kernel void lora_b_add_k(
+    device const float *Bt        [[buffer(0)]], // [R, M]
+    device const float *H         [[buffer(1)]], // [T, R]
+    device float       *Y         [[buffer(2)]], // [T, y_stride]
+    constant uint      &M         [[buffer(3)]],
+    constant uint      &R         [[buffer(4)]],
+    constant uint      &T         [[buffer(5)]],
+    constant uint      &y_stride  [[buffer(6)]],
+    constant uint      &y_col_off [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    uint t = tgid.y;
+    if (t >= T) return;
+    uint m = tgid.x * 128u + tid;
+    threadgroup float sh_h[256];
+    device const float *hrow = H + (ulong)t * R;
+    float acc = 0.0f;
+    for (uint r0 = 0u; r0 < R; r0 += 256u) {
+        uint chunk = min(256u, R - r0);
+        for (uint j = tid; j < chunk; j += 128u) {
+            sh_h[j] = hrow[r0 + j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (m < M) {
+            for (uint j = 0u; j < chunk; j++) {
+                acc += Bt[(ulong)(r0 + j) * M + m] * sh_h[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (m < M) {
+        Y[(ulong)t * y_stride + y_col_off + m] += acc;
+    }
+}
+
+// L3. Heterogeneous Multi-LoRA A projection (B <= 32 concurrent sessions in 1 launch!)
+// Bit-exact identical K-reduction to `lora_a_proj_k` for every session b.
+kernel void lora_a_proj_multi_k(
+    constant MistLoraMultiEntry *entries [[buffer(0)]],
+    device const float          *X       [[buffer(1)]], // [B, x_stride]
+    device float                *H       [[buffer(2)]], // [B, max_R]
+    constant uint               &max_R   [[buffer(3)]],
+    constant uint               &K       [[buffer(4)]],
+    constant uint               &B       [[buffer(5)]],
+    constant uint               &x_stride [[buffer(6)]],
+    uint2 tgid     [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id   [[simdgroup_index_in_threadgroup]]
+) {
+    uint b = tgid.y;
+    if (b >= B) return;
+    uint rank = entries[b].rank;
+    uint i = tgid.x * 4u + simd_id;
+    if (i >= rank || i >= max_R) return;
+    device const float *A = (device const float *)entries[b].a_addr;
+    device const float *arow = A + (ulong)i * K;
+    device const float *xrow = X + (ulong)b * x_stride;
+    float acc = 0.0f;
+    uint k4 = (((K & 3u) == 0u) && ((x_stride & 3u) == 0u)) ? K : 0u;
+    for (uint k = simd_lane * 4u; k < k4; k += 128u) {
+        float4 av = *(device const float4 *)(arow + k);
+        float4 xv = *(device const float4 *)(xrow + k);
+        acc += dot(av, xv);
+    }
+    for (uint k = k4 + simd_lane; k < K; k += 32u) {
+        acc += arow[k] * xrow[k];
+    }
+    acc = simd_sum(acc);
+    if (simd_lane == 0u) {
+        H[(ulong)b * max_R + i] = acc * entries[b].scale;
+    }
+}
+
+// L4. Heterogeneous Multi-LoRA B accumulate (B <= 32 concurrent sessions in 1 launch!)
+// Bit-exact identical R-reduction to `lora_b_add_k` for every session b; base slots return immediately.
+kernel void lora_b_add_multi_k(
+    constant MistLoraMultiEntry *entries   [[buffer(0)]],
+    device const float          *H         [[buffer(1)]], // [B, max_R]
+    device float                *Y         [[buffer(2)]], // [B, y_stride]
+    constant uint               &M         [[buffer(3)]],
+    constant uint               &max_R     [[buffer(4)]],
+    constant uint               &B         [[buffer(5)]],
+    constant uint               &y_stride  [[buffer(6)]],
+    constant uint               &y_col_off [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    uint b = tgid.y;
+    if (b >= B) return;
+    uint rank = entries[b].rank;
+    if (rank == 0u) return;
+    uint m = tgid.x * 128u + tid;
+    threadgroup float sh_h[256];
+    device const float *Bt = (device const float *)entries[b].bt_addr;
+    device const float *hrow = H + (ulong)b * max_R;
+    float acc = 0.0f;
+    for (uint r0 = 0u; r0 < rank; r0 += 256u) {
+        uint chunk = min(256u, rank - r0);
+        for (uint j = tid; j < chunk; j += 128u) {
+            sh_h[j] = hrow[r0 + j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (m < M) {
+            for (uint j = 0u; j < chunk; j++) {
+                acc += Bt[(ulong)(r0 + j) * M + m] * sh_h[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (m < M) {
+        Y[(ulong)b * y_stride + y_col_off + m] += acc;
+    }
+}

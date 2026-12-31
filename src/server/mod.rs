@@ -15,6 +15,7 @@ mod tests;
 
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use tokio::sync::{mpsc, oneshot, watch};
 use tower_http::cors::CorsLayer;
@@ -32,6 +33,7 @@ use crate::engine::{
     ConcurrencyStats, EngineHandle, GenerateEvent, GenerateRequest, MemoryReleaseResult, ModelInfo,
     PromptInput,
 };
+use crate::lora::{LoraInfo, ModelResolution};
 use crate::memory;
 use crate::state::StorageStats;
 
@@ -71,6 +73,25 @@ pub trait InferenceBackend: Send + Sync + 'static {
     }
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>>;
     fn count_tokens(&self, input: &PromptInput) -> Result<usize>;
+    fn list_loras(&self) -> Vec<LoraInfo> {
+        Vec::new()
+    }
+    fn resolve_model(
+        &self,
+        _model_param: Option<&str>,
+        _explicit_lora: Option<&str>,
+    ) -> Result<ModelResolution> {
+        Ok(ModelResolution::Base)
+    }
+    fn find_lora_by_model_id(&self, _requested: &str) -> Option<LoraInfo> {
+        None
+    }
+    fn load_lora(&self, _name: Option<String>, _path: &Path, _scale: f32) -> Result<LoraInfo> {
+        anyhow::bail!("runtime LoRA loading is not supported by this backend")
+    }
+    fn unload_lora(&self, _name: &str) -> Result<LoraInfo> {
+        anyhow::bail!("runtime LoRA unloading is not supported by this backend")
+    }
     fn shutdown(&self) {}
 }
 
@@ -97,6 +118,30 @@ impl InferenceBackend for EngineHandle {
 
     fn count_tokens(&self, input: &PromptInput) -> Result<usize> {
         EngineHandle::count_tokens(self, input)
+    }
+
+    fn list_loras(&self) -> Vec<LoraInfo> {
+        EngineHandle::list_loras(self)
+    }
+
+    fn resolve_model(
+        &self,
+        model_param: Option<&str>,
+        explicit_lora: Option<&str>,
+    ) -> Result<ModelResolution> {
+        EngineHandle::resolve_model(self, model_param, explicit_lora)
+    }
+
+    fn find_lora_by_model_id(&self, requested: &str) -> Option<LoraInfo> {
+        EngineHandle::find_lora_by_model_id(self, requested)
+    }
+
+    fn load_lora(&self, name: Option<String>, path: &Path, scale: f32) -> Result<LoraInfo> {
+        EngineHandle::load_lora(self, name, path, scale)
+    }
+
+    fn unload_lora(&self, name: &str) -> Result<LoraInfo> {
+        EngineHandle::unload_lora(self, name)
     }
 
     fn shutdown(&self) {
@@ -251,6 +296,16 @@ fn build_router_with_shutdown(
         .route("/health", get(handlers::health_handler))
         .route("/v1/models", get(handlers::models_handler))
         .route("/v1/models/{*id}", get(handlers::model_get_handler))
+        .route(
+            "/v1/loras",
+            get(handlers::loras_list_handler).post(handlers::load_lora_handler),
+        )
+        .route("/v1/loras/{*name}", delete(handlers::delete_lora_handler))
+        .route("/v1/load_lora_adapter", post(handlers::load_lora_handler))
+        .route(
+            "/v1/unload_lora_adapter",
+            post(handlers::unload_lora_handler),
+        )
         .route("/v1/memory/release", post(handlers::memory_release_handler))
         .route(
             "/v1/chat/completions",
@@ -304,7 +359,7 @@ pub async fn serve(engine: EngineHandle, cfg: ServerConfig) -> Result<()> {
         eprintln!("[mist] auth: enabled on /v1/* (Authorization: Bearer or x-api-key)");
     }
     eprintln!(
-        "[mist] endpoints: GET /health, GET /v1/models, GET /v1/models/{{id}}, POST /v1/memory/release, POST /v1/chat/completions, POST /v1/completions, POST /v1/responses, GET /v1/responses/{{id}}, POST /v1/messages, POST /v1/messages/count_tokens"
+        "[mist] endpoints: GET /health, GET /v1/models, GET /v1/models/{{id}}, GET|POST /v1/loras, DELETE /v1/loras/{{name}}, POST /v1/load_lora_adapter, POST /v1/unload_lora_adapter, POST /v1/memory/release, POST /v1/chat/completions, POST /v1/completions, POST /v1/responses, GET /v1/responses/{{id}}, POST /v1/messages, POST /v1/messages/count_tokens"
     );
 
     let (_signal_guard, first_rx, second_rx) = install_shutdown_signals();

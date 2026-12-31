@@ -67,6 +67,7 @@ Other entry points:
 - **Native MTP-3 speculative decoding.** Supports both shortcut-MoE MTP-3 (Nano-95B) and post-attention MTP-3 (Flash-422B), with an `FR-Spec` Top-32K draft head and per-step confidence-gated `Bayes-SVIP` (`L-Exact` for deterministic greedy and `L-Dist` for exact residual rejection sampling). An optional bounded MTP expert LRU is available via `MIST_MTP_EXPERT_BUDGET`. Deep-NVMe streaming is disabled automatically when expert residency is below 15%, since RAM is better spent on the main expert cache (`MIST_FORCE_MTP=1` overrides).
 - **BLAKE3 paged radix prefix cache (`HiState v3`).** Automatic model-fingerprinted exact and branching partial-prefix reuse across turns and HTTP requests, with bit-exact `SplitZip` F32 KV compression, RAM-first `write-back` / `selective` SSD write policies, a rolling 24-hour SSD write budget (`--max-cache-disk-writes`), free-space-aware LRU disk quota (`--max-cache-disk`), 14-day TTL expiry, and live SSD write telemetry in `/health` and `--stats`.
 - **Multimodal vision and structured I/O.** The Pixtral ViT vision tower (`3.11 GiB`) loads on demand and is freed right after image encoding, so it doesn't take RAM from MoE experts. Also supports native tool calling (`tools`/`tool_calls`), `reasoning_content` and `reasoning_effort`, JSON Schema conditioning (`response_format` via `[MODEL_SETTINGS]`), and Fill-In-The-Middle (FIM).
+- **Runtime LoRA / multi-LoRA adapters (zero base-weight duplication).** Load PEFT/Mistral `safetensors` (`adapter_config.json` + `*.safetensors`, including `use_rslora`, `alpha_pattern`, `fan_in_fan_out`, and F32/BF16/F16) or GGUF LoRA (`*.gguf`) adapters on top of shared immutable 60–240 GiB base weights via `--lora [NAME=]PATH[@SCALE]` or hot-load/unload over HTTP (`/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, `/v1/loras`). Supports all BF16 trunk projections (GDP, DSA, Dense FFN, MoE gate/latent/shared), embeddings, and LM head, with single-launch heterogeneous multi-LoRA continuous batching (`B >= 2`) bit-exact to single-session decode and adapter-scoped `HiState v3` prefix caching.
 - **Optional GGUF support for MXFP4-expert NemoChonk checkpoints.** Accepts standalone or multi-shard `.gguf` files (`general.architecture = "nemochonk"`) and Hugging Face GGUF cache handles via a clean `WeightSource` backend enum—leaving `SafetensorsStore` and strict official checkpoint validation completely untouched. Routed MoE experts **must** be native `GGML_TYPE_MXFP4` and are de-interleaved bit-exactly (zero floating-point math, zero lossy re-quantization) into `mist`'s native MXFP4 pipeline; non-MXFP4 expert GGUFs are rejected upfront. Quantized trunk tensors (`Q4_0`–`Q8_0`, `Q2_K`–`Q6_K`, `IQ4_NL`/`IQ4_XS`, `F16`, `F32`) are expanded to BF16 at load time with a clear startup notice, and embedded Tekken vocabularies are read from GGUF metadata when no sibling `tekken.json` is present.
 
 ---
@@ -188,8 +189,11 @@ mist serve --model /path/to/checkpoint
 | Method & Path | Description |
 | :--- | :--- |
 | `GET /health` | Liveness status, loaded model, backend, `max_context`, vision/MTP flags, and live memory telemetry (unauthenticated) |
-| `GET /v1/models` | OpenAI model list with `max_model_len` |
-| `GET /v1/models/{id}` | Retrieve a single OpenAI model object by ID (supports both unencoded `/` and `%2F` model IDs; returns 404 `model_not_found` for unknown IDs) |
+| `GET /v1/models` | OpenAI model list with `max_model_len` (includes loaded runtime LoRA adapters with `parent` and adapter metadata) |
+| `GET /v1/models/{id}` | Retrieve a single OpenAI model or LoRA adapter object by ID (supports `<base>`, `<adapter>`, and `<base>:<adapter>`, plus unencoded `/` and `%2F`; returns 404 `model_not_found` for unknown IDs) |
+| `GET /v1/loras` | List all loaded runtime LoRA adapters with rank, format, scale, module count, memory footprint, and content fingerprint |
+| `POST /v1/load_lora_adapter` / `POST /v1/loras` | Hot-load a PEFT `safetensors` or GGUF LoRA adapter (`{"lora_name": "sql", "lora_path": "/path/to/adapter", "scale": 1.0}`) with zero base-weight duplication |
+| `POST /v1/unload_lora_adapter` / `DELETE /v1/loras/{name}` | Hot-unload a LoRA adapter safely (in-flight requests finish cleanly and Metal memory releases automatically on drop) |
 | `POST /v1/chat/completions` | OpenAI streaming SSE & non-streaming JSON chat: `reasoning_effort` (`low`/`medium`/`high`/`max`/`none`), `reasoning_content`, `tools`/`tool_calls`, `tool_choice` (`none`/`auto`/`required`/named function/`allowed_tools`), `response_format` (`json_schema` / `json_object`), multimodal `image_url` (base64 data URI), `logprobs`/`top_logprobs`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `stream_options.include_usage`, `temperature`, `top_p`, `min_p`, `top_k`, `seed`, `stop` |
 | `POST /v1/completions` | Raw text completions and Fill-In-The-Middle (FIM) via `suffix`, plus `logprobs` (`0–5`) and `presence_penalty`/`frequency_penalty`/`repetition_penalty` |
 | `POST /v1/responses` | OpenAI Responses API (streaming SSE & non-streaming JSON): string or item-array `input` (`message`, `function_call`, `function_call_output`, `reasoning`), `instructions`, `previous_response_id` (bounded in-memory store; `store: false` opts out), flattened function `tools` + `tool_choice`, `reasoning.effort`, `text.format` (`text`/`json_object`/`json_schema`), `top_logprobs`/`include: ["message.output_text.logprobs"]`, repetition penalties, and `metadata` |
@@ -331,6 +335,27 @@ curl -s http://127.0.0.1:8080/v1/completions \
     "max_tokens": 64,
     "temperature": 0.0
   }'
+```
+
+**Runtime LoRA / Multi-LoRA Adapters:**
+
+```bash
+# Preload multiple adapters at startup (PEFT safetensors directory/file or GGUF LoRA, optional @SCALE)
+mist serve --lora sql=/path/to/sql-lora --lora coder=/path/to/coder.gguf@0.8
+
+# Select an adapter per request via `model` (`"<adapter>"` or `"<base>:<adapter>"`) on any endpoint
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "sql", "messages": [{"role": "user", "content": "List top 5 orders by revenue."}]}'
+
+# Hot-load and hot-unload adapters at runtime without reloading the 60–240 GiB base checkpoint
+curl -s -X POST http://127.0.0.1:8080/v1/load_lora_adapter \
+  -H "Content-Type: application/json" \
+  -d '{"lora_name": "docs", "lora_path": "/path/to/docs-lora", "scale": 1.0}'
+
+curl -s -X POST http://127.0.0.1:8080/v1/unload_lora_adapter \
+  -H "Content-Type: application/json" \
+  -d '{"lora_name": "docs"}'
 ```
 
 ### 2. One-Shot CLI

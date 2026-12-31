@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use crate::lora::{LoraAdapter, LoraBlockSlot};
 use crate::memory;
 use crate::state::ModelState;
 use crate::weights::ExpertStore;
@@ -19,10 +20,12 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
     // - 100% On-GPU Metal GDP Prefill & Batched Causal Metal DSA MQA Attention!
     // =========================================================================
     #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_batch_tokens_metal(
         &self,
         tokens: &[u32],
         emb_overrides: Option<EmbeddingOverrides<'_>>,
+        lora: Option<&LoraAdapter>,
         state: &mut ModelState,
         return_last_logits: bool,
         return_all_logits: bool,
@@ -90,19 +93,32 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                 .saturating_add(t_len * dim)
                 .saturating_add(t_len.saturating_mul(2 * self.params.vocab_size));
         }
+        if let Some(a) = lora {
+            transient_elems = transient_elems.saturating_add(t_len.saturating_mul(a.max_rank));
+        }
         let transient_bytes = (transient_elems as u64).saturating_mul(4);
         let _transient_guard =
             crate::memory::reserve_transient(transient_bytes, "Metal batch scratch")?;
+        let lora_h = match lora {
+            Some(a) if a.max_rank > 0 => Some(
+                MtlBuf::alloc_cached(t_len * a.max_rank * 4).context("MTL batch LoRA scratch")?,
+            ),
+            _ => None,
+        };
         let mut streams_m =
             MtlBuf::alloc_cached(t_len * n_streams * dim * 4).context("MTL batch streams")?;
         {
             let streams_b = streams_m.as_f32_mut();
             let mut emb_tmp = memory::try_vec(dim, 0.0f32, "Metal batch emb")?;
+            let emb_lora = lora.and_then(|l| l.tok_embeddings.as_ref());
             for (ti, &tok) in tokens.iter().enumerate() {
                 if let Some(ov) = emb_overrides.and_then(|o| o.get(ti)) {
                     emb_tmp.copy_from_slice(ov);
                 } else {
                     self.tok_embeddings.lookup_f32(tok as usize, &mut emb_tmp)?;
+                    if let Some(el) = emb_lora {
+                        el.add_to_row(tok as usize, &mut emb_tmp);
+                    }
                 }
                 for s in 0..n_streams {
                     streams_b[(ti * n_streams + s) * dim..(ti * n_streams + s + 1) * dim]
@@ -252,6 +268,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         ne as u32,
                         dim_u32,
                         t_u32,
+                    );
+                    encode_lora_block_slot(
+                        lora,
+                        bi,
+                        LoraBlockSlot::MoeGate,
+                        shortcut_m.raw(),
+                        0,
+                        lora_h.as_ref(),
+                        rlogits_m.raw(),
+                        0,
+                        t_len,
+                        dim,
+                        ne,
+                        0,
                     );
                     mist_mtl_commit_and_wait();
                 }
@@ -440,6 +470,22 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 dim_u32,
                                 t_u32,
                             );
+                            encode_lora_gdp_fused(
+                                lora,
+                                bi,
+                                cur_m.raw(),
+                                lora_h.as_ref(),
+                                gdp_fused_m.raw(),
+                                t_len,
+                                dim,
+                                gdp_fused_rows,
+                                q_off as usize,
+                                k_off as usize,
+                                v_off as usize,
+                                b_off as usize,
+                                dec_off as usize,
+                                gate_off as usize,
+                            );
                         }
                         if prof_pf {
                             unsafe {
@@ -565,6 +611,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 (h * v) as u32,
                                 t_u32,
                             );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::GdpWo,
+                                gdp_out_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                update_m.raw(),
+                                0,
+                                t_len,
+                                h * v,
+                                dim,
+                                0,
+                            );
                             mist_mtl_enc_wide_write_batch(
                                 streams_m.raw(),
                                 update_m.raw(),
@@ -603,6 +663,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 dim_u32,
                                 t_u32,
                             );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::DsaWq,
+                                cur_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                dsa_q_m.raw(),
+                                0,
+                                t_len,
+                                dim,
+                                nh * hd,
+                                0,
+                            );
                             mist_mtl_enc_bf16_gemm(
                                 w.idx_wk.mtl().unwrap().raw(),
                                 cur_m.raw(),
@@ -610,6 +684,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 id as u32,
                                 dim_u32,
                                 t_u32,
+                            );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::DsaIdxWk,
+                                cur_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                dsa_ik_raw_m.raw(),
+                                0,
+                                t_len,
+                                dim,
+                                id,
+                                0,
                             );
                             let mut done = 0usize;
                             while done < t_len {
@@ -629,6 +717,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     dim_u32,
                                     sub as u32,
                                 );
+                                encode_lora_block_slot(
+                                    lora,
+                                    bi,
+                                    LoraBlockSlot::DsaWk,
+                                    cur_m.raw(),
+                                    done * dim * 4,
+                                    lora_h.as_ref(),
+                                    kv_raw,
+                                    k_off,
+                                    sub,
+                                    dim,
+                                    hd,
+                                    0,
+                                );
                                 mist_mtl_enc_bf16_gemm_off(
                                     w.wv.mtl().unwrap().raw(),
                                     cur_m.raw(),
@@ -638,6 +740,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     hd as u32,
                                     dim_u32,
                                     sub as u32,
+                                );
+                                encode_lora_block_slot(
+                                    lora,
+                                    bi,
+                                    LoraBlockSlot::DsaWv,
+                                    cur_m.raw(),
+                                    done * dim * 4,
+                                    lora_h.as_ref(),
+                                    kv_raw,
+                                    v_off,
+                                    sub,
+                                    dim,
+                                    hd,
+                                    0,
                                 );
                                 mist_mtl_enc_layer_norm_batch(
                                     dsa_ik_raw_m.raw(),
@@ -702,6 +818,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     dim_u32,
                                     t_u32,
                                 );
+                                encode_lora_block_slot(
+                                    lora,
+                                    bi,
+                                    LoraBlockSlot::DsaIdxWqB,
+                                    iq_in_m.raw(),
+                                    0,
+                                    lora_h.as_ref(),
+                                    iq_m.raw(),
+                                    0,
+                                    t_len,
+                                    dim,
+                                    ih * id,
+                                    0,
+                                );
                                 mist_mtl_enc_bf16_gemm(
                                     w.idx_weights_proj.mtl().unwrap().raw(),
                                     cur_m.raw(),
@@ -709,6 +839,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     ih as u32,
                                     dim_u32,
                                     t_u32,
+                                );
+                                encode_lora_block_slot(
+                                    lora,
+                                    bi,
+                                    LoraBlockSlot::DsaIdxWeightsProj,
+                                    cur_m.raw(),
+                                    0,
+                                    lora_h.as_ref(),
+                                    iw_m.raw(),
+                                    0,
+                                    t_len,
+                                    dim,
+                                    ih,
+                                    0,
                                 );
                                 let mut t_start = 0usize;
                                 while t_start < t_len {
@@ -802,6 +946,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 (nh * hd) as u32,
                                 t_u32,
                             );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::DsaWo,
+                                dsa_attn_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                update_m.raw(),
+                                0,
+                                t_len,
+                                nh * hd,
+                                dim,
+                                0,
+                            );
                             mist_mtl_enc_wide_write_batch(
                                 streams_m.raw(),
                                 update_m.raw(),
@@ -865,6 +1023,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 dim_u32,
                                 t_u32,
                             );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::DenseW1,
+                                cur_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                dense_h_m.raw(),
+                                0,
+                                t_len,
+                                dim,
+                                w.w1.rows,
+                                0,
+                            );
                             mist_mtl_enc_clamped_sq_relu(
                                 dense_h_m.raw(),
                                 0,
@@ -878,6 +1050,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 dim_u32,
                                 w.w2.cols as u32,
                                 t_u32,
+                            );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::DenseW2,
+                                dense_h_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                update_m.raw(),
+                                0,
+                                t_len,
+                                w.w2.cols,
+                                dim,
+                                0,
                             );
                             mist_mtl_enc_wide_write_batch(
                                 streams_m.raw(),
@@ -931,6 +1117,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 dim_u32,
                                 t_u32,
                             );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::MoeDownProj,
+                                shortcut_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                lat_in_m.raw(),
+                                0,
+                                t_len,
+                                dim,
+                                lat,
+                                0,
+                            );
                             mist_mtl_enc_moe_gather(
                                 lat_in_m.raw(),
                                 slot_tok_m.raw(),
@@ -946,6 +1146,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 dim as u32,
                                 t_len as u32,
                             );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::MoeSharedW1,
+                                cur_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                sh_h_m.raw(),
+                                0,
+                                t_len,
+                                dim,
+                                eh,
+                                0,
+                            );
                             mist_mtl_enc_clamped_sq_relu(
                                 sh_h_m.raw(),
                                 0,
@@ -959,6 +1173,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 dim as u32,
                                 eh as u32,
                                 t_len as u32,
+                            );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::MoeSharedW2,
+                                sh_h_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                sh_out_m.raw(),
+                                0,
+                                t_len,
+                                eh,
+                                dim,
+                                0,
                             );
                             if !pr.hit_blobs.is_empty() {
                                 mist_mtl_begin_concurrent();
@@ -1313,6 +1541,20 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 lat as u32,
                                 t_u32,
                             );
+                            encode_lora_block_slot(
+                                lora,
+                                bi,
+                                LoraBlockSlot::MoeUpProj,
+                                lat_norm_m.raw(),
+                                0,
+                                lora_h.as_ref(),
+                                routed_out_m.raw(),
+                                0,
+                                t_len,
+                                lat,
+                                dim,
+                                0,
+                            );
                             mist_mtl_enc_vec_add(
                                 sh_out_m.raw(),
                                 routed_out_m.raw(),
@@ -1412,6 +1654,18 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     dim as u32,
                     t_len as u32,
                 );
+                encode_lora_linear(
+                    lora.and_then(|l| l.output.as_ref()),
+                    cur_all_m.raw(),
+                    0,
+                    lora_h.as_ref(),
+                    o_mtl.raw(),
+                    0,
+                    t_len,
+                    dim,
+                    v_sz,
+                    0,
+                );
                 mist_mtl_commit_and_wait();
             }
             let flat = o_mtl.as_f32();
@@ -1476,6 +1730,18 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     0,
                     v_sz as u32,
                     dim as u32,
+                );
+                encode_lora_linear(
+                    lora.and_then(|l| l.output.as_ref()),
+                    m.sc.cur.raw(),
+                    0,
+                    lora_h.as_ref(),
+                    m.sc.logits.raw(),
+                    0,
+                    1,
+                    dim,
+                    v_sz,
+                    0,
                 );
                 mist_mtl_commit_and_wait();
             }

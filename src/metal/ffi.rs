@@ -631,6 +631,42 @@ extern "C" {
         k: u32,
         t: u32,
     );
+    pub fn mist_mtl_enc_lora_add(
+        a: *mut c_void,
+        bt: *mut c_void,
+        x: *mut c_void,
+        x_off: usize,
+        h: *mut c_void,
+        y: *mut c_void,
+        y_off: usize,
+        m: u32,
+        k: u32,
+        r: u32,
+        t: u32,
+        x_stride: u32,
+        y_stride: u32,
+        y_col_off: u32,
+        scale: f32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_lora_add_multi(
+        a_bufs: *const *mut c_void,
+        bt_bufs: *const *mut c_void,
+        ranks: *const u32,
+        scales: *const f32,
+        b: u32,
+        max_r: u32,
+        x: *mut c_void,
+        x_off: usize,
+        h: *mut c_void,
+        y: *mut c_void,
+        y_off: usize,
+        m: u32,
+        k: u32,
+        x_stride: u32,
+        y_stride: u32,
+        y_col_off: u32,
+    );
     pub fn mist_decode_image_rgb(
         data: *const u8,
         len: usize,

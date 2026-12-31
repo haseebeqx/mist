@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, watch};
 use crate::engine::{
     GenerateEvent, GenerateRequest, GenerateStartInfo, GenerateStats, PromptInput, SamplingParams,
 };
+use crate::lora::ModelResolution;
 use crate::output::OutputDelta;
 use crate::prompt::{parse_anthropic_messages_value, RawPart};
 use crate::sampler::ToolChoice;
@@ -42,6 +43,14 @@ impl AnthropicApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             err_type: "invalid_request_error",
+            message: msg.into(),
+        }
+    }
+
+    pub(super) fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            err_type: "not_found_error",
             message: msg.into(),
         }
     }
@@ -135,6 +144,7 @@ pub(super) struct AnthropicOutputConfig {
 #[derive(Debug, Deserialize)]
 pub(super) struct AnthropicMessagesRequest {
     pub(super) model: Option<String>,
+    pub(super) lora: Option<String>,
     pub(super) messages: serde_json::Value,
     pub(super) max_tokens: Option<usize>,
     pub(super) system: Option<AnthropicSystem>,
@@ -581,11 +591,21 @@ pub(super) async fn messages_handler(
         ..SamplingParams::default()
     };
 
+    let lora = match state
+        .backend
+        .resolve_model(body.model.as_deref(), body.lora.as_deref())
+    {
+        Ok(ModelResolution::Base) => None,
+        Ok(ModelResolution::Lora(a)) => Some(a),
+        Err(e) => return Err(AnthropicApiError::not_found(format!("{e:#}"))),
+    };
+
     let req = GenerateRequest {
         input: prepared.input,
         sampling,
         use_session_state: false,
         log_vision: false,
+        lora,
     };
 
     let mut shutdown = state.shutdown.clone();

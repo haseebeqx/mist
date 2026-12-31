@@ -12,14 +12,17 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::{mpsc as std_mpsc, Arc, RwLock};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::bench::{BenchConfig, BenchEvent};
-use crate::config::{MistralParams, VisionEncoderConfig};
+use crate::config::{BlockSpec, MistralParams, VisionEncoderConfig};
+use crate::lora::{
+    infer_adapter_name, LoraAdapter, LoraInfo, LoraRegistry, LoraSpec, ModelResolution,
+};
 use crate::memory::MemorySnapshot;
 use crate::output::OutputDelta;
 use crate::prompt::RawChatMessage;
@@ -62,6 +65,8 @@ pub struct EngineConfig {
     /// Maximum concurrent active sessions (`None` = auto-calibrated by RAM & expert residency:
     /// `4` on Deep-NVMe / `<=40 GiB`, `8` on `48–96 GiB`, `16` on `128+ GiB`).
     pub max_sessions: Option<usize>,
+    /// Optional runtime LoRA adapters to preload at startup (`--lora [NAME=]PATH[@SCALE]`).
+    pub loras: Vec<LoraSpec>,
 }
 
 impl Default for EngineConfig {
@@ -74,6 +79,7 @@ impl Default for EngineConfig {
             prefix_cache_dir: default_prefix_cache_dir(),
             prefix_cache_disk: PrefixCacheDiskConfig::default(),
             max_sessions: None,
+            loras: Vec::new(),
         }
     }
 }
@@ -177,6 +183,8 @@ pub struct GenerateRequest {
     /// When `false` (stateless HTTP / one-shot), resets state and uses `HiStatePrefixCache`.
     pub use_session_state: bool,
     pub log_vision: bool,
+    /// Optional runtime LoRA adapter applied on top of shared immutable base weights.
+    pub lora: Option<Arc<LoraAdapter>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -260,11 +268,14 @@ enum WorkerCommand {
 
 pub(super) struct EngineReady {
     pub(super) info: ModelInfo,
+    pub(super) params: Arc<MistralParams>,
+    pub(super) blocks_spec: Arc<Vec<BlockSpec>>,
     pub(super) tokenizer: Arc<TekkenTokenizer>,
     pub(super) vision_cfg: Option<VisionEncoderConfig>,
     pub(super) active_sessions: Arc<AtomicUsize>,
     pub(super) queued_sessions: Arc<AtomicUsize>,
     pub(super) storage_telemetry: Arc<StorageTelemetry>,
+    pub(super) loras: Arc<RwLock<LoraRegistry>>,
 }
 
 /// Live concurrent-session telemetry snapshot.
@@ -279,6 +290,8 @@ pub struct ConcurrencyStats {
 #[derive(Clone)]
 pub struct EngineHandle {
     info: Arc<ModelInfo>,
+    params: Arc<MistralParams>,
+    blocks_spec: Arc<Vec<BlockSpec>>,
     tokenizer: Arc<TekkenTokenizer>,
     vision_cfg: Option<VisionEncoderConfig>,
     tx: std_mpsc::Sender<WorkerCommand>,
@@ -286,6 +299,7 @@ pub struct EngineHandle {
     active_sessions: Arc<AtomicUsize>,
     queued_sessions: Arc<AtomicUsize>,
     storage_telemetry: Arc<StorageTelemetry>,
+    loras: Arc<RwLock<LoraRegistry>>,
 }
 
 impl EngineHandle {
@@ -309,6 +323,8 @@ impl EngineHandle {
 
         Ok(Self {
             info: Arc::new(ready.info),
+            params: ready.params,
+            blocks_spec: ready.blocks_spec,
             tokenizer: ready.tokenizer,
             vision_cfg: ready.vision_cfg,
             tx: cmd_tx,
@@ -316,11 +332,96 @@ impl EngineHandle {
             active_sessions: ready.active_sessions,
             queued_sessions: ready.queued_sessions,
             storage_telemetry: ready.storage_telemetry,
+            loras: ready.loras,
         })
     }
 
     pub fn model_info(&self) -> &ModelInfo {
         &self.info
+    }
+
+    /// List metadata for all currently loaded runtime LoRA adapters.
+    pub fn list_loras(&self) -> Vec<LoraInfo> {
+        self.loras.read().map(|r| r.list_info()).unwrap_or_default()
+    }
+
+    /// Look up a loaded LoRA adapter by name.
+    pub fn get_lora(&self, name: &str) -> Option<Arc<LoraAdapter>> {
+        self.loras.read().ok().and_then(|r| r.get(name))
+    }
+
+    /// Resolve a request `model` string (and optional explicit `lora` name) against the base
+    /// model and loaded LoRA registry.
+    pub fn resolve_model(
+        &self,
+        model_param: Option<&str>,
+        explicit_lora: Option<&str>,
+    ) -> Result<ModelResolution> {
+        let guard = self
+            .loras
+            .read()
+            .map_err(|_| anyhow::anyhow!("LoRA registry lock poisoned"))?;
+        guard.resolve_request(&self.info.id, model_param, explicit_lora)
+    }
+
+    /// Strict lookup for `GET /v1/models/{id}`.
+    pub fn find_lora_by_model_id(&self, requested: &str) -> Option<LoraInfo> {
+        self.loras
+            .read()
+            .ok()
+            .and_then(|r| r.find_by_model_id(&self.info.id, requested))
+    }
+
+    /// Hot-load a LoRA adapter from disk (PEFT/Mistral safetensors or GGUF) onto shared Metal
+    /// buffers without duplicating or interrupting the base checkpoint.
+    pub fn load_lora(&self, name: Option<String>, path: &Path, scale: f32) -> Result<LoraInfo> {
+        if self.shutdown.load(Ordering::Acquire) {
+            anyhow::bail!("mist engine is shutting down");
+        }
+        let resolved_name = match name {
+            Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+            _ => infer_adapter_name(path)?,
+        };
+        // Fast-fail duplicate/conflicting name before reading weights from disk.
+        {
+            let guard = self
+                .loras
+                .read()
+                .map_err(|_| anyhow::anyhow!("LoRA registry lock poisoned"))?;
+            if resolved_name == self.info.id {
+                anyhow::bail!("LoRA adapter name '{resolved_name}' conflicts with base model ID");
+            }
+            if guard.get(&resolved_name).is_some() {
+                anyhow::bail!("LoRA adapter '{resolved_name}' is already loaded (unload it first)");
+            }
+        }
+        let adapter = Arc::new(LoraAdapter::load(
+            resolved_name,
+            path,
+            scale,
+            &self.params,
+            &self.blocks_spec,
+        )?);
+        let info = adapter.info.clone();
+        let mut guard = self
+            .loras
+            .write()
+            .map_err(|_| anyhow::anyhow!("LoRA registry lock poisoned"))?;
+        guard.insert(&self.info.id, adapter)?;
+        Ok(info)
+    }
+
+    /// Hot-unload a LoRA adapter by name. Any in-flight sessions holding an `Arc<LoraAdapter>`
+    /// finish safely and release its Metal buffers and memory charge automatically upon drop.
+    pub fn unload_lora(&self, name: &str) -> Result<LoraInfo> {
+        let mut guard = self
+            .loras
+            .write()
+            .map_err(|_| anyhow::anyhow!("LoRA registry lock poisoned"))?;
+        let removed = guard
+            .remove(name)
+            .ok_or_else(|| anyhow::anyhow!("LoRA adapter '{name}' is not loaded"))?;
+        Ok(removed.info.clone())
     }
 
     pub fn storage_stats(&self) -> StorageStats {

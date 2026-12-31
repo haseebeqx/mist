@@ -13,6 +13,7 @@ use crate::bench::{
     build_full_context_frontiers, compute_summary, median, BenchConfig, BenchEvent, BenchReport,
     BenchSystemInfo, FrontierMetrics, BENCH_SCHEMA_VERSION,
 };
+use crate::lora::LoraAdapter;
 use crate::memory::{self, ClaimClass, MemoryManager};
 use crate::model::NemoChonkModel;
 use crate::sampler::{Sampler, SamplerConfig};
@@ -152,6 +153,7 @@ fn flush_bench_mtp_hidden<E: ExpertStore>(
 #[allow(clippy::too_many_arguments)]
 fn prefill_range<E: ExpertStore>(
     model: &NemoChonkModel<'_, E>,
+    lora: Option<&LoraAdapter>,
     state: &mut ModelState,
     tokens: &[u32],
     start: usize,
@@ -212,9 +214,10 @@ fn prefill_range<E: ExpertStore>(
                 let take = chunk_sz.min(rem.len() - offset);
                 let chunk = &rem[offset..offset + take];
                 let t_chunk = Instant::now();
-                match model.forward_batch_tokens_with_emb(
+                match model.forward_batch_tokens_with_lora(
                     chunk,
                     None,
+                    lora,
                     state,
                     false,
                     false,
@@ -260,7 +263,7 @@ fn prefill_range<E: ExpertStore>(
                 if is_bench_cancelled(tx, shutdown) {
                     return Ok(None);
                 }
-                model.forward_token(tok, state, false, None)?;
+                model.forward_token_with_lora(tok, None, lora, state, false, None)?;
                 if want_mtp {
                     memory::try_push_f32_slice(
                         &mut prefill_hidden,
@@ -307,7 +310,14 @@ fn prefill_range<E: ExpertStore>(
     drop(hidden_guard);
 
     if let Some(s) = sampler.take() {
-        let next_tok = model.forward_token_and_sample(tokens[end - 1], state, s, None)?;
+        let next_tok = model.forward_token_and_sample_with_lora(
+            tokens[end - 1],
+            None,
+            lora,
+            state,
+            s,
+            None,
+        )?;
         Ok(Some(next_tok))
     } else {
         Ok(None)
@@ -401,6 +411,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
     info: &ModelInfo,
     state: &mut ModelState,
     cfg: &BenchConfig,
+    lora: Option<&LoraAdapter>,
     mem_mgr: &Arc<MemoryManager>,
     request_id: u64,
     tx: &mpsc::UnboundedSender<BenchEvent>,
@@ -485,6 +496,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
         let mut w_sampler = make_sampler(effective_cfg.temperature, effective_cfg.seed);
         let first_tok = prefill_range(
             model,
+            lora,
             state,
             &tokens,
             0,
@@ -501,6 +513,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
         if let (Some(tok), true) = (first_tok, w_dec > 0) {
             let outcome = run_decode_core(
                 model,
+                lora,
                 state,
                 &mut w_sampler,
                 tok,
@@ -557,6 +570,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
             let emit_progress = (frontier - fill_from) > MAX_METAL_PREFILL_CHUNK;
             prefill_range(
                 model,
+                lora,
                 state,
                 &tokens,
                 fill_from,
@@ -589,6 +603,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
         let t_pf = Instant::now();
         let first_tok = match prefill_range(
             model,
+            lora,
             state,
             &tokens,
             frontier,
@@ -640,6 +655,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
             );
             let outcome = run_decode_core(
                 model,
+                lora,
                 state,
                 &mut dc_sampler,
                 first_tok,

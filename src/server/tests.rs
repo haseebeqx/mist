@@ -26,6 +26,7 @@ struct MockBackend {
     info: ModelInfo,
     last_req: std::sync::Mutex<Option<GenerateRequest>>,
     release_calls: std::sync::atomic::AtomicUsize,
+    loras: std::sync::RwLock<crate::lora::LoraRegistry>,
 }
 
 impl MockBackend {
@@ -51,6 +52,7 @@ impl MockBackend {
             },
             last_req: std::sync::Mutex::new(None),
             release_calls: std::sync::atomic::AtomicUsize::new(0),
+            loras: std::sync::RwLock::new(crate::lora::LoraRegistry::new()),
         }
     }
 
@@ -119,6 +121,74 @@ impl InferenceBackend for MockBackend {
             before: None,
             after: None,
         })
+    }
+
+    fn list_loras(&self) -> Vec<crate::lora::LoraInfo> {
+        self.loras.read().unwrap().list_info()
+    }
+
+    fn resolve_model(
+        &self,
+        model_param: Option<&str>,
+        explicit_lora: Option<&str>,
+    ) -> Result<crate::lora::ModelResolution> {
+        self.loras
+            .read()
+            .unwrap()
+            .resolve_request(&self.info.id, model_param, explicit_lora)
+    }
+
+    fn find_lora_by_model_id(&self, requested: &str) -> Option<crate::lora::LoraInfo> {
+        self.loras
+            .read()
+            .unwrap()
+            .find_by_model_id(&self.info.id, requested)
+    }
+
+    fn load_lora(
+        &self,
+        name: Option<String>,
+        path: &std::path::Path,
+        scale: f32,
+    ) -> Result<crate::lora::LoraInfo> {
+        let resolved = match name {
+            Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+            _ => crate::lora::infer_adapter_name(path)?,
+        };
+        let info = crate::lora::LoraInfo {
+            name: resolved.clone(),
+            path: path.display().to_string(),
+            format: "safetensors".into(),
+            max_rank: 16,
+            alpha: Some(32.0),
+            scale,
+            num_modules: 4,
+            has_embeddings: false,
+            has_lm_head: false,
+            memory_bytes: 1024 * 1024,
+            fingerprint: format!("mockfp_{resolved}"),
+        };
+        let fp = crate::state::blake3_hash(resolved.as_bytes());
+        let adapter = Arc::new(crate::lora::LoraAdapter {
+            info: info.clone(),
+            fingerprint: fp,
+            max_rank: 16,
+            tok_embeddings: None,
+            blocks: Vec::new(),
+            output: None,
+            charged_bytes: 0,
+        });
+        self.loras.write().unwrap().insert(&self.info.id, adapter)?;
+        Ok(info)
+    }
+
+    fn unload_lora(&self, name: &str) -> Result<crate::lora::LoraInfo> {
+        self.loras
+            .write()
+            .unwrap()
+            .remove(name)
+            .map(|a| a.info.clone())
+            .ok_or_else(|| anyhow::anyhow!("LoRA adapter '{name}' is not loaded"))
     }
 
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
@@ -2003,4 +2073,237 @@ async fn responses_api_streaming_sse_reasoning_text_logprobs_and_tools() {
         .unwrap();
     assert_eq!(fc_done.1["name"], "get_weather");
     assert_eq!(fc_done.1["arguments"], r#"{"city":"Paris"}"#);
+}
+
+#[tokio::test]
+async fn runtime_lora_http_lifecycle_and_multi_endpoint_routing() {
+    let backend = Arc::new(MockBackend::new());
+    let app = build_router(Arc::clone(&backend) as Arc<dyn InferenceBackend>);
+    let base_id = backend.model_info().id.clone();
+
+    // 1. Initially no LoRAs loaded
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/loras")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v["data"].as_array().unwrap().len(), 0);
+
+    // 2. Load two adapters via both vLLM `/v1/load_lora_adapter` and REST `/v1/loras`
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/load_lora_adapter")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "lora_name": "sql",
+                        "lora_path": "/tmp/sql-lora",
+                        "scale": 0.8
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["lora"]["name"], "sql");
+
+    // Duplicate load returns 409 Conflict
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/loras")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"name": "sql", "path": "/tmp/sql-lora"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/loras")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"name": "coder", "path": "/tmp/coder.gguf"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 3. `/v1/models` lists base + both adapters; `/v1/models/{id}` resolves adapter & `<base>:<adapter>`
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![base_id.as_str(), "coder", "sql"]);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/sql")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v["id"], "sql");
+    assert_eq!(v["parent"], base_id);
+
+    // 4. Per-request routing on `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/completions`
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "sql",
+                        "messages": [{"role": "user", "content": "SELECT 1"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = backend.take_last_req().unwrap();
+    assert_eq!(req.lora.as_ref().map(|l| l.info.name.as_str()), Some("sql"));
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": format!("{base_id}:coder"),
+                        "max_tokens": 32,
+                        "messages": [{"role": "user", "content": "fn main()"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = backend.take_last_req().unwrap();
+    assert_eq!(
+        req.lora.as_ref().map(|l| l.info.name.as_str()),
+        Some("coder")
+    );
+
+    // Missing explicit `<base>:<missing>` returns 404
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": format!("{base_id}:does-not-exist"),
+                        "input": "hello"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // 5. Unload via both `/v1/unload_lora_adapter` and `DELETE /v1/loras/{name}`
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/unload_lora_adapter")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"lora_name": "sql"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/loras/coder")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Unloading an already-unloaded adapter returns 404
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/loras/coder")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }

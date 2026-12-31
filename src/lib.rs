@@ -5,6 +5,7 @@ pub mod bench;
 pub mod config;
 pub mod engine;
 pub mod kernels;
+pub mod lora;
 pub mod memory;
 pub mod metal;
 pub mod model;
@@ -23,6 +24,7 @@ pub use engine::{
     EngineConfig, EngineHandle, FinishReason, GenerateEvent, GenerateRequest, GenerateStartInfo,
     GenerateStats, MemoryReleaseResult, ModelInfo, SamplingParams,
 };
+pub use lora::{LoraAdapter, LoraInfo, LoraSpec, ModelResolution};
 pub use output::{
     OutputDelta, ParsedCompletion, ParsedToolCall, TokenLogprob, TokenOutputParser, TopLogprobItem,
 };

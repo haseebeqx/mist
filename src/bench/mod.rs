@@ -59,6 +59,9 @@ pub struct BenchConfig {
     /// Optional user-supplied text file for the benchmark prompt corpus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_file: Option<PathBuf>,
+    /// Optional loaded LoRA adapter name to apply during the benchmark sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora_name: Option<String>,
 }
 
 impl Default for BenchConfig {
@@ -74,6 +77,7 @@ impl Default for BenchConfig {
             seed: DEFAULT_SEED,
             reps: DEFAULT_REPS,
             prompt_file: None,
+            lora_name: None,
         }
     }
 }

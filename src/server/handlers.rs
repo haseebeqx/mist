@@ -5,6 +5,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use crate::engine::{GenerateEvent, GenerateRequest, GenerateStats, PromptInput, SamplingParams};
+use crate::lora::{LoraInfo, ModelResolution};
 use crate::memory;
 use crate::output::{OutputDelta, ParsedCompletion, TokenLogprob};
 use crate::prompt::{parse_openai_messages_value, RawPart};
@@ -15,8 +16,8 @@ use super::sse::{chat_sse_response, completion_sse_response};
 use super::types::{
     chat_logprobs_json, completion_logprobs_json, parse_openai_reasoning_effort,
     resolve_openai_tools_and_choice, validate_chat_logprobs, validate_penalties, ApiError,
-    ChatCompletionRequest, CompletionRequest, OpenAiToolCall, ResponseFormat, StopParam,
-    UsagePayload,
+    ChatCompletionRequest, CompletionRequest, LoadLoraRequest, OpenAiToolCall, ResponseFormat,
+    StopParam, UnloadLoraRequest, UsagePayload,
 };
 use super::{is_shutting_down, wait_for_shutdown, AppState};
 
@@ -25,6 +26,7 @@ pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoRe
     let concurrency = state.backend.concurrency_stats();
     let memory_snapshot = memory::global().map(|mgr| mgr.snapshot());
     let storage_snapshot = state.backend.storage_stats();
+    let loras = state.backend.list_loras();
     Json(serde_json::json!({
         "status": "ok",
         "model": info.id,
@@ -34,6 +36,7 @@ pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoRe
         "max_context": info.max_context,
         "max_sessions": info.max_sessions,
         "sessions": concurrency,
+        "loras": loras,
         "memory": memory_snapshot,
         "storage": storage_snapshot,
     }))
@@ -49,11 +52,31 @@ fn model_object_json(info: &crate::engine::ModelInfo) -> serde_json::Value {
     })
 }
 
+fn lora_model_object_json(
+    base_info: &crate::engine::ModelInfo,
+    lora: &LoraInfo,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": lora.name,
+        "object": "model",
+        "created": unix_timestamp(),
+        "owned_by": "mistral",
+        "parent": base_info.id,
+        "root": lora.path,
+        "max_model_len": base_info.max_context,
+        "lora": lora,
+    })
+}
+
 pub(super) async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
     let info = state.backend.model_info();
+    let mut data = vec![model_object_json(info)];
+    for lora in state.backend.list_loras() {
+        data.push(lora_model_object_json(info, &lora));
+    }
     Json(serde_json::json!({
         "object": "list",
-        "data": [model_object_json(info)]
+        "data": data,
     }))
 }
 
@@ -64,14 +87,113 @@ pub(super) async fn model_get_handler(
     let requested = raw_id.trim_start_matches('/');
     let info = state.backend.model_info();
     if requested == info.id {
-        Ok(Json(model_object_json(info)).into_response())
-    } else {
-        Err(ApiError::not_found(
-            format!("The model '{requested}' does not exist"),
-            Some("model"),
-            Some("model_not_found"),
-        ))
+        return Ok(Json(model_object_json(info)).into_response());
     }
+    if let Some(lora) = state.backend.find_lora_by_model_id(requested) {
+        return Ok(Json(lora_model_object_json(info, &lora)).into_response());
+    }
+    Err(ApiError::not_found(
+        format!("The model '{requested}' does not exist"),
+        Some("model"),
+        Some("model_not_found"),
+    ))
+}
+
+pub(super) async fn loras_list_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let data = state.backend.list_loras();
+    Json(serde_json::json!({
+        "object": "list",
+        "data": data,
+    }))
+}
+
+pub(super) async fn load_lora_handler(
+    State(state): State<AppState>,
+    Json(body): Json<LoadLoraRequest>,
+) -> Result<Response, ApiError> {
+    if is_shutting_down(&state.shutdown) {
+        return Err(ApiError::service_unavailable("server is shutting down"));
+    }
+    let path_str = body.lora_path.trim().to_string();
+    if path_str.is_empty() {
+        return Err(ApiError::bad_request(
+            "`lora_path` must be a non-empty path to a PEFT safetensors or GGUF LoRA adapter",
+        ));
+    }
+    let scale = body.scale.unwrap_or(1.0);
+    if !scale.is_finite() || scale < 0.0 {
+        return Err(ApiError::bad_request(
+            "`scale` must be a finite number >= 0.0",
+        ));
+    }
+    let name = body
+        .lora_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let backend = std::sync::Arc::clone(&state.backend);
+    let loaded = tokio::task::spawn_blocking(move || {
+        backend.load_lora(name, std::path::Path::new(&path_str), scale)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("LoRA load task failed: {e}")))?
+    .map_err(|e| {
+        let msg = format!("{e:#}");
+        if msg.contains("already loaded") || msg.contains("conflicts with base model") {
+            ApiError::conflict(msg)
+        } else if msg.contains("does not exist")
+            || msg.contains("invalid LoRA")
+            || msg.contains("incompatible")
+            || msg.contains("missing")
+            || msg.contains("no matching")
+            || msg.contains("unsupported")
+        {
+            ApiError::bad_request(msg)
+        } else {
+            ApiError::generation(msg)
+        }
+    })?;
+
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "lora": loaded,
+    }))
+    .into_response())
+}
+
+pub(super) async fn unload_lora_handler(
+    State(state): State<AppState>,
+    Json(body): Json<UnloadLoraRequest>,
+) -> Result<Response, ApiError> {
+    unload_lora_by_name(&state, body.lora_name.trim())
+}
+
+pub(super) async fn delete_lora_handler(
+    State(state): State<AppState>,
+    Path(raw_name): Path<String>,
+) -> Result<Response, ApiError> {
+    unload_lora_by_name(&state, raw_name.trim_start_matches('/').trim())
+}
+
+fn unload_lora_by_name(state: &AppState, name: &str) -> Result<Response, ApiError> {
+    if is_shutting_down(&state.shutdown) {
+        return Err(ApiError::service_unavailable("server is shutting down"));
+    }
+    if name.is_empty() {
+        return Err(ApiError::bad_request("`lora_name` must not be empty"));
+    }
+    let unloaded = state.backend.unload_lora(name).map_err(|e| {
+        let msg = format!("{e:#}");
+        if msg.contains("not loaded") {
+            ApiError::not_found(msg, Some("lora_name"), Some("lora_not_found"))
+        } else {
+            ApiError::internal(msg)
+        }
+    })?;
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "unloaded": unloaded,
+    }))
+    .into_response())
 }
 
 pub(super) async fn memory_release_handler(
@@ -158,6 +280,21 @@ pub(super) async fn chat_completions_handler(
         tool_choice,
     };
 
+    let lora = match state
+        .backend
+        .resolve_model(body.model.as_deref(), body.lora.as_deref())
+    {
+        Ok(ModelResolution::Base) => None,
+        Ok(ModelResolution::Lora(a)) => Some(a),
+        Err(e) => {
+            return Err(ApiError::not_found(
+                format!("{e:#}"),
+                Some("model"),
+                Some("model_not_found"),
+            ));
+        }
+    };
+
     let req = GenerateRequest {
         input: PromptInput::Chat {
             messages,
@@ -171,6 +308,7 @@ pub(super) async fn chat_completions_handler(
         sampling,
         use_session_state: false,
         log_vision: false,
+        lora,
     };
 
     let mut shutdown = state.shutdown.clone();
@@ -336,6 +474,21 @@ pub(super) async fn completions_handler(
         ..SamplingParams::default()
     };
 
+    let lora = match state
+        .backend
+        .resolve_model(body.model.as_deref(), body.lora.as_deref())
+    {
+        Ok(ModelResolution::Base) => None,
+        Ok(ModelResolution::Lora(a)) => Some(a),
+        Err(e) => {
+            return Err(ApiError::not_found(
+                format!("{e:#}"),
+                Some("model"),
+                Some("model_not_found"),
+            ));
+        }
+    };
+
     let req = GenerateRequest {
         input: PromptInput::Completion {
             prompt: body.prompt,
@@ -345,6 +498,7 @@ pub(super) async fn completions_handler(
         sampling,
         use_session_state: false,
         log_vision: false,
+        lora,
     };
 
     let mut shutdown = state.shutdown.clone();

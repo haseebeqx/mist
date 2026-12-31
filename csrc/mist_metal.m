@@ -113,6 +113,10 @@
     id<MTLComputePipelineState> pso_vision_swiglu;
     id<MTLComputePipelineState> pso_vision_gelu_tanh;
     id<MTLComputePipelineState> pso_vision_gelu_exact;
+    id<MTLComputePipelineState> pso_lora_a_proj;
+    id<MTLComputePipelineState> pso_lora_b_add;
+    id<MTLComputePipelineState> pso_lora_a_proj_multi;
+    id<MTLComputePipelineState> pso_lora_b_add_multi;
 
     id<MTLCommandBuffer> cur_cb;
     id<MTLComputeCommandEncoder> cur_enc;
@@ -657,6 +661,10 @@ int mist_metal_init_ex(int prefer_metal4) {
         e->pso_vision_swiglu       = make_pso(dev, lib, @"vision_swiglu_k", &all_ok);
         e->pso_vision_gelu_tanh    = make_pso(dev, lib, @"vision_gelu_tanh_k", &all_ok);
         e->pso_vision_gelu_exact   = make_pso(dev, lib, @"vision_gelu_exact_k", &all_ok);
+        e->pso_lora_a_proj         = make_pso(dev, lib, @"lora_a_proj_k", &all_ok);
+        e->pso_lora_b_add          = make_pso(dev, lib, @"lora_b_add_k", &all_ok);
+        e->pso_lora_a_proj_multi   = make_pso(dev, lib, @"lora_a_proj_multi_k", &all_ok);
+        e->pso_lora_b_add_multi    = make_pso(dev, lib, @"lora_b_add_multi_k", &all_ok);
         if (!all_ok) {
 #if MIST_HAS_RESIDENCY_SET_SDK
             if (@available(macOS 15.0, *)) {
@@ -2029,4 +2037,106 @@ void mist_mtl_enc_flash_lm_batch_off(void *W, void *X, size_t x_off,
     mist_enc_bytes(&K, 4, 5);
     mist_enc_bytes(&T, 4, 6);
     mist_enc_dispatch(MTLSizeMake((V + 31) / 32, 1, 1), MTLSizeMake(128, 1, 1));
+}
+
+// ---------- Runtime LoRA / Multi-LoRA Dispatchers ----------
+
+typedef struct {
+    uint64_t a_addr;
+    uint64_t bt_addr;
+    uint32_t rank;
+    float    scale;
+} MistLoraMultiEntryHost;
+
+void mist_mtl_enc_lora_add(
+    void *A, void *Bt,
+    void *X, size_t x_off,
+    void *H,
+    void *Y, size_t y_off,
+    uint32_t M, uint32_t K, uint32_t R, uint32_t T,
+    uint32_t x_stride, uint32_t y_stride, uint32_t y_col_off,
+    float scale
+) {
+    if (R == 0 || T == 0 || M == 0 || K == 0) return;
+    mist_enc_begin(g_eng->pso_lora_a_proj);
+    mist_enc_buf(A, 0, 0);
+    mist_enc_buf(X, x_off, 1);
+    mist_enc_buf(H, 0, 2);
+    mist_enc_bytes(&R, 4, 3);
+    mist_enc_bytes(&K, 4, 4);
+    mist_enc_bytes(&T, 4, 5);
+    mist_enc_bytes(&x_stride, 4, 6);
+    mist_enc_bytes(&scale, 4, 7);
+    mist_enc_dispatch(MTLSizeMake((R + 3) / 4, T, 1), MTLSizeMake(128, 1, 1));
+
+    mist_enc_begin(g_eng->pso_lora_b_add);
+    mist_enc_buf(Bt, 0, 0);
+    mist_enc_buf(H, 0, 1);
+    mist_enc_buf(Y, y_off, 2);
+    mist_enc_bytes(&M, 4, 3);
+    mist_enc_bytes(&R, 4, 4);
+    mist_enc_bytes(&T, 4, 5);
+    mist_enc_bytes(&y_stride, 4, 6);
+    mist_enc_bytes(&y_col_off, 4, 7);
+    mist_enc_dispatch(MTLSizeMake((M + 127) / 128, T, 1), MTLSizeMake(128, 1, 1));
+}
+
+void mist_mtl_enc_lora_add_multi(
+    void *const *a_bufs, void *const *bt_bufs,
+    const uint32_t *ranks, const float *scales,
+    uint32_t B, uint32_t max_R,
+    void *X, size_t x_off,
+    void *H,
+    void *Y, size_t y_off,
+    uint32_t M, uint32_t K,
+    uint32_t x_stride, uint32_t y_stride, uint32_t y_col_off
+) {
+    if (B == 0 || max_R == 0 || M == 0 || K == 0) return;
+    uint32_t n = B <= 32u ? B : 32u;
+    MistLoraMultiEntryHost entries[32];
+#if MIST_HAS_RESIDENCY_SET_SDK
+    BOOL need_use = (!g_eng->use_metal4 && !g_eng->residency_set);
+#else
+    BOOL need_use = !g_eng->use_metal4;
+#endif
+    for (uint32_t i = 0; i < n; i++) {
+        if (ranks[i] > 0 && a_bufs[i] != NULL && bt_bufs[i] != NULL) {
+            id<MTLBuffer> ab = (__bridge id<MTLBuffer>)a_bufs[i];
+            id<MTLBuffer> bb = (__bridge id<MTLBuffer>)bt_bufs[i];
+            entries[i].a_addr = [ab gpuAddress];
+            entries[i].bt_addr = [bb gpuAddress];
+            entries[i].rank = ranks[i];
+            entries[i].scale = scales[i];
+            if (need_use) {
+                [g_eng->cur_enc useResource:ab usage:MTLResourceUsageRead];
+                [g_eng->cur_enc useResource:bb usage:MTLResourceUsageRead];
+            }
+        } else {
+            entries[i].a_addr = 0;
+            entries[i].bt_addr = 0;
+            entries[i].rank = 0;
+            entries[i].scale = 0.0f;
+        }
+    }
+
+    mist_enc_begin(g_eng->pso_lora_a_proj_multi);
+    mist_enc_bytes(entries, n * sizeof(MistLoraMultiEntryHost), 0);
+    mist_enc_buf(X, x_off, 1);
+    mist_enc_buf(H, 0, 2);
+    mist_enc_bytes(&max_R, 4, 3);
+    mist_enc_bytes(&K, 4, 4);
+    mist_enc_bytes(&n, 4, 5);
+    mist_enc_bytes(&x_stride, 4, 6);
+    mist_enc_dispatch(MTLSizeMake((max_R + 3) / 4, n, 1), MTLSizeMake(128, 1, 1));
+
+    mist_enc_begin(g_eng->pso_lora_b_add_multi);
+    mist_enc_bytes(entries, n * sizeof(MistLoraMultiEntryHost), 0);
+    mist_enc_buf(H, 0, 1);
+    mist_enc_buf(Y, y_off, 2);
+    mist_enc_bytes(&M, 4, 3);
+    mist_enc_bytes(&max_R, 4, 4);
+    mist_enc_bytes(&n, 4, 5);
+    mist_enc_bytes(&y_stride, 4, 6);
+    mist_enc_bytes(&y_col_off, 4, 7);
+    mist_enc_dispatch(MTLSizeMake((M + 127) / 128, n, 1), MTLSizeMake(128, 1, 1));
 }

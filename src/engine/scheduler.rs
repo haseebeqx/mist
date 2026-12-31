@@ -24,6 +24,7 @@ use std::time::Instant;
 use anyhow::Result;
 use tokio::sync::mpsc;
 
+use crate::lora::LoraAdapter;
 use crate::memory::{self, ClaimClass, MemoryManager, ReservationGuard, TransientGuard};
 use crate::model::{EmbeddingOverrides, NemoChonkModel, VerifyOutput};
 use crate::output::TokenOutputParser;
@@ -69,7 +70,13 @@ impl PendingRequest {
         tx: mpsc::UnboundedSender<GenerateEvent>,
         tokenizer: &TekkenTokenizer,
     ) -> Self {
-        let (preformatted, first_page_key) = preformat_text_only(&req.input, tokenizer);
+        let adapter_fp = req
+            .lora
+            .as_ref()
+            .map(|l| l.fingerprint)
+            .unwrap_or([0u8; 32]);
+        let (preformatted, first_page_key) =
+            preformat_text_only(&req.input, tokenizer, &adapter_fp);
         Self {
             req,
             tx,
@@ -93,6 +100,7 @@ fn input_has_images(input: &PromptInput) -> bool {
 fn preformat_text_only(
     input: &PromptInput,
     tokenizer: &TekkenTokenizer,
+    adapter_seed: &[u8; 32],
 ) -> (Option<FormattedPrompt>, Option<[u8; 32]>) {
     if input_has_images(input) {
         return (None, None);
@@ -139,7 +147,7 @@ fn preformat_text_only(
     };
     let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
     let key = if formatted.token_ids.len() > pt {
-        HiStatePrefixCache::chain_page_key(&[0u8; 32], &formatted.token_ids[..pt]).ok()
+        HiStatePrefixCache::chain_page_key(adapter_seed, &formatted.token_ids[..pt]).ok()
     } else {
         None
     };
@@ -687,11 +695,13 @@ impl ConcurrentScheduler {
 
         let sampler = build_sampler_for_request(&req, tokenizer, &formatted.token_ids);
 
+        let adapter_fp = req.lora.as_ref().map(|l| &l.fingerprint);
+        let scope_seed = prefix_cache.scoped_fingerprint(adapter_fp);
         let use_prefix_cache = !formatted.has_images();
         let es_start = model.expert_store.stats();
         let t_prefill = Instant::now();
         let skipped = if use_prefix_cache && state.pos == 0 {
-            match prefix_cache.try_restore_longest(&formatted.token_ids, state) {
+            match prefix_cache.try_restore_longest_scoped(&formatted.token_ids, state, adapter_fp) {
                 Ok(s) => s,
                 Err(e) => return Err((tx, e)),
             }
@@ -732,17 +742,12 @@ impl ConcurrentScheduler {
         let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
         let radix_saved_pos = (skipped / pt) * pt;
         let radix_prev_key = if use_prefix_cache {
-            match compute_radix_prev_key(
-                prefix_cache.model_fingerprint(),
-                &formatted.token_ids,
-                skipped,
-                pt,
-            ) {
+            match compute_radix_prev_key(&scope_seed, &formatted.token_ids, skipped, pt) {
                 Ok(k) => k,
                 Err(e) => return Err((tx, e)),
             }
         } else {
-            *prefix_cache.model_fingerprint()
+            scope_seed
         };
 
         let hidden_chunk_max = if want_mtp {
@@ -793,7 +798,12 @@ impl ConcurrentScheduler {
 
         let fpk = first_page_key.or_else(|| {
             if formatted.token_ids.len() > pt {
-                HiStatePrefixCache::chain_page_key(&[0u8; 32], &formatted.token_ids[..pt]).ok()
+                let seed = req
+                    .lora
+                    .as_ref()
+                    .map(|l| l.fingerprint)
+                    .unwrap_or([0u8; 32]);
+                HiStatePrefixCache::chain_page_key(&seed, &formatted.token_ids[..pt]).ok()
             } else {
                 None
             }
@@ -954,9 +964,10 @@ impl ConcurrentScheduler {
                     let chunk = &rem_prefix[pf.chunk_offset..pf.chunk_offset + take];
                     let chunk_end = chunk_start + take;
                     let chunk_emb = emb_overrides.map(|o| o.slice(chunk_start, chunk_end));
-                    match model.forward_batch_tokens_with_emb(
+                    match model.forward_batch_tokens_with_lora(
                         chunk,
                         chunk_emb,
+                        sess.req.lora.as_deref(),
                         &mut sess.state,
                         false,
                         false,
@@ -1007,6 +1018,7 @@ impl ConcurrentScheduler {
                         &sess.state,
                         pt,
                         is_last_radix,
+                        sess.req.lora.as_ref().map(|l| &l.fingerprint),
                     );
                     sess.prefix_write_bytes = sess.prefix_write_bytes.saturating_add(
                         prefix_cache.disk_writes_session_bytes().saturating_sub(w0),
@@ -1023,7 +1035,14 @@ impl ConcurrentScheduler {
                     let abs_pos = pf.skipped + pf.chunk_offset;
                     let tok = rem_prefix[pf.chunk_offset];
                     let ov = emb_overrides.and_then(|o| o.get(abs_pos));
-                    model.forward_token_with_emb(tok, ov, &mut sess.state, false, None)?;
+                    model.forward_token_with_lora(
+                        tok,
+                        ov,
+                        sess.req.lora.as_deref(),
+                        &mut sess.state,
+                        false,
+                        None,
+                    )?;
                     if sess.mtp.synced {
                         memory::try_push_f32_slice(
                             &mut pf.prefill_hidden,
@@ -1057,6 +1076,7 @@ impl ConcurrentScheduler {
                             &sess.state,
                             pt,
                             true,
+                            sess.req.lora.as_ref().map(|l| &l.fingerprint),
                         );
                         sess.prefix_write_bytes = sess.prefix_write_bytes.saturating_add(
                             prefix_cache.disk_writes_session_bytes().saturating_sub(w0),
@@ -1088,9 +1108,11 @@ impl ConcurrentScheduler {
             && pf.skipped < prompt_ids.len() - 1
         {
             let w0 = prefix_cache.disk_writes_session_bytes();
-            if let Err(e) =
-                prefix_cache.save_prefix(&prompt_ids[..prompt_ids.len() - 1], &mut sess.state)
-            {
+            if let Err(e) = prefix_cache.save_prefix_scoped(
+                &prompt_ids[..prompt_ids.len() - 1],
+                &mut sess.state,
+                sess.req.lora.as_ref().map(|l| &l.fingerprint),
+            ) {
                 if std::env::var_os("MIST_MEM_LOG").is_some() {
                     eprintln!("[mist-mem] optional prefix snapshot save skipped: {e:#}");
                 }
@@ -1103,9 +1125,10 @@ impl ConcurrentScheduler {
         let last_idx = prompt_ids.len() - 1;
         let last_tok = prompt_ids[last_idx];
         let last_ov = emb_overrides.and_then(|o| o.get(last_idx));
-        let next_token = model.forward_token_and_sample_with_emb(
+        let next_token = model.forward_token_and_sample_with_lora(
             last_tok,
             last_ov,
+            sess.req.lora.as_deref(),
             &mut sess.state,
             &mut sess.sampler,
             None,
@@ -1249,8 +1272,9 @@ impl ConcurrentScheduler {
                         verify_batch.push(dec.next_token);
                         verify_batch.extend_from_slice(&drafts);
                         sess.mtp.verify_h.clear();
-                        let verify_out = model.verify_draft_batch(
+                        let verify_out = model.verify_draft_batch_with_lora(
                             &verify_batch,
+                            sess.req.lora.as_deref(),
                             &mut sess.state,
                             sess.sampler.can_use_fast_greedy_argmax(),
                             &mut sess.mtp.verify_h,
@@ -1434,8 +1458,10 @@ impl ConcurrentScheduler {
         };
         let t_s1 = Instant::now();
         let emitted_tok = dec.next_token;
-        dec.next_token = model.forward_token_and_sample(
+        dec.next_token = model.forward_token_and_sample_with_lora(
             emitted_tok,
+            None,
+            sess.req.lora.as_deref(),
             &mut sess.state,
             &mut sess.sampler,
             None,
@@ -1546,10 +1572,11 @@ impl ConcurrentScheduler {
                 }
             }
 
-            // Collect disjoint mutable references to `state` and `sampler` for `live_indices`
-            // (`live_indices` is strictly ascending).
+            // Collect disjoint mutable references to `state`, `sampler`, and per-session `lora`
+            // for `live_indices` (`live_indices` is strictly ascending).
             let mut states_refs: Vec<&mut ModelState> = Vec::with_capacity(live_indices.len());
             let mut sampler_refs: Vec<&mut Sampler> = Vec::with_capacity(live_indices.len());
+            let mut lora_refs: Vec<Option<&LoraAdapter>> = Vec::with_capacity(live_indices.len());
             let mut cursor = 0usize;
             let mut rest = self.active.as_mut_slice();
             for &target_idx in &live_indices {
@@ -1558,16 +1585,19 @@ impl ConcurrentScheduler {
                 let (head, after) = tail.split_first_mut().unwrap();
                 states_refs.push(&mut head.state);
                 sampler_refs.push(&mut head.sampler);
+                lora_refs.push(head.req.lora.as_deref());
                 rest = after;
                 cursor = target_idx + 1;
             }
 
-            let batch_res = model.forward_decode_batch_and_sample(
+            let batch_res = model.forward_decode_batch_and_sample_with_lora(
                 &mut states_refs,
                 &step_tokens,
                 &mut sampler_refs,
+                &lora_refs,
                 self.batch_scratch.as_mut(),
             );
+            drop(lora_refs);
             drop(states_refs);
             drop(sampler_refs);
 

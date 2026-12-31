@@ -2488,5 +2488,70 @@ impl GgufStore {
     }
 }
 
+/// Lightweight single-file GGUF reader used for auxiliary GGUF artifacts (e.g. LoRA adapters)
+/// that do not carry full NemoChonk base-model metadata or MXFP4 expert tensors.
+pub(crate) struct RawGgufFile {
+    pub file: File,
+    pub metadata: HashMap<String, GgufValue>,
+    pub tensors: HashMap<String, GgufTensor>,
+}
+
+impl RawGgufFile {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let parsed = parse_gguf_shard_file(path, 0, false, None)?;
+        Ok(Self {
+            file: parsed.file,
+            metadata: parsed.metadata,
+            tensors: parsed.tensors,
+        })
+    }
+
+    pub(crate) fn read_tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let t = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("missing GGUF tensor '{name}'"))?;
+        let cols = *t.shape.last().unwrap_or(&1);
+        let mut rows = 1usize;
+        for &d in t.shape.iter().take(t.shape.len().saturating_sub(1)) {
+            rows = rows
+                .checked_mul(d)
+                .ok_or_else(|| anyhow!("GGUF tensor '{name}' element count overflow"))?;
+        }
+        let total = rows
+            .checked_mul(cols)
+            .ok_or_else(|| anyhow!("GGUF tensor '{name}' element count overflow"))?;
+        let row_src = t.ggml_type.row_bytes(cols)?;
+        let mut out = memory::try_vec(total, 0.0f32, "GGUF LoRA tensor f32")?;
+        if rows == 0 || cols == 0 {
+            return Ok(out);
+        }
+        let rows_per_chunk = (GGUF_IO_CHUNK_BYTES / row_src.max(1)).max(1).min(rows);
+        with_io_buf(rows_per_chunk * row_src, |raw| {
+            let mut row = 0usize;
+            while row < rows {
+                let take = (rows - row).min(rows_per_chunk);
+                let n_bytes = take * row_src;
+                let off = t.offset + (row * row_src) as u64;
+                #[cfg(unix)]
+                self.file.read_exact_at(&mut raw[..n_bytes], off)?;
+                #[cfg(not(unix))]
+                {
+                    let _ = (off, n_bytes);
+                    bail!("GGUF LoRA reading requires Unix pread");
+                }
+                for r in 0..take {
+                    let src_row = &raw[r * row_src..(r + 1) * row_src];
+                    let dst_row = &mut out[(row + r) * cols..(row + r + 1) * cols];
+                    super::quant::dequantize_row(t.ggml_type, src_row, dst_row)?;
+                }
+                row += take;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -1,13 +1,14 @@
 //! Dedicated high-QoS engine worker thread: model loading, memory budget lifecycle and command loop.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::{mpsc as std_mpsc, Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
 use crate::bench::BenchEvent;
 use crate::config::{FfnKind, MistralParams, MixerKind};
+use crate::lora::{LoraAdapter, LoraRegistry};
 use crate::memory::{self, ClaimClass, MemoryManager};
 use crate::metal;
 use crate::model::{ModelLoadOptions, NemoChonkModel};
@@ -413,6 +414,41 @@ pub(super) fn run_engine_worker(
     };
 
     let worker_info = info.clone();
+    let params_arc = Arc::new(model.params.clone());
+    let blocks_spec_arc = Arc::new(model.blocks_spec.clone());
+    let mut lora_registry = LoraRegistry::new();
+    for spec in &cfg.loras {
+        let name = match spec.resolved_name() {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+        let adapter =
+            match LoraAdapter::load(name, &spec.path, spec.scale, &params_arc, &blocks_spec_arc) {
+                Ok(a) => Arc::new(a),
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+        eprintln!(
+            "[mist] LoRA loaded: '{}' ({}, rank={}, modules={}, {:.2} MiB, scale={})",
+            adapter.info.name,
+            adapter.info.format,
+            adapter.info.max_rank,
+            adapter.info.num_modules,
+            adapter.info.memory_bytes as f64 / (1024.0 * 1024.0),
+            adapter.info.scale
+        );
+        if let Err(e) = lora_registry.insert(&worker_info.id, adapter) {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+    }
+    let loras_arc = Arc::new(RwLock::new(lora_registry));
+
     let model_fp = HiStatePrefixCache::compute_model_fingerprint(&model_dir);
     let mut prefix_cache = HiStatePrefixCache::with_config(
         cfg.prefix_cache_dir,
@@ -437,14 +473,18 @@ pub(super) fn run_engine_worker(
         Arc::clone(&queued_sessions),
     );
     let mut session_started = false;
+    let mut session_lora_fp: Option<[u8; 32]> = None;
     if ready_tx
         .send(Ok(EngineReady {
             info,
+            params: params_arc,
+            blocks_spec: blocks_spec_arc,
             tokenizer: Arc::clone(&tokenizer),
             vision_cfg: model.params.vision_encoder.clone(),
             active_sessions,
             queued_sessions,
             storage_telemetry,
+            loras: Arc::clone(&loras_arc),
         }))
         .is_err()
     {
@@ -563,6 +603,7 @@ pub(super) fn run_engine_worker(
                     scheduler.restore_primary_state(st);
                 }
                 session_started = false;
+                session_lora_fp = None;
                 let _ = reply.send(());
             }
             WorkerCommand::ReleaseMemory { reply } => {
@@ -607,12 +648,27 @@ pub(super) fn run_engine_worker(
                     }
                 };
                 mem_mgr.maybe_log("bench-start");
+                let bench_lora = match bench_cfg.lora_name.as_deref() {
+                    Some(name) => match loras_arc.read().ok().and_then(|r| r.get(name)) {
+                        Some(a) => Some(a),
+                        None => {
+                            scheduler.restore_primary_state(state);
+                            drop(claim);
+                            let _ = tx.send(BenchEvent::Error(format!(
+                                "LoRA adapter '{name}' is not loaded"
+                            )));
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 let res = execute_bench(
                     &model,
                     &tokenizer,
                     &worker_info,
                     &mut state,
                     &bench_cfg,
+                    bench_lora.as_deref(),
                     &mem_mgr,
                     request_id,
                     &tx,
@@ -669,6 +725,12 @@ pub(super) fn run_engine_worker(
                     }
                 };
                 mem_mgr.maybe_log("request-start");
+                let req_lora_fp = req.lora.as_ref().map(|l| l.fingerprint);
+                if session_started && req_lora_fp != session_lora_fp {
+                    state.reset();
+                    session_started = false;
+                }
+                session_lora_fp = req_lora_fp;
                 let res = execute_generate(
                     &model,
                     &store,

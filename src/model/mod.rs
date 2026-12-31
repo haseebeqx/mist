@@ -23,6 +23,7 @@ use anyhow::{Context, Result};
 
 use crate::config::{BlockSpec, FfnKind, MistralParams, MixerKind};
 use crate::kernels::sigmoid;
+use crate::lora::LoraAdapter;
 use crate::metal::MtlBuf;
 use crate::mtp::MtpHead;
 use crate::sampler::Sampler;
@@ -483,18 +484,30 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         sampler: &mut Sampler,
         prof: Option<&mut ProfileStats>,
     ) -> Result<u32> {
+        self.forward_token_and_sample_with_lora(token_id, emb_override, None, state, sampler, prof)
+    }
+
+    pub fn forward_token_and_sample_with_lora(
+        &self,
+        token_id: u32,
+        emb_override: Option<&[f32]>,
+        lora: Option<&LoraAdapter>,
+        state: &mut ModelState,
+        sampler: &mut Sampler,
+        prof: Option<&mut ProfileStats>,
+    ) -> Result<u32> {
         #[cfg(target_os = "macos")]
         {
             anyhow::ensure!(
                 state.metal.is_some(),
                 "Metal GPU state not initialized on ModelState"
             );
-            self.forward_token_metal(token_id, emb_override, state, Some(sampler), prof)?
+            self.forward_token_metal(token_id, emb_override, lora, state, Some(sampler), prof)?
                 .context("Metal forward produced no token")
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (token_id, emb_override, state, sampler, prof);
+            let _ = (token_id, emb_override, lora, state, sampler, prof);
             bail!("Direct Metal 3/4 inference requires macOS on Apple Silicon")
         }
     }
@@ -506,7 +519,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         compute_logits: bool,
         prof: Option<&mut ProfileStats>,
     ) -> Result<Option<&'s [f32]>> {
-        self.forward_token_with_emb(token_id, None, state, compute_logits, prof)
+        self.forward_token_with_lora(token_id, None, None, state, compute_logits, prof)
     }
 
     pub fn forward_token_with_emb<'s>(
@@ -517,13 +530,32 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         compute_logits: bool,
         prof: Option<&mut ProfileStats>,
     ) -> Result<Option<&'s [f32]>> {
+        self.forward_token_with_lora(token_id, emb_override, None, state, compute_logits, prof)
+    }
+
+    pub fn forward_token_with_lora<'s>(
+        &self,
+        token_id: u32,
+        emb_override: Option<&[f32]>,
+        lora: Option<&LoraAdapter>,
+        state: &'s mut ModelState,
+        compute_logits: bool,
+        prof: Option<&mut ProfileStats>,
+    ) -> Result<Option<&'s [f32]>> {
         #[cfg(target_os = "macos")]
         {
             anyhow::ensure!(
                 state.metal.is_some(),
                 "Metal GPU state not initialized on ModelState"
             );
-            self.forward_token_metal_logits(token_id, emb_override, state, compute_logits, prof)?;
+            self.forward_token_metal_logits(
+                token_id,
+                emb_override,
+                lora,
+                state,
+                compute_logits,
+                prof,
+            )?;
             if compute_logits {
                 Ok(Some(&state.scratch.logits))
             } else {
@@ -532,7 +564,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (token_id, emb_override, state, compute_logits, prof);
+            let _ = (token_id, emb_override, lora, state, compute_logits, prof);
             bail!("Direct Metal 3/4 inference requires macOS on Apple Silicon")
         }
     }
@@ -545,8 +577,9 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         return_all_logits: bool,
         out_hidden_pre_norm: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<Vec<Vec<f32>>> {
-        self.forward_batch_tokens_with_emb(
+        self.forward_batch_tokens_with_lora(
             tokens,
+            None,
             None,
             state,
             return_last_logits,
@@ -562,6 +595,28 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         state: &mut ModelState,
         return_last_logits: bool,
         return_all_logits: bool,
+        out_hidden_pre_norm: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.forward_batch_tokens_with_lora(
+            tokens,
+            emb_overrides,
+            None,
+            state,
+            return_last_logits,
+            return_all_logits,
+            out_hidden_pre_norm,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_tokens_with_lora(
+        &self,
+        tokens: &[u32],
+        emb_overrides: Option<EmbeddingOverrides<'_>>,
+        lora: Option<&LoraAdapter>,
+        state: &mut ModelState,
+        return_last_logits: bool,
+        return_all_logits: bool,
         mut out_hidden_pre_norm: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<Vec<Vec<f32>>> {
         let t_len = tokens.len();
@@ -569,7 +624,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         if t_len == 1 {
             let need = return_last_logits || return_all_logits;
             let ov = emb_overrides.and_then(|o| o.get(0));
-            self.forward_token_with_emb(tokens[0], ov, state, need, None)?;
+            self.forward_token_with_lora(tokens[0], ov, lora, state, need, None)?;
             if let Some(ref mut h_out) = out_hidden_pre_norm {
                 crate::memory::try_push_f32_slice(
                     h_out,
@@ -600,6 +655,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             self.forward_batch_tokens_metal(
                 tokens,
                 emb_overrides,
+                lora,
                 state,
                 return_last_logits,
                 return_all_logits,
@@ -610,6 +666,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         {
             let _ = (
                 emb_overrides,
+                lora,
                 state,
                 return_last_logits,
                 return_all_logits,

@@ -19,6 +19,7 @@ use mist::engine::{
     default_prefix_cache_dir, EngineConfig, EngineHandle, GenerateEvent, GenerateRequest,
     GenerateStats, PromptInput, SamplingParams,
 };
+use mist::lora::LoraSpec;
 use mist::output::OutputDelta;
 use mist::prompt::{split_prompt_with_images, RawChatMessage};
 use mist::server::{serve, ServerConfig};
@@ -106,10 +107,14 @@ struct BenchEngineArgs {
     /// RAM headroom reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`).
     #[arg(long, default_value = "auto")]
     headroom: String,
+
+    /// Optional runtime LoRA adapter (`[NAME=]PATH[@SCALE]`, PEFT safetensors or GGUF) to apply during benchmarking.
+    #[arg(long = "lora", value_name = "SPEC")]
+    lora: Option<String>,
 }
 
 impl BenchEngineArgs {
-    fn into_config(self) -> Result<EngineConfig> {
+    fn into_config(self) -> Result<(EngineConfig, Option<String>)> {
         let headroom_bytes = if self.headroom.eq_ignore_ascii_case("auto") {
             None
         } else {
@@ -118,16 +123,27 @@ impl BenchEngineArgs {
                     .with_context(|| format!("invalid --headroom '{}'", self.headroom))?,
             )
         };
-        Ok(EngineConfig {
-            model_dir: self.model,
-            mmproj_path: self.mmproj,
-            mtp_path: self.mtp_model,
-            headroom_bytes,
-            // Never read from or pollute the user's prefix cache during benchmarking.
-            prefix_cache_dir: None,
-            prefix_cache_disk: PrefixCacheDiskConfig::default(),
-            max_sessions: Some(1),
-        })
+        let mut loras = Vec::new();
+        let mut bench_lora_name = None;
+        if let Some(ref raw) = self.lora {
+            let spec = LoraSpec::parse(raw)?;
+            bench_lora_name = Some(spec.resolved_name()?);
+            loras.push(spec);
+        }
+        Ok((
+            EngineConfig {
+                model_dir: self.model,
+                mmproj_path: self.mmproj,
+                mtp_path: self.mtp_model,
+                headroom_bytes,
+                // Never read from or pollute the user's prefix cache during benchmarking.
+                prefix_cache_dir: None,
+                prefix_cache_disk: PrefixCacheDiskConfig::default(),
+                max_sessions: Some(1),
+                loras,
+            },
+            bench_lora_name,
+        ))
     }
 }
 
@@ -164,6 +180,10 @@ struct EngineArgs {
     /// Disk write policy for `HiState v3` prefix cache (`write-back` [default], `selective`, `write-through`).
     #[arg(long, value_enum)]
     prefix_cache_policy: Option<CachePolicyArg>,
+
+    /// Runtime LoRA adapter(s) to load without duplicating base weights (`[NAME=]PATH[@SCALE]`, PEFT safetensors or GGUF), repeatable.
+    #[arg(long = "lora", value_name = "SPEC")]
+    loras: Vec<String>,
 }
 
 impl EngineArgs {
@@ -196,6 +216,10 @@ impl EngineArgs {
             max_writes,
             self.prefix_cache_policy.map(Into::into),
         )?;
+        let mut loras = Vec::with_capacity(self.loras.len());
+        for raw in &self.loras {
+            loras.push(LoraSpec::parse(raw)?);
+        }
         Ok(EngineConfig {
             model_dir: self.model,
             mmproj_path: self.mmproj,
@@ -204,6 +228,7 @@ impl EngineArgs {
             prefix_cache_dir,
             prefix_cache_disk,
             max_sessions: None,
+            loras,
         })
     }
 }
@@ -409,10 +434,12 @@ async fn main() -> Result<()> {
             stats,
         } => {
             let cfg = engine.into_config()?;
+            let first_lora_name = cfg.loras.first().map(|s| s.resolved_name()).transpose()?;
             let handle = EngineHandle::spawn(cfg)?;
             if stats {
                 print_startup_banner(&handle);
             }
+            let active_lora = first_lora_name.as_deref().and_then(|n| handle.get_lora(n));
             let parts = split_prompt_with_images(&prompt, &images)?;
             let req = GenerateRequest {
                 input: PromptInput::Chat {
@@ -431,6 +458,7 @@ async fn main() -> Result<()> {
                 },
                 use_session_state: false,
                 log_vision: stats,
+                lora: active_lora,
             };
             let gen_stats = stream_to_stdout(&handle, req, hide_thinking).await?;
             println!();
@@ -504,7 +532,7 @@ async fn main() -> Result<()> {
                 None => None,
             };
 
-            let engine_cfg = engine.into_config()?;
+            let (engine_cfg, bench_lora_name) = engine.into_config()?;
             let bench_cfg = BenchConfig {
                 frontiers: frontier_list,
                 full_context,
@@ -516,6 +544,7 @@ async fn main() -> Result<()> {
                 seed,
                 reps,
                 prompt_file,
+                lora_name: bench_lora_name,
             };
 
             let handle = EngineHandle::spawn(engine_cfg)?;
@@ -649,8 +678,18 @@ async fn run_chat_repl(
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut pending_images: Vec<String> = Vec::new();
+    let loaded = handle.list_loras();
+    let mut active_lora_name: Option<String> = loaded.first().map(|l| l.name.clone());
 
-    eprintln!("[mist] interactive chat ready. Commands: /image <PATH>, /reset, /quit");
+    if let Some(ref name) = active_lora_name {
+        eprintln!(
+            "[mist] interactive chat ready (active LoRA: '{name}'). Commands: /lora <NAME|base>, /image <PATH>, /reset, /quit"
+        );
+    } else {
+        eprintln!(
+            "[mist] interactive chat ready. Commands: /lora <NAME|base>, /image <PATH>, /reset, /quit"
+        );
+    }
 
     loop {
         print!("\n> ");
@@ -672,6 +711,38 @@ async fn run_chat_repl(
             eprintln!("[mist] session reset");
             continue;
         }
+        if msg == "/lora" {
+            let names: Vec<String> = handle.list_loras().into_iter().map(|l| l.name).collect();
+            let cur = active_lora_name.as_deref().unwrap_or("base");
+            eprintln!(
+                "[mist] active LoRA: {cur} | loaded: {}",
+                if names.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    names.join(", ")
+                }
+            );
+            continue;
+        }
+        if let Some(rest) = msg.strip_prefix("/lora ") {
+            let target = rest.trim();
+            if target.eq_ignore_ascii_case("base")
+                || target.eq_ignore_ascii_case("none")
+                || target.eq_ignore_ascii_case("off")
+            {
+                active_lora_name = None;
+                handle.reset_session()?;
+                eprintln!("[mist] switched to base model (session reset)");
+            } else if handle.get_lora(target).is_some() {
+                active_lora_name = Some(target.to_string());
+                handle.reset_session()?;
+                eprintln!("[mist] switched to LoRA '{target}' (session reset)");
+            } else {
+                eprintln!("[mist] LoRA '{target}' is not loaded; pass `--lora` at startup");
+            }
+            continue;
+        }
+        let active_lora = active_lora_name.as_deref().and_then(|n| handle.get_lora(n));
         if let Some(rest) = msg.strip_prefix("/image ") {
             let rest = rest.trim();
             if rest.is_empty() {
@@ -702,6 +773,7 @@ async fn run_chat_repl(
                     },
                     use_session_state: true,
                     log_vision: stats,
+                    lora: active_lora,
                 };
                 let gen_stats = stream_to_stdout(handle, req, hide_thinking).await?;
                 println!();
@@ -736,6 +808,7 @@ async fn run_chat_repl(
             },
             use_session_state: true,
             log_vision: stats,
+            lora: active_lora,
         };
         let gen_stats = stream_to_stdout(handle, req, hide_thinking).await?;
         println!();
@@ -1097,12 +1170,34 @@ mod tests {
         .unwrap();
         match cli.command {
             Command::Bench { engine, .. } => {
+                let (cfg, lora) = engine.into_config().unwrap();
                 assert_eq!(
-                    engine.into_config().unwrap().model_dir,
+                    cfg.model_dir,
                     Some(PathBuf::from("/Volumes/SSD/NemoChonk-Nano-95B-A7B-Preview"))
                 );
+                assert!(lora.is_none());
             }
             other => panic!("expected Bench subcommand, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "mist",
+            "serve",
+            "--lora",
+            "sql=/tmp/sql-lora@0.8",
+            "--lora",
+            "/tmp/coder.gguf",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Serve { engine, .. } => {
+                let cfg = engine.into_config().unwrap();
+                assert_eq!(cfg.loras.len(), 2);
+                assert_eq!(cfg.loras[0].resolved_name().unwrap(), "sql");
+                assert!((cfg.loras[0].scale - 0.8).abs() < 1e-6);
+                assert_eq!(cfg.loras[1].resolved_name().unwrap(), "coder");
+            }
+            other => panic!("expected Serve subcommand, got {other:?}"),
         }
     }
 }

@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, watch};
 use crate::engine::{
     FinishReason, GenerateEvent, GenerateRequest, GenerateStats, PromptInput, SamplingParams,
 };
+use crate::lora::ModelResolution;
 use crate::output::{OutputDelta, ParsedCompletion, TokenLogprob};
 use crate::prompt::{RawChatMessage, RawPart};
 use crate::tokenizer::{ChatRole, ModelSettings, ToolCall};
@@ -94,6 +95,7 @@ pub(super) struct ResponsesTextConfig {
 #[derive(Debug, Deserialize)]
 pub(super) struct ResponsesRequest {
     pub(super) model: Option<String>,
+    pub(super) lora: Option<String>,
     pub(super) input: Option<serde_json::Value>,
     pub(super) instructions: Option<String>,
     pub(super) previous_response_id: Option<String>,
@@ -637,6 +639,21 @@ pub(super) async fn responses_handler(
         Vec::new()
     };
 
+    let lora = match state
+        .backend
+        .resolve_model(body.model.as_deref(), body.lora.as_deref())
+    {
+        Ok(ModelResolution::Base) => None,
+        Ok(ModelResolution::Lora(a)) => Some(a),
+        Err(e) => {
+            return Err(ApiError::not_found(
+                format!("{e:#}"),
+                Some("model"),
+                Some("model_not_found"),
+            ));
+        }
+    };
+
     let req = GenerateRequest {
         input: PromptInput::Chat {
             messages,
@@ -650,6 +667,7 @@ pub(super) async fn responses_handler(
         sampling,
         use_session_state: false,
         log_vision: false,
+        lora,
     };
 
     let mut shutdown = state.shutdown.clone();

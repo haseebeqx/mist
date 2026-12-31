@@ -318,6 +318,7 @@ impl WriteBudgetState {
 }
 
 struct RamCacheEntry {
+    scope_seed: [u8; 32],
     prefix_ids: Vec<u32>,
     snap: StateSnapshot,
     bytes: usize,
@@ -665,6 +666,21 @@ impl HiStatePrefixCache {
         &self.model_fingerprint
     }
 
+    /// Derive the effective cache scope seed for a request with optional LoRA adapter fingerprint.
+    /// Returns `self.model_fingerprint` unchanged when `adapter_fp` is `None` (100% compatible with
+    /// existing base-model cache files) and a distinct BLAKE3 seed when an adapter is active so
+    /// base and LoRA prefix states never cross-contaminate in RAM or on SSD.
+    pub fn scoped_fingerprint(&self, adapter_fp: Option<&[u8; 32]>) -> [u8; 32] {
+        let Some(afp) = adapter_fp else {
+            return self.model_fingerprint;
+        };
+        let mut buf = [0u8; 16 + 32 + 32];
+        buf[..16].copy_from_slice(b"MIST_LORA_FP_V1\0");
+        buf[16..48].copy_from_slice(&self.model_fingerprint);
+        buf[48..80].copy_from_slice(afp);
+        blake3_hash(&buf)
+    }
+
     /// Compute a stable 256-bit BLAKE3 spot fingerprint for a checkpoint (`params.json` contents,
     /// `tekken.json` length, and sorted `*.safetensors` names/lengths for Safetensors; or sorted
     /// shard names, lengths, and head/middle/tail 64 KiB samples for GGUF) to isolate different
@@ -931,6 +947,16 @@ impl HiStatePrefixCache {
         prev_key: &[u8; 32],
         state: &ModelState,
     ) -> Result<[u8; 32]> {
+        self.save_radix_page_scoped(prefix_so_far, prev_key, state, None)
+    }
+
+    pub fn save_radix_page_scoped(
+        &self,
+        prefix_so_far: &[u32],
+        prev_key: &[u8; 32],
+        state: &ModelState,
+        adapter_fp: Option<&[u8; 32]>,
+    ) -> Result<[u8; 32]> {
         let pt = Self::RADIX_PAGE_TOKENS;
         let end_tok = prefix_so_far.len();
         let start_tok = end_tok - pt;
@@ -964,7 +990,7 @@ impl HiStatePrefixCache {
         // Backfill any missing earlier KV pages from `state` so the chain is contiguous on disk.
         let mut chain_ok = true;
         if prior_missing {
-            let mut chain = self.model_fingerprint;
+            let mut chain = self.scoped_fingerprint(adapter_fp);
             for p in 0..(start_tok / pt) {
                 chain = Self::chain_page_key(&chain, &prefix_so_far[p * pt..(p + 1) * pt])?;
                 if !self.write_radix_kv_page(dir, &chain, p * pt, state)? {
@@ -1054,6 +1080,25 @@ impl HiStatePrefixCache {
         state: &ModelState,
         force_gdp: bool,
     ) -> Result<[u8; 32]> {
+        self.save_radix_chunk_range_scoped(
+            prefix_so_far,
+            prev_pos,
+            prev_key,
+            state,
+            force_gdp,
+            None,
+        )
+    }
+
+    pub fn save_radix_chunk_range_scoped(
+        &self,
+        prefix_so_far: &[u32],
+        prev_pos: usize,
+        prev_key: &[u8; 32],
+        state: &ModelState,
+        force_gdp: bool,
+        adapter_fp: Option<&[u8; 32]>,
+    ) -> Result<[u8; 32]> {
         let pt = Self::RADIX_PAGE_TOKENS;
         let end_tok = prefix_so_far.len();
         debug_assert!(end_tok.is_multiple_of(pt) && prev_pos.is_multiple_of(pt));
@@ -1112,7 +1157,7 @@ impl HiStatePrefixCache {
                 .exists();
         let mut chain_ok = true;
         if prior_missing {
-            let mut chain = self.model_fingerprint;
+            let mut chain = self.scoped_fingerprint(adapter_fp);
             for p in 0..(prev_pos / pt) {
                 chain = Self::chain_page_key(&chain, &prefix_so_far[p * pt..(p + 1) * pt])?;
                 if !self.write_radix_kv_page(dir, &chain, p * pt, state)? {
@@ -1218,10 +1263,11 @@ impl HiStatePrefixCache {
     fn try_restore_exact_disk(
         &self,
         dir: &Path,
+        seed: &[u8; 32],
         prefix: &[u32],
         state: &mut ModelState,
     ) -> Result<bool> {
-        let b3 = Self::hash_tokens_with_seed(&self.model_fingerprint, prefix);
+        let b3 = Self::hash_tokens_with_seed(seed, prefix);
         let b3_path = dir.join(format!("histate_b3_{}_{}.bin", hex16(&b3), prefix.len()));
         if let Ok(file) = File::open(&b3_path) {
             if let Ok(mmap) = unsafe { Mmap::map(&file) } {
@@ -1240,8 +1286,8 @@ impl HiStatePrefixCache {
                 }
             }
         }
-        // Only fall back to un-fingerprinted legacy snapshot filenames when no model fingerprint is set.
-        if self.model_fingerprint == [0u8; 32] {
+        // Only fall back to un-fingerprinted legacy snapshot filenames when no model/adapter seed is set.
+        if *seed == [0u8; 32] {
             let leg_h = Self::legacy_hash_tokens(prefix);
             let leg_path = dir.join(format!("histate_{:016x}_{}.bin", leg_h, prefix.len()));
             if let Ok(file) = File::open(&leg_path) {
@@ -1271,12 +1317,13 @@ impl HiStatePrefixCache {
     fn find_radix_page_keys(
         &self,
         dir: &Path,
+        seed: &[u8; 32],
         prompt_ids: &[u32],
         max_pages: usize,
     ) -> Result<Vec<[u8; 32]>> {
         let pt = Self::RADIX_PAGE_TOKENS;
         let mut matched_keys = memory::try_vec_with_capacity(max_pages, "radix matched keys")?;
-        let mut prev_key = self.model_fingerprint;
+        let mut prev_key = *seed;
         let mut best_valid_len = 0usize;
         for p in 0..max_pages {
             let page_toks = &prompt_ids[p * pt..(p + 1) * pt];
@@ -1300,17 +1347,31 @@ impl HiStatePrefixCache {
     /// Find the longest cached exact OR partial-page radix prefix strictly shorter than
     /// `prompt_ids` and hydrate it directly into `state` (zero-copy `mmap` hydration on SSD!).
     pub fn try_restore_longest(&self, prompt_ids: &[u32], state: &mut ModelState) -> Result<usize> {
+        self.try_restore_longest_scoped(prompt_ids, state, None)
+    }
+
+    /// Adapter-scoped variant of [`Self::try_restore_longest`]: isolates base and LoRA prefix
+    /// caches in both RAM and SSD.
+    pub fn try_restore_longest_scoped(
+        &self,
+        prompt_ids: &[u32],
+        state: &mut ModelState,
+        adapter_fp: Option<&[u8; 32]>,
+    ) -> Result<usize> {
         if prompt_ids.len() < 2 {
             return Ok(0);
         }
+        let seed = self.scoped_fingerprint(adapter_fp);
         let prefix = &prompt_ids[..prompt_ids.len() - 1];
 
-        // 1. Scan in-RAM exact prefixes first, but do not return early if disk may hold a
-        //    longer exact snapshot or longer BLAKE3-chained radix page prefix.
+        // 1. Scan in-RAM exact prefixes matching this `(model, adapter)` seed first.
         let mut best_ram_len = 0usize;
         let mut best_ram_key: Option<[u8; 32]> = None;
         if let Ok(g) = self.ram.lock() {
             for (key, entry) in g.ram.iter() {
+                if entry.scope_seed != seed {
+                    continue;
+                }
                 let l = entry.prefix_ids.len();
                 if l > best_ram_len
                     && l < prompt_ids.len()
@@ -1335,7 +1396,9 @@ impl HiStatePrefixCache {
         let mut tried_radix = false;
         if let Some(ref dir) = self.disk_dir {
             // 2. Check exact full-prefix SSD snapshot (`MISTHS02`) via mmap!
-            if prefix.len() > best_ram_len && self.try_restore_exact_disk(dir, prefix, state)? {
+            if prefix.len() > best_ram_len
+                && self.try_restore_exact_disk(dir, &seed, prefix, state)?
+            {
                 return Ok(prefix.len());
             }
 
@@ -1344,7 +1407,7 @@ impl HiStatePrefixCache {
             let max_pages = prefix.len() / pt;
             if max_pages * pt > best_ram_len {
                 tried_radix = true;
-                let matched_keys = self.find_radix_page_keys(dir, prompt_ids, max_pages)?;
+                let matched_keys = self.find_radix_page_keys(dir, &seed, prompt_ids, max_pages)?;
                 let radix_len = matched_keys.len() * pt;
                 if radix_len > best_ram_len {
                     match self.hydrate_radix_pages(dir, &matched_keys, state) {
@@ -1371,7 +1434,8 @@ impl HiStatePrefixCache {
                     let pt = Self::RADIX_PAGE_TOKENS;
                     let max_pages = prefix.len() / pt;
                     if max_pages > 0 {
-                        let matched_keys = self.find_radix_page_keys(dir, prompt_ids, max_pages)?;
+                        let matched_keys =
+                            self.find_radix_page_keys(dir, &seed, prompt_ids, max_pages)?;
                         if !matched_keys.is_empty() {
                             let radix_len = matched_keys.len() * pt;
                             match self.hydrate_radix_pages(dir, &matched_keys, state) {
@@ -1431,6 +1495,7 @@ impl HiStatePrefixCache {
             g.ram_bytes = g.ram_bytes.saturating_sub(entry.bytes);
             entry
         };
+        let scope_seed = taken.scope_seed;
         let len = taken.prefix_ids.len();
         let bytes = taken.bytes;
         let next_hits = taken.hits.saturating_add(1);
@@ -1457,7 +1522,9 @@ impl HiStatePrefixCache {
             }
             Err(e) => return Err(e),
         }
-        if let Err(e) = self.insert_ram_bounded_with_meta(*key, ids, snap, next_hits, persisted) {
+        if let Err(e) =
+            self.insert_ram_bounded_with_meta(*key, scope_seed, ids, snap, next_hits, persisted)
+        {
             if memory::is_allocation_error(&e) {
                 return Ok(true);
             }
@@ -1656,6 +1723,15 @@ impl HiStatePrefixCache {
     }
 
     pub fn save_prefix(&mut self, prefix_ids: &[u32], state: &mut ModelState) -> Result<()> {
+        self.save_prefix_scoped(prefix_ids, state, None)
+    }
+
+    pub fn save_prefix_scoped(
+        &mut self,
+        prefix_ids: &[u32],
+        state: &mut ModelState,
+        adapter_fp: Option<&[u8; 32]>,
+    ) -> Result<()> {
         if prefix_ids.is_empty() {
             return Ok(());
         }
@@ -1668,7 +1744,8 @@ impl HiStatePrefixCache {
         if max_ram_bytes == 0 || est_entry > max_ram_bytes {
             return Ok(());
         }
-        let key = Self::hash_tokens_with_seed(&self.model_fingerprint, prefix_ids);
+        let seed = self.scoped_fingerprint(adapter_fp);
+        let key = Self::hash_tokens_with_seed(&seed, prefix_ids);
         let snap = match state.snapshot() {
             Ok(s) => s,
             Err(e) if memory::is_allocation_error(&e) => return Ok(()),
@@ -1696,7 +1773,7 @@ impl HiStatePrefixCache {
         let mut ids = memory::try_vec_with_capacity(prefix_ids.len(), "prefix ids")?;
         ids.extend_from_slice(prefix_ids);
         drop(_snap_guard);
-        match self.insert_ram_bounded_with_meta(key, ids, snap, 0, persisted) {
+        match self.insert_ram_bounded_with_meta(key, seed, ids, snap, 0, persisted) {
             Ok(()) => Ok(()),
             Err(e) if memory::is_allocation_error(&e) => Ok(()),
             Err(e) => Err(e),
@@ -1710,12 +1787,13 @@ impl HiStatePrefixCache {
         prefix_ids: Vec<u32>,
         snap: StateSnapshot,
     ) -> Result<()> {
-        self.insert_ram_bounded_with_meta(key, prefix_ids, snap, 0, false)
+        self.insert_ram_bounded_with_meta(key, self.model_fingerprint, prefix_ids, snap, 0, false)
     }
 
     fn insert_ram_bounded_with_meta(
         &self,
         key: [u8; 32],
+        scope_seed: [u8; 32],
         prefix_ids: Vec<u32>,
         snap: StateSnapshot,
         hits: u64,
@@ -1801,6 +1879,7 @@ impl HiStatePrefixCache {
             g.ram.insert(
                 key,
                 RamCacheEntry {
+                    scope_seed,
                     prefix_ids,
                     snap,
                     bytes: entry_bytes,

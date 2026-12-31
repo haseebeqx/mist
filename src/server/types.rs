@@ -56,6 +56,16 @@ impl ApiError {
         }
     }
 
+    pub(super) fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: msg.into(),
+            err_type: "invalid_request_error",
+            param: None,
+            code: Some("lora_already_loaded"),
+        }
+    }
+
     pub(super) fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -554,6 +564,7 @@ pub(super) struct ResponseFormat {
 #[derive(Debug, Deserialize)]
 pub(super) struct ChatCompletionRequest {
     pub(super) model: Option<String>,
+    pub(super) lora: Option<String>,
     pub(super) messages: serde_json::Value,
     pub(super) tools: Option<serde_json::Value>,
     pub(super) tool_choice: Option<serde_json::Value>,
@@ -580,6 +591,7 @@ pub(super) struct ChatCompletionRequest {
 #[derive(Debug, Deserialize)]
 pub(super) struct CompletionRequest {
     pub(super) model: Option<String>,
+    pub(super) lora: Option<String>,
     pub(super) prompt: String,
     pub(super) suffix: Option<String>,
     pub(super) max_tokens: Option<usize>,
@@ -596,6 +608,21 @@ pub(super) struct CompletionRequest {
     #[serde(default)]
     pub(super) stream: bool,
     pub(super) stream_options: Option<StreamOptions>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct LoadLoraRequest {
+    #[serde(alias = "name")]
+    pub(super) lora_name: Option<String>,
+    #[serde(alias = "path")]
+    pub(super) lora_path: String,
+    pub(super) scale: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct UnloadLoraRequest {
+    #[serde(alias = "name")]
+    pub(super) lora_name: String,
 }
 
 #[derive(Debug, Serialize)]

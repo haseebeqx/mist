@@ -24,8 +24,8 @@ mod store;
 #[cfg(target_os = "macos")]
 pub use expert::FullLayerGpuSnapshot;
 pub use expert::{ExpertBlob, ExpertStore, ExpertStoreStats, ExpertWeights};
-pub(crate) use gguf::feed_shard_spot_samples;
 pub use gguf::{discover_gguf_shards, is_gguf_path, GgufExpertSlice, GgufStore};
+pub(crate) use gguf::{feed_shard_spot_samples, GgufValue, RawGgufFile};
 pub use matrix::{Bf16Backing, Bf16Matrix, Bf16MatrixView, EmbeddingTable, Mxfp4Matrix};
 pub use memory::{
     detect_auto_headroom_bytes, detect_total_ram_bytes, detect_volume_space, enable_nocache,

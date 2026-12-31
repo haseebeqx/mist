@@ -7,6 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use tokio::sync::mpsc;
 
+use crate::lora::LoraAdapter;
 use crate::memory::{self, ClaimClass, MemoryManager};
 use crate::model::{EmbeddingOverrides, NemoChonkModel, VerifyOutput};
 use crate::output::TokenOutputParser;
@@ -134,6 +135,7 @@ pub(super) fn flush_mtp_prefill_hidden<E: ExpertStore>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_save_radix_boundary(
     prefix_cache: &HiStatePrefixCache,
     prompt_ids: &[u32],
@@ -142,15 +144,17 @@ pub(super) fn maybe_save_radix_boundary(
     state: &ModelState,
     pt: usize,
     force_gdp: bool,
+    adapter_fp: Option<&[u8; 32]>,
 ) {
     let aligned_end = (state.pos / pt) * pt;
     if aligned_end > *radix_saved_pos && aligned_end < prompt_ids.len() {
-        match prefix_cache.save_radix_chunk_range(
+        match prefix_cache.save_radix_chunk_range_scoped(
             &prompt_ids[..aligned_end],
             *radix_saved_pos,
             radix_prev_key,
             state,
             force_gdp,
+            adapter_fp,
         ) {
             Ok(new_key) => {
                 *radix_prev_key = new_key;
@@ -296,6 +300,7 @@ pub(super) fn execute_generate<E: ExpertStore>(
         prefix_cache,
         &formatted,
         &img_table,
+        req.lora.as_deref(),
         &req.sampling,
         req.use_session_state,
         mem_mgr,
@@ -313,6 +318,7 @@ fn run_prefill<'a, E: ExpertStore>(
     prefix_cache: &mut HiStatePrefixCache,
     prompt: &FormattedPrompt,
     img_emb_table: &[f32],
+    lora: Option<&LoraAdapter>,
     sampling: &SamplingParams,
     mem_mgr: &Arc<MemoryManager>,
     request_id: u64,
@@ -351,11 +357,13 @@ fn run_prefill<'a, E: ExpertStore>(
 
     model.expert_store.reset_stats();
 
+    let adapter_fp = lora.map(|l| &l.fingerprint);
+    let scope_seed = prefix_cache.scoped_fingerprint(adapter_fp);
     // --- Prefill with HiState v3 BLAKE3 Paged Radix Prefix Cache ---
     let t_prefill = Instant::now();
     let had_prior_state = state.pos > 0;
     let skipped = if use_prefix_cache && state.pos == 0 {
-        prefix_cache.try_restore_longest(prompt_ids, state)?
+        prefix_cache.try_restore_longest_scoped(prompt_ids, state, adapter_fp)?
     } else {
         0
     };
@@ -428,9 +436,9 @@ fn run_prefill<'a, E: ExpertStore>(
         let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
         let mut radix_saved_pos = (skipped / pt) * pt;
         let mut radix_prev_key = if use_prefix_cache && !had_prior_state {
-            compute_radix_prev_key(prefix_cache.model_fingerprint(), prompt_ids, skipped, pt)?
+            compute_radix_prev_key(&scope_seed, prompt_ids, skipped, pt)?
         } else {
-            *prefix_cache.model_fingerprint()
+            scope_seed
         };
 
         if rem_prefix.len() >= 4 {
@@ -467,9 +475,10 @@ fn run_prefill<'a, E: ExpertStore>(
                 let chunk = &rem_prefix[chunk_offset..chunk_offset + take];
                 let chunk_end = chunk_start + take;
                 let chunk_emb = emb_overrides.map(|o| o.slice(chunk_start, chunk_end));
-                match model.forward_batch_tokens_with_emb(
+                match model.forward_batch_tokens_with_lora(
                     chunk,
                     chunk_emb,
+                    lora,
                     state,
                     false,
                     false,
@@ -531,6 +540,7 @@ fn run_prefill<'a, E: ExpertStore>(
                         state,
                         pt,
                         is_last_radix_boundary,
+                        adapter_fp,
                     );
                 }
             }
@@ -550,7 +560,7 @@ fn run_prefill<'a, E: ExpertStore>(
                 }
                 let abs_pos = skipped + offset;
                 let ov = emb_overrides.and_then(|o| o.get(abs_pos));
-                model.forward_token_with_emb(tok, ov, state, false, None)?;
+                model.forward_token_with_lora(tok, ov, lora, state, false, None)?;
                 if want_mtp_prefill {
                     memory::try_push_f32_slice(
                         &mut prefill_hidden,
@@ -581,6 +591,7 @@ fn run_prefill<'a, E: ExpertStore>(
                         state,
                         pt,
                         true,
+                        adapter_fp,
                     );
                 }
             }
@@ -628,7 +639,9 @@ fn run_prefill<'a, E: ExpertStore>(
         && state.pos == prompt_ids.len() - 1
         && skipped < prompt_ids.len() - 1
     {
-        if let Err(e) = prefix_cache.save_prefix(&prompt_ids[..prompt_ids.len() - 1], state) {
+        if let Err(e) =
+            prefix_cache.save_prefix_scoped(&prompt_ids[..prompt_ids.len() - 1], state, adapter_fp)
+        {
             // Prefix caching is an optional accelerator; never fail an otherwise healthy
             // request because disk/RAM caching was skipped under memory pressure.
             if std::env::var_os("MIST_MEM_LOG").is_some() {
@@ -638,8 +651,14 @@ fn run_prefill<'a, E: ExpertStore>(
     }
 
     let last_ov = emb_overrides.and_then(|o| o.get(last_prompt_idx));
-    let next_token =
-        model.forward_token_and_sample_with_emb(last_prompt_tok, last_ov, state, sampler, None)?;
+    let next_token = model.forward_token_and_sample_with_lora(
+        last_prompt_tok,
+        last_ov,
+        lora,
+        state,
+        sampler,
+        None,
+    )?;
     let next_logprob = sampler.take_last_logprob();
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
     let prefill_eval_secs = t_prefill_eval.elapsed().as_secs_f64();
@@ -718,6 +737,7 @@ pub(super) struct DecodeCoreOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_decode_core<'a, E: ExpertStore, FEmit, FCancel>(
     model: &NemoChonkModel<'a, E>,
+    lora: Option<&LoraAdapter>,
     state: &mut ModelState,
     sampler: &mut Sampler,
     mut next_token: u32,
@@ -765,7 +785,7 @@ where
                 } else {
                     None
                 };
-                model.forward_token(TOK_EOS, state, false, None)?;
+                model.forward_token_with_lora(TOK_EOS, None, lora, state, false, None)?;
                 if let (Some(ref mtp), Some(h_prev)) = (&model.mtp, h_prev_for_mtp) {
                     mtp.prefill_batch_kv(
                         &model.params,
@@ -860,8 +880,9 @@ where
                         verify_batch.push(next_token);
                         verify_batch.extend_from_slice(&drafts);
                         verify_h.clear();
-                        let verify_out = model.verify_draft_batch(
+                        let verify_out = model.verify_draft_batch_with_lora(
                             &verify_batch,
+                            lora,
                             state,
                             sampler.can_use_fast_greedy_argmax(),
                             &mut verify_h,
@@ -1040,7 +1061,14 @@ where
         };
         let t_s1 = Instant::now();
         let emitted_tok = next_token;
-        next_token = model.forward_token_and_sample(emitted_tok, state, sampler, None)?;
+        next_token = model.forward_token_and_sample_with_lora(
+            emitted_tok,
+            None,
+            lora,
+            state,
+            sampler,
+            None,
+        )?;
         next_logprob = sampler.take_last_logprob();
         let s1_ms = t_s1.elapsed().as_secs_f32() * 1000.0;
         depth_obs[0] += 1;
@@ -1084,6 +1112,7 @@ where
 fn run_decode<'a, E: ExpertStore>(
     model: &NemoChonkModel<'a, E>,
     tokenizer: &TekkenTokenizer,
+    lora: Option<&LoraAdapter>,
     state: &mut ModelState,
     sampler: &mut Sampler,
     prompt_ids: &[u32],
@@ -1100,6 +1129,7 @@ fn run_decode<'a, E: ExpertStore>(
     let mut parser = TokenOutputParser::new(sampling.stop.clone());
     let outcome = run_decode_core(
         model,
+        lora,
         state,
         sampler,
         next_token,
@@ -1138,7 +1168,7 @@ fn run_decode<'a, E: ExpertStore>(
         } else {
             None
         };
-        model.forward_token(TOK_EOS, state, false, None)?;
+        model.forward_token_with_lora(TOK_EOS, None, lora, state, false, None)?;
         if let (Some(ref mtp), Some(h_prev)) = (&model.mtp, h_before_eos) {
             mtp.prefill_batch_kv(
                 &model.params,
@@ -1232,6 +1262,7 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
     prefix_cache: &mut HiStatePrefixCache,
     prompt: &FormattedPrompt,
     img_emb_table: &[f32],
+    lora: Option<&LoraAdapter>,
     sampling: &SamplingParams,
     keep_session_eos: bool,
     mem_mgr: &Arc<MemoryManager>,
@@ -1247,6 +1278,7 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
         prefix_cache,
         prompt,
         img_emb_table,
+        lora,
         sampling,
         mem_mgr,
         request_id,
@@ -1258,6 +1290,7 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
         PrefillOutcome::Ready(p) => run_decode(
             model,
             tokenizer,
+            lora,
             state,
             sampler,
             &prompt.token_ids,
