@@ -5,7 +5,7 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-31
 
 ### Added
 - **Token-level constrained decoding (`llguidance`) for JSON Schema & strict tool calls:** Added pure-Rust `llguidance` (`v1.11.0`) grammar enforcement in `src/constrained/` layered on top of Mistral 5's `[MODEL_SETTINGS]` prompt conditioning across `/v1/chat/completions` (`response_format`), `/v1/responses` (`text.format`), and `/v1/messages` (`output_config.format`), plus Mistral 5 native tool-call grammars (`[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...}` with per-tool JSON Schema arguments and `parallel_tool_calls` / `disable_parallel_tool_use` support). Features lazy Tekken v15 `TokTrie` initialization (zero startup cost when unused), full BPE valid-token masking (`tokenize_is_canonical = false`) so the model's exact logits select among all grammar-valid tokenizations, optional `[THINK]...[/THINK]` reasoning before JSON or tool calls, zero-overhead FlashSampling during unconstrained prose in `tool_choice: auto` until `[TOOL_CALLS]` is emitted, upfront `400 Bad Request` validation for invalid `response_format` and `strict: true` tool schemas (with graceful per-tool object fallback for quirky non-strict tool schemas), bounded `ParserLimits` for Apple Silicon unified memory, and speculative draft rollback keeping single-session decode, MTP-3 verification (`L-Exact` / `L-Dist`), and multi-session batching bit-exact.

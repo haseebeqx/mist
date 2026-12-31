@@ -48,11 +48,12 @@ Other entry points:
 - **Runs where quantized stacks don't.** Nano-95B needs 32 GiB minimum (with NVMe KV tiering for 1M context) and 64 GiB is recommended. Flash-422B can run on a 64 GiB Mac by streaming experts directly from NVMe in 4-pread shards; expect 2.3–3.3 tok/s there, which is fine for batch or feasibility work but not an everyday interactive setup.
 - **A complete local server in one ~5.3 MiB binary.** OpenAI Chat/Completions and Anthropic Messages APIs, SSE streaming, tools, extended thinking, JSON Schema, FIM, multimodal vision, a BLAKE3 paged prefix cache, and concurrent sessions. No Python or other runtime dependencies.
 
-## What's new in v0.4.2
+## What's new in v0.5.0
 
-- **GGUF vision and MTP-3 sidecars:** automatically discovers and loads adjacent Pixtral `mmproj-*.gguf` vision towers and NemoChonk `mtp-*.gguf` / `mtp/*.gguf` MTP-3 draft layers (flat or Unsloth quant-subdirectory layouts, preferring higher-precision `BF16` sidecars), or override explicitly with `--mmproj <PATH>` and `--mtp-model <PATH>`.
-- **Clear missing-weight warnings:** prints bold red startup warnings with download hints whenever GGUF vision or MTP weights are unavailable.
-- **Built on v0.4.1:** 4D-padded GGUF tensor support, the streamlined Metal-only engine, MXFP4-expert GGUF loading, Hugging Face handle resolution, and SSD endurance protection. See [CHANGELOG.md](CHANGELOG.md) for the full list.
+- **Token-level constrained decoding (`llguidance`):** pure-Rust grammar enforcement layered on top of Mistral 5's `[MODEL_SETTINGS]` for `response_format`, `text.format`, `output_config.format`, and native Mistral 5 tool-call schemas (`[TOOL_CALLS]`/`[ARGS]`), with lazy Tekken `TokTrie` init, zero overhead during unconstrained prose, and bit-exact MTP-3 speculative rollback.
+- **Runtime LoRA & multi-LoRA adapters:** load PEFT/Mistral `safetensors` or GGUF LoRA adapters on top of shared immutable base checkpoints via `--lora [NAME=]PATH[@SCALE]` or hot-load/unload over HTTP (`/v1/loras`, `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`), with bit-exact heterogeneous multi-LoRA continuous batching and adapter-scoped `HiState v3` prefix caching.
+- **Coding-agent API completeness:** OpenAI Responses API (`POST /v1/responses`, `GET /v1/responses/{id}`), deterministic `tool_choice` enforcement, exact `f64`-accumulated `logprobs`/`top_logprobs`, repetition/presence/frequency penalties, `GET /v1/models/{id}`, `POST /v1/memory/release`, and drop-in `--model-alias` routing.
+- **Encrypted SSD caching & server hardening:** optional `XChaCha20-Poly1305` AEAD encryption for `HiState v3` SSD cache (`--prefix-cache-encrypt` / `--prefix-cache-key`, including ephemeral OS-CSPRNG and macOS Keychain keys) and per-file `ChaCha20` Tier-2 NVMe KV spill encryption, plus `--api-key` auth, active `--cors-origin` enforcement, and loopback-by-default `--allowed-host` DNS-rebinding protection. See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
 **Got a Mac with the checkpoint?** Run `mist bench --format markdown --reps 3` and share the output through the [benchmark issue template](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md). M5 and 96 GB+ results are especially welcome.
 
@@ -110,7 +111,7 @@ By default, `install.sh`:
 
 ```bash
 # Install a specific release tag
-MIST_VERSION=v0.4.2 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
+MIST_VERSION=v0.5.0 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
 
 # Install into a custom directory (e.g. /usr/local/bin)
 MIST_INSTALL_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
@@ -422,7 +423,7 @@ On 64 GiB Macs, MTP-3 is disabled automatically to maximize expert cache (overri
 
 ## Performance on Apple M1 Max (64 GiB)
 
-All measurements below were recorded with the production `mist 0.2.0` release binary (`5.3 MiB`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP enabled). These remain the reference M1 Max figures for v0.4.2; there are no public `mist` benchmarks above 64 GiB or on M5 yet.
+All measurements below were recorded with the production `mist 0.2.0` release binary (`5.3 MiB`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP enabled). These remain the reference M1 Max figures for v0.5.0; there are no public `mist` benchmarks above 64 GiB or on M5 yet.
 
 ### Like-for-like comparisons & weight classes
 
@@ -584,7 +585,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 ## Development & Releases
 
 ```bash
-# Run the full unit and integration test suite (101 tests)
+# Run the full unit and integration test suite (146 tests)
 cargo test --release
 
 # Lint with zero warnings allowed
@@ -594,7 +595,7 @@ cargo clippy --release --all-targets -- -D warnings
 sh -n install.sh
 ```
 
-Tagging a release (for example `git tag v0.4.2 && git push origin v0.4.2`) triggers `.github/workflows/release.yml` on an Apple Silicon runner. The workflow runs all tests, compiles `aarch64-apple-darwin` (targeting macOS 13+ with weak-linked macOS 15/26 Metal APIs), packages `mist-<tag>-aarch64-apple-darwin.tar.gz` plus its `.sha256`, and publishes a GitHub Release that `install.sh` picks up automatically. See [CHANGELOG.md](CHANGELOG.md) for release history.
+Tagging a release (for example `git tag v0.5.0 && git push origin v0.5.0`) triggers `.github/workflows/release.yml` on an Apple Silicon runner. The workflow runs all tests, compiles `aarch64-apple-darwin` (targeting macOS 13+ with weak-linked macOS 15/26 Metal APIs), packages `mist-<tag>-aarch64-apple-darwin.tar.gz` plus its `.sha256`, and publishes a GitHub Release that `install.sh` picks up automatically. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 
