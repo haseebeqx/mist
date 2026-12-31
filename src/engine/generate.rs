@@ -11,9 +11,9 @@ use crate::memory::{self, ClaimClass, MemoryManager};
 use crate::model::{EmbeddingOverrides, NemoChonkModel, VerifyOutput};
 use crate::output::TokenOutputParser;
 use crate::prompt::{build_chat_prompt, build_completion_prompt, encode_user_parts};
-use crate::sampler::{Sampler, SamplerConfig};
+use crate::sampler::{RawTokenLogprob, Sampler, SamplerConfig, ToolChoice};
 use crate::state::{HiStatePrefixCache, ModelState};
-use crate::tokenizer::{ChatMessage, FormattedPrompt, TekkenTokenizer, TOK_EOS};
+use crate::tokenizer::{ChatMessage, FormattedPrompt, ReasoningEffort, TekkenTokenizer, TOK_EOS};
 use crate::weights::{ExpertStore, WeightSource};
 
 use super::{
@@ -25,6 +25,7 @@ use super::{
 struct PrefillReady {
     skipped: usize,
     next_token: u32,
+    next_logprob: Option<RawTokenLogprob>,
     prefill_secs: f64,
     prefill_eval_secs: f64,
 }
@@ -172,6 +173,50 @@ pub(super) fn maybe_save_radix_boundary(
     }
 }
 
+/// Build a configured `Sampler` with identical penalties, logprobs, and `tool_choice` state
+/// across single-session (`generate.rs`) and concurrent batched (`scheduler.rs`) execution paths.
+pub(super) fn build_sampler_for_request(
+    req: &GenerateRequest,
+    tokenizer: &TekkenTokenizer,
+    prompt_ids: &[u32],
+) -> Sampler {
+    let seed = req.sampling.seed.unwrap_or_else(|| {
+        if req.sampling.temperature <= 0.0 {
+            42
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(42)
+        }
+    });
+    let mut sampler = Sampler::new(SamplerConfig {
+        temperature: req.sampling.temperature,
+        top_p: req.sampling.top_p,
+        min_p: req.sampling.min_p,
+        top_k: req.sampling.top_k,
+        seed,
+        presence_penalty: req.sampling.presence_penalty,
+        frequency_penalty: req.sampling.frequency_penalty,
+        repetition_penalty: req.sampling.repetition_penalty,
+        logprobs: req.sampling.logprobs,
+        top_logprobs: req.sampling.top_logprobs,
+    });
+    let allow_thinking = match &req.input {
+        PromptInput::Chat { settings, .. } | PromptInput::InteractiveTurn { settings, .. } => {
+            settings.reasoning_effort != ReasoningEffort::None
+        }
+        PromptInput::Completion { .. } => false,
+    };
+    let name_tokens = match &req.sampling.tool_choice {
+        ToolChoice::Named(name) => tokenizer.encode_ordinary(name),
+        _ => Vec::new(),
+    };
+    sampler.set_tool_choice(&req.sampling.tool_choice, allow_thinking, &name_tokens);
+    sampler.seed_prompt_tokens(prompt_ids);
+    sampler
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_generate<E: ExpertStore>(
     model: &NemoChonkModel<'_, E>,
@@ -241,23 +286,7 @@ pub(super) fn execute_generate<E: ExpertStore>(
         }
     };
 
-    let seed = req.sampling.seed.unwrap_or_else(|| {
-        if req.sampling.temperature <= 0.0 {
-            42
-        } else {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(42)
-        }
-    });
-    let mut sampler = Sampler::new(SamplerConfig {
-        temperature: req.sampling.temperature,
-        top_p: req.sampling.top_p,
-        min_p: req.sampling.min_p,
-        top_k: req.sampling.top_k,
-        seed,
-    });
+    let mut sampler = build_sampler_for_request(req, tokenizer, &formatted.token_ids);
 
     run_prefill_and_decode(
         model,
@@ -611,11 +640,13 @@ fn run_prefill<'a, E: ExpertStore>(
     let last_ov = emb_overrides.and_then(|o| o.get(last_prompt_idx));
     let next_token =
         model.forward_token_and_sample_with_emb(last_prompt_tok, last_ov, state, sampler, None)?;
+    let next_logprob = sampler.take_last_logprob();
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
     let prefill_eval_secs = t_prefill_eval.elapsed().as_secs_f64();
     Ok(PrefillOutcome::Ready(PrefillReady {
         skipped,
         next_token,
+        next_logprob,
         prefill_secs,
         prefill_eval_secs,
     }))
@@ -690,6 +721,7 @@ pub(super) fn run_decode_core<'a, E: ExpertStore, FEmit, FCancel>(
     state: &mut ModelState,
     sampler: &mut Sampler,
     mut next_token: u32,
+    mut next_logprob: Option<RawTokenLogprob>,
     max_tokens: usize,
     keep_session_eos: bool,
     ignore_eos: bool,
@@ -697,7 +729,7 @@ pub(super) fn run_decode_core<'a, E: ExpertStore, FEmit, FCancel>(
     is_cancelled_fn: FCancel,
 ) -> Result<DecodeCoreOutcome>
 where
-    FEmit: FnMut(u32) -> (bool, bool), // returns (still_connected, stop_hit)
+    FEmit: FnMut(u32, Option<RawTokenLogprob>) -> (bool, bool), // returns (still_connected, stop_hit)
     FCancel: Fn() -> bool,
 {
     let t_decode = Instant::now();
@@ -748,7 +780,7 @@ where
         }
 
         generated += 1;
-        let (ok, stop_hit) = on_token(next_token);
+        let (ok, stop_hit) = on_token(next_token, next_logprob.take());
         if !ok {
             cancelled = true;
             break;
@@ -756,222 +788,242 @@ where
         if stop_hit || generated >= max_tokens {
             break;
         }
+        sampler.record_generated_token(next_token);
 
         let mut mtp_kv_already_synced = false;
-        if let Some(ref mtp) = model.mtp {
-            let remaining = max_tokens - generated;
-            let req_depth = if !seen_depth[0] {
-                0
-            } else {
-                MAX_MTP_DEPTH.min(remaining)
-            };
-
-            if req_depth >= 1 {
-                let base_pos = state.pos;
-                let base_dsa_lens = state.dsa_lens();
-                let base_mtp_len = state.mtp_dsa_len();
-
-                let cal = [
-                    (ema_obs_acc[0] / ema_pred_conf[0].max(0.1)).clamp(0.55, 1.15),
-                    (ema_obs_acc[1] / ema_pred_conf[1].max(0.1)).clamp(0.50, 1.15),
-                    (ema_obs_acc[2] / ema_pred_conf[2].max(0.1)).clamp(0.45, 1.15),
-                ];
-                let gate = crate::mtp::ConfidenceGate {
-                    ema_verify_ms,
-                    ema_draft_ms,
-                    cal,
-                    force_probe_depth: if steps_since_k1 >= 10 { Some(1) } else { None },
+        if sampler.mtp_allowed() {
+            if let Some(ref mtp) = model.mtp {
+                let remaining = max_tokens - generated;
+                let req_depth = if !seen_depth[0] {
+                    0
+                } else {
+                    MAX_MTP_DEPTH.min(remaining)
                 };
 
-                let t_dr = Instant::now();
-                let h_init = memory::try_clone_slice(
-                    &state.scratch.last_hidden_pre_norm,
-                    "MTP draft hidden snapshot",
-                )?;
-                let (proposals, drafts_run) = mtp.draft_chain(
-                    &model.params,
-                    &h_init,
-                    next_token,
-                    req_depth,
-                    Some(&gate),
-                    &model.tok_embeddings,
-                    &model.output,
-                    state,
-                    sampler,
-                )?;
-                if drafts_run > 0 {
-                    let ms_per_d = t_dr.elapsed().as_secs_f32() * 1000.0 / drafts_run as f32;
-                    ema_draft_ms = 0.85 * ema_draft_ms + 0.15 * ms_per_d;
-                }
-                if is_cancelled_fn() {
-                    cancelled = true;
-                    break;
-                }
+                if req_depth >= 1 {
+                    let base_pos = state.pos;
+                    let base_dsa_lens = state.dsa_lens();
+                    let base_mtp_len = state.mtp_dsa_len();
 
-                let draft_k = proposals.len();
-                if draft_k == 0 {
-                    steps_since_k1 += 1;
-                    mtp_kv_already_synced = true;
-                } else {
-                    steps_since_k1 = 0;
-                    let mut drafts =
-                        memory::try_vec_with_capacity(draft_k, "speculative draft tokens")?;
-                    for pr in &proposals {
-                        drafts.push(pr.token);
+                    let cal = [
+                        (ema_obs_acc[0] / ema_pred_conf[0].max(0.1)).clamp(0.55, 1.15),
+                        (ema_obs_acc[1] / ema_pred_conf[1].max(0.1)).clamp(0.50, 1.15),
+                        (ema_obs_acc[2] / ema_pred_conf[2].max(0.1)).clamp(0.45, 1.15),
+                    ];
+                    let gate = crate::mtp::ConfidenceGate {
+                        ema_verify_ms,
+                        ema_draft_ms,
+                        cal,
+                        force_probe_depth: if steps_since_k1 >= 10 { Some(1) } else { None },
+                    };
+
+                    let t_dr = Instant::now();
+                    let h_init = memory::try_clone_slice(
+                        &state.scratch.last_hidden_pre_norm,
+                        "MTP draft hidden snapshot",
+                    )?;
+                    let (proposals, drafts_run) = mtp.draft_chain(
+                        &model.params,
+                        &h_init,
+                        next_token,
+                        req_depth,
+                        Some(&gate),
+                        &model.tok_embeddings,
+                        &model.output,
+                        state,
+                        sampler,
+                    )?;
+                    if drafts_run > 0 {
+                        let ms_per_d = t_dr.elapsed().as_secs_f32() * 1000.0 / drafts_run as f32;
+                        ema_draft_ms = 0.85 * ema_draft_ms + 0.15 * ms_per_d;
+                    }
+                    if is_cancelled_fn() {
+                        cancelled = true;
+                        break;
                     }
 
-                    let t_vf = Instant::now();
-                    let mut verify_batch =
-                        memory::try_vec_with_capacity(1 + draft_k, "speculative verify batch")?;
-                    verify_batch.push(next_token);
-                    verify_batch.extend_from_slice(&drafts);
-                    verify_h.clear();
-                    let verify_out = model.verify_draft_batch(
-                        &verify_batch,
-                        state,
-                        sampler.is_greedy(),
-                        &mut verify_h,
-                    )?;
-                    let step_vf = t_vf.elapsed();
-
-                    let mut accepted = 0usize;
-                    let mut correction_or_bonus = 0u32;
-                    let mut rejected = false;
-                    let mut stopped_at_eos = false;
-                    match verify_out {
-                        VerifyOutput::GreedyTokens(ref target_toks) => {
-                            for i in 0..draft_k {
-                                if target_toks[i] == drafts[i] {
-                                    accepted += 1;
-                                    if !ignore_eos && drafts[i] == TOK_EOS {
-                                        stopped_at_eos = true;
-                                        break;
-                                    }
-                                } else {
-                                    correction_or_bonus = target_toks[i];
-                                    rejected = true;
-                                    break;
-                                }
-                            }
-                            if !rejected && !stopped_at_eos {
-                                correction_or_bonus = target_toks[draft_k];
-                            }
+                    let draft_k = proposals.len();
+                    if draft_k == 0 {
+                        steps_since_k1 += 1;
+                        mtp_kv_already_synced = true;
+                    } else {
+                        steps_since_k1 = 0;
+                        let mut drafts =
+                            memory::try_vec_with_capacity(draft_k, "speculative draft tokens")?;
+                        for pr in &proposals {
+                            drafts.push(pr.token);
                         }
-                        VerifyOutput::FullLogits(ref all_logits) => {
-                            for i in 0..draft_k {
-                                match sampler.verify_draft_proposal(&proposals[i], &all_logits[i]) {
-                                    Ok(_) => {
+
+                        let t_vf = Instant::now();
+                        let mut verify_batch =
+                            memory::try_vec_with_capacity(1 + draft_k, "speculative verify batch")?;
+                        verify_batch.push(next_token);
+                        verify_batch.extend_from_slice(&drafts);
+                        verify_h.clear();
+                        let verify_out = model.verify_draft_batch(
+                            &verify_batch,
+                            state,
+                            sampler.can_use_fast_greedy_argmax(),
+                            &mut verify_h,
+                        )?;
+                        let step_vf = t_vf.elapsed();
+
+                        let mut accepted = 0usize;
+                        let mut correction_or_bonus = 0u32;
+                        let mut correction_or_bonus_lp: Option<RawTokenLogprob> = None;
+                        let mut draft_logprobs: Vec<Option<RawTokenLogprob>> =
+                            Vec::with_capacity(draft_k);
+                        let mut rejected = false;
+                        let mut stopped_at_eos = false;
+                        match verify_out {
+                            VerifyOutput::GreedyTokens(ref target_toks) => {
+                                for &d_tok in &drafts {
+                                    if target_toks[accepted] == d_tok {
+                                        draft_logprobs.push(None);
                                         accepted += 1;
-                                        if !ignore_eos && drafts[i] == TOK_EOS {
+                                        if !ignore_eos && d_tok == TOK_EOS {
                                             stopped_at_eos = true;
                                             break;
                                         }
-                                    }
-                                    Err(corr_tok) => {
-                                        correction_or_bonus = corr_tok;
+                                        sampler.record_generated_token(d_tok);
+                                    } else {
+                                        correction_or_bonus = target_toks[accepted];
                                         rejected = true;
                                         break;
                                     }
                                 }
+                                if !rejected && !stopped_at_eos {
+                                    correction_or_bonus = target_toks[draft_k];
+                                }
                             }
-                            if !rejected && !stopped_at_eos {
-                                correction_or_bonus = sampler.sample(&all_logits[draft_k]);
+                            VerifyOutput::FullLogits(ref all_logits) => {
+                                for i in 0..draft_k {
+                                    match sampler
+                                        .verify_draft_proposal(&proposals[i], &all_logits[i])
+                                    {
+                                        Ok(_) => {
+                                            draft_logprobs.push(sampler.take_last_logprob());
+                                            accepted += 1;
+                                            if !ignore_eos && drafts[i] == TOK_EOS {
+                                                stopped_at_eos = true;
+                                                break;
+                                            }
+                                            sampler.record_generated_token(drafts[i]);
+                                        }
+                                        Err(corr_tok) => {
+                                            correction_or_bonus = corr_tok;
+                                            correction_or_bonus_lp = sampler.take_last_logprob();
+                                            rejected = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !rejected && !stopped_at_eos {
+                                    correction_or_bonus = sampler.sample(&all_logits[draft_k]);
+                                    correction_or_bonus_lp = sampler.take_last_logprob();
+                                }
                             }
                         }
-                    }
 
-                    let t_rb = Instant::now();
-                    if accepted < draft_k {
-                        #[cfg(target_os = "macos")]
-                        {
-                            let restored = state.restore_gdp_from_metal_snap(accepted);
-                            debug_assert!(restored, "Metal GDP verify snapshots must be present");
+                        let t_rb = Instant::now();
+                        if accepted < draft_k {
+                            #[cfg(target_os = "macos")]
+                            {
+                                let restored = state.restore_gdp_from_metal_snap(accepted);
+                                debug_assert!(
+                                    restored,
+                                    "Metal GDP verify snapshots must be present"
+                                );
+                            }
+                            let mut new_lens = memory::try_vec_with_capacity(
+                                base_dsa_lens.len(),
+                                "DSA rollback lens",
+                            )?;
+                            for &l in &base_dsa_lens {
+                                new_lens.push(l + accepted + 1);
+                            }
+                            state.truncate_dsa(&new_lens);
+                            state.pos = base_pos + accepted + 1;
+                            state
+                                .scratch
+                                .last_hidden_pre_norm
+                                .copy_from_slice(&verify_h[accepted]);
                         }
-                        let mut new_lens = memory::try_vec_with_capacity(
-                            base_dsa_lens.len(),
-                            "DSA rollback lens",
-                        )?;
-                        for &l in &base_dsa_lens {
-                            new_lens.push(l + accepted + 1);
+                        let step_rb = t_rb.elapsed();
+
+                        let t_kv = Instant::now();
+                        state.truncate_mtp_dsa(base_mtp_len + 1);
+                        if accepted > 0 {
+                            mtp.prefill_batch_kv(
+                                &model.params,
+                                &verify_h[..accepted],
+                                &drafts[..accepted],
+                                &model.tok_embeddings,
+                                state,
+                            )?;
                         }
-                        state.truncate_dsa(&new_lens);
-                        state.pos = base_pos + accepted + 1;
-                        state
-                            .scratch
-                            .last_hidden_pre_norm
-                            .copy_from_slice(&verify_h[accepted]);
-                    }
-                    let step_rb = t_rb.elapsed();
+                        let step_kv = t_kv.elapsed();
 
-                    let t_kv = Instant::now();
-                    state.truncate_mtp_dsa(base_mtp_len + 1);
-                    if accepted > 0 {
-                        mtp.prefill_batch_kv(
-                            &model.params,
-                            &verify_h[..accepted],
-                            &drafts[..accepted],
-                            &model.tok_embeddings,
-                            state,
-                        )?;
-                    }
-                    let step_kv = t_kv.elapsed();
+                        mtp_steps += 1;
+                        mtp_drafted += draft_k as u64;
+                        mtp_accepted += accepted as u64;
 
-                    mtp_steps += 1;
-                    mtp_drafted += draft_k as u64;
-                    mtp_accepted += accepted as u64;
-
-                    let step_verify_ms = (step_vf + step_rb + step_kv).as_secs_f32() * 1000.0;
-                    depth_obs[draft_k] += 1;
-                    if !seen_depth[draft_k] {
-                        ema_verify_ms[draft_k] =
-                            0.65 * ema_verify_ms[draft_k] + 0.35 * step_verify_ms;
-                        seen_depth[draft_k] = true;
-                    } else {
-                        let alpha = if depth_obs[draft_k] <= 6 { 0.30 } else { 0.18 };
-                        ema_verify_ms[draft_k] =
-                            (1.0 - alpha) * ema_verify_ms[draft_k] + alpha * step_verify_ms;
-                    }
-                    if depth_obs[0] <= 3 && depth_obs[1] >= 4 {
-                        ema_verify_ms[0] = ema_verify_ms[0].min(ema_verify_ms[1] / 1.38);
-                    }
-                    for k in 1..=MAX_MTP_DEPTH {
-                        let min_k = ema_verify_ms[k - 1] * 1.05;
-                        if ema_verify_ms[k] < min_k {
-                            ema_verify_ms[k] = min_k;
+                        let step_verify_ms = (step_vf + step_rb + step_kv).as_secs_f32() * 1000.0;
+                        depth_obs[draft_k] += 1;
+                        if !seen_depth[draft_k] {
+                            ema_verify_ms[draft_k] =
+                                0.65 * ema_verify_ms[draft_k] + 0.35 * step_verify_ms;
+                            seen_depth[draft_k] = true;
+                        } else {
+                            let alpha = if depth_obs[draft_k] <= 6 { 0.30 } else { 0.18 };
+                            ema_verify_ms[draft_k] =
+                                (1.0 - alpha) * ema_verify_ms[draft_k] + alpha * step_verify_ms;
                         }
-                    }
+                        if depth_obs[0] <= 3 && depth_obs[1] >= 4 {
+                            ema_verify_ms[0] = ema_verify_ms[0].min(ema_verify_ms[1] / 1.38);
+                        }
+                        for k in 1..=MAX_MTP_DEPTH {
+                            let min_k = ema_verify_ms[k - 1] * 1.05;
+                            if ema_verify_ms[k] < min_k {
+                                ema_verify_ms[k] = min_k;
+                            }
+                        }
 
-                    let tested = (accepted + 1).min(draft_k).min(3);
-                    for d in 0..tested {
-                        let obs = if d < accepted { 1.0 } else { 0.0 };
-                        ema_pred_conf[d] = 0.88 * ema_pred_conf[d] + 0.12 * proposals[d].confidence;
-                        ema_obs_acc[d] = 0.88 * ema_obs_acc[d] + 0.12 * obs;
-                    }
+                        let tested = (accepted + 1).min(draft_k).min(3);
+                        for d in 0..tested {
+                            let obs = if d < accepted { 1.0 } else { 0.0 };
+                            ema_pred_conf[d] =
+                                0.88 * ema_pred_conf[d] + 0.12 * proposals[d].confidence;
+                            ema_obs_acc[d] = 0.88 * ema_obs_acc[d] + 0.12 * obs;
+                        }
 
-                    let mut stop_now = false;
-                    for &acc_tok in &drafts[..accepted] {
-                        if !ignore_eos && acc_tok == TOK_EOS {
-                            eos_emitted = true;
-                            stop_now = true;
+                        let mut stop_now = false;
+                        for (i, &acc_tok) in drafts[..accepted].iter().enumerate() {
+                            if !ignore_eos && acc_tok == TOK_EOS {
+                                eos_emitted = true;
+                                stop_now = true;
+                                break;
+                            }
+                            generated += 1;
+                            let lp = draft_logprobs.get_mut(i).and_then(Option::take);
+                            let (ok, stop_hit) = on_token(acc_tok, lp);
+                            if !ok {
+                                cancelled = true;
+                                stop_now = true;
+                                break;
+                            }
+                            if stop_hit || generated >= max_tokens {
+                                stop_now = true;
+                                break;
+                            }
+                        }
+                        if stop_now {
                             break;
                         }
-                        generated += 1;
-                        let (ok, stop_hit) = on_token(acc_tok);
-                        if !ok {
-                            cancelled = true;
-                            stop_now = true;
-                            break;
-                        }
-                        if stop_hit || generated >= max_tokens {
-                            stop_now = true;
-                            break;
-                        }
+                        next_token = correction_or_bonus;
+                        next_logprob = correction_or_bonus_lp;
+                        continue;
                     }
-                    if stop_now {
-                        break;
-                    }
-                    next_token = correction_or_bonus;
-                    continue;
                 }
             }
         }
@@ -989,6 +1041,7 @@ where
         let t_s1 = Instant::now();
         let emitted_tok = next_token;
         next_token = model.forward_token_and_sample(emitted_tok, state, sampler, None)?;
+        next_logprob = sampler.take_last_logprob();
         let s1_ms = t_s1.elapsed().as_secs_f32() * 1000.0;
         depth_obs[0] += 1;
         if !seen_depth[0] {
@@ -1036,6 +1089,7 @@ fn run_decode<'a, E: ExpertStore>(
     prompt_ids: &[u32],
     skipped: usize,
     next_token: u32,
+    next_logprob: Option<RawTokenLogprob>,
     prefill_secs: f64,
     prefill_eval_secs: f64,
     sampling: &SamplingParams,
@@ -1049,11 +1103,12 @@ fn run_decode<'a, E: ExpertStore>(
         state,
         sampler,
         next_token,
+        next_logprob,
         sampling.max_tokens,
         keep_session_eos,
         false,
-        |tok| {
-            for delta in parser.push_token(tokenizer, tok) {
+        |tok, lp| {
+            for delta in parser.push_token_with_logprob(tokenizer, tok, lp.as_ref()) {
                 if tx.send(GenerateEvent::Delta(delta)).is_err() {
                     return (false, false);
                 }
@@ -1208,6 +1263,7 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
             &prompt.token_ids,
             p.skipped,
             p.next_token,
+            p.next_logprob,
             p.prefill_secs,
             p.prefill_eval_secs,
             sampling,

@@ -949,7 +949,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
             );
         }
 
-        let tok = if sampler.is_greedy() {
+        let tok = if sampler.can_use_fast_greedy_argmax() {
             // Stage 7: Metal FlashSampling Fused Greedy Argmax (4.63 ms, ZERO [262144] logit write!)
             unsafe {
                 mist_mtl_enc_flash_lm(

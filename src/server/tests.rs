@@ -14,16 +14,18 @@ use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 use crate::engine::{
-    FinishReason, GenerateEvent, GenerateRequest, GenerateStartInfo, GenerateStats, ModelInfo,
-    PromptInput,
+    FinishReason, GenerateEvent, GenerateRequest, GenerateStartInfo, GenerateStats,
+    MemoryReleaseResult, ModelInfo, PromptInput,
 };
-use crate::output::{OutputDelta, ParsedToolCall};
+use crate::output::{OutputDelta, ParsedToolCall, TokenLogprob, TopLogprobItem};
+use crate::sampler::ToolChoice;
 use crate::state::{PrefixCacheWritePolicy, StorageStats};
 use crate::tokenizer::ReasoningEffort;
 
 struct MockBackend {
     info: ModelInfo,
     last_req: std::sync::Mutex<Option<GenerateRequest>>,
+    release_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl MockBackend {
@@ -48,11 +50,16 @@ impl MockBackend {
                 load_secs: 0.5,
             },
             last_req: std::sync::Mutex::new(None),
+            release_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     fn take_last_req(&self) -> Option<GenerateRequest> {
         self.last_req.lock().unwrap().take()
+    }
+
+    fn release_call_count(&self) -> usize {
+        self.release_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -104,6 +111,16 @@ impl InferenceBackend for MockBackend {
         }
     }
 
+    fn release_memory(&self) -> Result<MemoryReleaseResult> {
+        self.release_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(MemoryReleaseResult {
+            freed_bytes: 128 * 1024 * 1024,
+            before: None,
+            after: None,
+        })
+    }
+
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let is_tools = matches!(
@@ -113,6 +130,7 @@ impl InferenceBackend for MockBackend {
                 ..
             }
         );
+        let want_logprobs = req.sampling.logprobs;
         let first_stop = req.sampling.stop.first().cloned();
         *self.last_req.lock().unwrap() = Some(req);
         if is_tools {
@@ -154,7 +172,30 @@ impl InferenceBackend for MockBackend {
                 cached_prompt_tokens: 0,
             }));
             let _ = tx.send(GenerateEvent::Delta(OutputDelta::Reasoning("2+2=4".into())));
-            let _ = tx.send(GenerateEvent::Delta(OutputDelta::Content("4".into())));
+            if want_logprobs {
+                let _ = tx.send(GenerateEvent::Delta(OutputDelta::ContentLogprobs {
+                    text: "4".into(),
+                    logprobs: vec![TokenLogprob {
+                        token: "4".into(),
+                        logprob: -0.05,
+                        bytes: Some(vec![b'4']),
+                        top_logprobs: vec![
+                            TopLogprobItem {
+                                token: "4".into(),
+                                logprob: -0.05,
+                                bytes: Some(vec![b'4']),
+                            },
+                            TopLogprobItem {
+                                token: "5".into(),
+                                logprob: -3.2,
+                                bytes: Some(vec![b'5']),
+                            },
+                        ],
+                    }],
+                }));
+            } else {
+                let _ = tx.send(GenerateEvent::Delta(OutputDelta::Content("4".into())));
+            }
             let _ = tx.send(GenerateEvent::Done(GenerateStats {
                 prompt_tokens: 18,
                 cached_prompt_tokens: 0,
@@ -524,7 +565,7 @@ async fn shutdown_cancels_active_streaming_chat_response() {
     let (backend, started_rx) = HangingBackend::new();
     let backend = Arc::new(backend);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let app = build_router_with_shutdown(backend.clone(), shutdown_rx);
+    let app = build_router_with_shutdown(backend.clone(), shutdown_rx, None);
 
     let req_json = serde_json::json!({
         "messages": [{"role": "user", "content": "Write a very long story"}],
@@ -578,7 +619,7 @@ async fn shutdown_cancels_active_streaming_completion_response() {
     let (backend, started_rx) = HangingBackend::new();
     let backend = Arc::new(backend);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let app = build_router_with_shutdown(backend.clone(), shutdown_rx);
+    let app = build_router_with_shutdown(backend.clone(), shutdown_rx, None);
 
     let req_json = serde_json::json!({
         "prompt": "Once upon a time",
@@ -629,7 +670,7 @@ async fn shutdown_cancels_active_non_streaming_chat_request() {
     let (backend, started_rx) = HangingBackend::new();
     let backend = Arc::new(backend);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let app = build_router_with_shutdown(backend.clone(), shutdown_rx);
+    let app = build_router_with_shutdown(backend.clone(), shutdown_rx, None);
 
     let req_json = serde_json::json!({
         "messages": [{"role": "user", "content": "Hello"}],
@@ -677,6 +718,7 @@ async fn serve_exits_promptly_on_shutdown_during_active_sse_generation() {
         serve_on_listener(
             listener,
             server_backend,
+            None,
             async move {
                 let _ = sig_rx.await;
             },
@@ -1113,7 +1155,7 @@ async fn shutdown_cancels_active_anthropic_streaming_and_non_streaming() {
     let (backend, started_rx) = HangingBackend::new();
     let backend = Arc::new(backend);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let app = build_router_with_shutdown(backend.clone(), shutdown_rx);
+    let app = build_router_with_shutdown(backend.clone(), shutdown_rx, None);
 
     let req_json = serde_json::json!({
         "max_tokens": 128,
@@ -1159,7 +1201,7 @@ async fn shutdown_cancels_active_anthropic_streaming_and_non_streaming() {
     let (backend2, started_rx2) = HangingBackend::new();
     let backend2 = Arc::new(backend2);
     let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
-    let app2 = build_router_with_shutdown(backend2.clone(), shutdown_rx2);
+    let app2 = build_router_with_shutdown(backend2.clone(), shutdown_rx2, None);
 
     let req_json2 = serde_json::json!({
         "max_tokens": 128,
@@ -1209,4 +1251,756 @@ fn listening_log_includes_tool_name_and_version() {
     );
     assert!(line.contains("model=mistralai/NemoChonk-Nano-95B-A7B-Preview"));
     assert!(line.contains("backend=metal3(Mock)"));
+}
+
+#[tokio::test]
+async fn api_key_auth_protects_v1_routes_and_exempts_health_and_cors() {
+    let app = build_router_with_api_key(
+        Arc::new(MockBackend::new()),
+        Some("sk-mist-secret".to_string()),
+    );
+
+    // /health is always accessible without an API key
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // CORS preflight OPTIONS bypasses auth
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/models")
+                .header("origin", "http://localhost:3000")
+                .header("access-control-request-method", "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Missing key on OpenAI route -> 401 OpenAI error envelope + WWW-Authenticate
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        res.headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["type"], "authentication_error");
+    assert_eq!(v["error"]["code"], "invalid_api_key");
+
+    // Wrong key on Anthropic route -> 401 Anthropic error envelope
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-api-key", "wrong-key")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 16
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["type"], "error");
+    assert_eq!(v["error"]["type"], "authentication_error");
+
+    // Valid Authorization: Bearer succeeds on OpenAI routes
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header("authorization", "Bearer sk-mist-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Valid x-api-key succeeds on Anthropic and /v1/memory/release routes
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/memory/release")
+                .header("x-api-key", "sk-mist-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn model_get_endpoint_handles_slashes_encoding_and_404() {
+    let app = build_router(Arc::new(MockBackend::new()));
+
+    // Unencoded slash in model ID (e.g. OpenAI Python SDK / curl)
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/mistralai/NemoChonk-Nano-95B-A7B-Preview")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["id"], "mistralai/NemoChonk-Nano-95B-A7B-Preview");
+    assert_eq!(v["object"], "model");
+    assert_eq!(v["max_model_len"], 1_048_576);
+
+    // Percent-encoded slash (%2F) in model ID
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/mistralai%2FNemoChonk-Nano-95B-A7B-Preview")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["id"], "mistralai/NemoChonk-Nano-95B-A7B-Preview");
+
+    // Unknown model -> 404 model_not_found
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "model_not_found");
+    assert_eq!(v["error"]["param"], "model");
+}
+
+#[tokio::test]
+async fn memory_release_endpoint_invokes_backend_and_returns_freed_bytes() {
+    let backend = Arc::new(MockBackend::new());
+    let app = build_router(backend.clone());
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/memory/release")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(backend.release_call_count(), 1);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["freed_bytes"], 128u64 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn openai_tool_choice_supports_none_required_named_and_allowed_tools() {
+    let backend = Arc::new(MockBackend::new());
+    let app = build_router(backend.clone());
+
+    let two_tools = serde_json::json!([
+        {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
+    ]);
+
+    // 1. tool_choice: "none" strips tools and sets ToolChoice::None
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": two_tools,
+                        "tool_choice": "none"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = backend.take_last_req().unwrap();
+    assert_eq!(req.sampling.tool_choice, ToolChoice::None);
+    assert!(matches!(
+        req.input,
+        PromptInput::Chat {
+            tools_json: None,
+            ..
+        }
+    ));
+
+    // 2. tool_choice: "required" with 2 tools keeps both and sets ToolChoice::Required
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": two_tools,
+                        "tool_choice": "required"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = backend.take_last_req().unwrap();
+    assert_eq!(req.sampling.tool_choice, ToolChoice::Required);
+
+    // 3. Named tool_choice filters tools to ONLY the requested function
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": two_tools,
+                        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = backend.take_last_req().unwrap();
+    assert_eq!(
+        req.sampling.tool_choice,
+        ToolChoice::Named("get_weather".into())
+    );
+    if let PromptInput::Chat {
+        tools_json: Some(tj),
+        ..
+    } = req.input
+    {
+        let parsed: serde_json::Value = serde_json::from_str(&tj).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        assert_eq!(parsed[0]["function"]["name"], "get_weather");
+    } else {
+        panic!("expected filtered tools_json");
+    }
+
+    // 4. allowed_tools filters subset and enforces required mode
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": two_tools,
+                        "tool_choice": {
+                            "type": "allowed_tools",
+                            "mode": "required",
+                            "tools": [{"type": "function", "function": {"name": "get_time"}}]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = backend.take_last_req().unwrap();
+    assert_eq!(
+        req.sampling.tool_choice,
+        ToolChoice::Named("get_time".into())
+    );
+
+    // 5. Unknown named tool or required without tools -> 400
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tools": two_tools,
+                        "tool_choice": {"type": "function", "function": {"name": "missing"}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "tool_choice": "required"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn chat_and_completions_logprobs_and_repetition_penalties_work() {
+    let backend = Arc::new(MockBackend::new());
+    let app = build_router(backend.clone());
+
+    // 1. Non-streaming Chat Completions with logprobs + penalties
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "2+2?"}],
+                        "logprobs": true,
+                        "top_logprobs": 2,
+                        "presence_penalty": 0.4,
+                        "frequency_penalty": 0.25,
+                        "repetition_penalty": 1.15
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["choices"][0]["logprobs"]["content"][0]["token"], "4");
+    assert_eq!(
+        v["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let req = backend.take_last_req().unwrap();
+    assert!(req.sampling.logprobs);
+    assert_eq!(req.sampling.top_logprobs, 2);
+    assert!((req.sampling.presence_penalty - 0.4).abs() < 1e-6);
+    assert!((req.sampling.frequency_penalty - 0.25).abs() < 1e-6);
+    assert!((req.sampling.repetition_penalty - 1.15).abs() < 1e-6);
+
+    // 2. Streaming Chat Completions SSE carries logprobs in content chunk
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "2+2?"}],
+                        "stream": true,
+                        "logprobs": true,
+                        "top_logprobs": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let text =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(text.contains(r#""logprobs":{"content":[{"bytes":[52],"logprob":-0.05"#));
+
+    // 3. Legacy /v1/completions logprobs format
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "prompt": "2+2=",
+                        "logprobs": 2,
+                        "repetition_penalty": 1.1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["choices"][0]["logprobs"]["tokens"][0], "4");
+    assert_eq!(v["choices"][0]["logprobs"]["text_offset"][0], 0);
+    assert!(v["choices"][0]["logprobs"]["top_logprobs"][0]["4"].is_number());
+
+    // 4. Out-of-range penalties / top_logprobs -> 400
+    for bad in [
+        serde_json::json!({"messages": [{"role": "user", "content": "x"}], "presence_penalty": 2.5}),
+        serde_json::json!({"messages": [{"role": "user", "content": "x"}], "repetition_penalty": 0.0}),
+        serde_json::json!({"messages": [{"role": "user", "content": "x"}], "logprobs": true, "top_logprobs": 25}),
+        serde_json::json!({"messages": [{"role": "user", "content": "x"}], "logprobs": false, "top_logprobs": 2}),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_api_non_streaming_chaining_tools_and_logprobs() {
+    let backend = Arc::new(MockBackend::new());
+    let app = build_router(backend.clone());
+
+    // 1. Simple string input + instructions + reasoning + text.format + logprobs + penalties
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "input": "What is 2+2?",
+                        "instructions": "Be terse.",
+                        "reasoning": {"effort": "medium"},
+                        "text": {"format": {"type": "json_object"}},
+                        "top_logprobs": 2,
+                        "presence_penalty": 0.2,
+                        "repetition_penalty": 1.1,
+                        "metadata": {"agent": "codex"}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let resp_id = v["id"].as_str().unwrap().to_string();
+    assert!(resp_id.starts_with("resp_"));
+    assert_eq!(v["object"], "response");
+    assert_eq!(v["status"], "completed");
+    assert_eq!(v["metadata"]["agent"], "codex");
+    assert_eq!(v["output"][0]["type"], "reasoning");
+    assert_eq!(v["output"][0]["summary"][0]["text"], "2+2=4");
+    assert_eq!(v["output"][1]["type"], "message");
+    assert_eq!(v["output"][1]["content"][0]["type"], "output_text");
+    assert_eq!(v["output"][1]["content"][0]["text"], "4");
+    assert_eq!(v["output"][1]["content"][0]["logprobs"][0]["token"], "4");
+    assert_eq!(v["usage"]["input_tokens"], 18);
+    assert_eq!(v["usage"]["output_tokens"], 5);
+    assert_eq!(v["usage"]["total_tokens"], 23);
+
+    let req = backend.take_last_req().unwrap();
+    assert!(req.sampling.logprobs);
+    assert_eq!(req.sampling.top_logprobs, 2);
+    if let PromptInput::Chat {
+        system, settings, ..
+    } = req.input
+    {
+        assert_eq!(system.as_deref(), Some("Be terse."));
+        assert_eq!(settings.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(
+            settings.json_schema,
+            Some(serde_json::json!({"type": "object"}))
+        );
+    } else {
+        panic!("expected chat prompt input");
+    }
+
+    // 2. GET /v1/responses/{id} retrieves stored response
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/responses/{resp_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let fetched: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(fetched["id"], resp_id);
+
+    // 3. previous_response_id chains prior turn history + store: false does not persist
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "previous_response_id": resp_id,
+                        "input": "And plus 1?",
+                        "store": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v2: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let resp_id2 = v2["id"].as_str().unwrap().to_string();
+    let req2 = backend.take_last_req().unwrap();
+    if let PromptInput::Chat { messages, .. } = req2.input {
+        assert_eq!(messages.len(), 3); // prior user, prior assistant, new user
+    } else {
+        panic!("expected chained chat messages");
+    }
+
+    // store: false response is not stored -> 404 on GET
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/responses/{resp_id2}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // 4. Flattened Responses tools + tool_choice + function_call/function_call_output input items
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "input": [
+                            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Weather in Paris?"}]},
+                            {"type": "function_call", "call_id": "call_prev", "name": "get_weather", "arguments": "{\"city\":\"Lyon\"}"},
+                            {"type": "function_call_output", "call_id": "call_prev", "output": "21C sunny"}
+                        ],
+                        "tools": [
+                            {"type": "function", "name": "get_weather", "description": "Get weather", "parameters": {"type": "object"}},
+                            {"type": "function", "name": "unused_tool", "parameters": {"type": "object"}}
+                        ],
+                        "tool_choice": {"type": "function", "name": "get_weather"}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v3: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v3["output"][0]["type"], "reasoning");
+    assert_eq!(v3["output"][1]["type"], "function_call");
+    assert_eq!(v3["output"][1]["call_id"], "call_0");
+    assert_eq!(v3["output"][1]["name"], "get_weather");
+    assert_eq!(v3["output"][1]["arguments"], r#"{"city":"Paris"}"#);
+    assert_eq!(v3["usage"]["input_tokens_details"]["cached_tokens"], 20);
+}
+
+#[tokio::test]
+async fn responses_api_streaming_sse_reasoning_text_logprobs_and_tools() {
+    let app = build_router(Arc::new(MockBackend::new()));
+
+    // 1. Streaming reasoning + output_text + logprobs
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "input": "What is 2+2?",
+                        "stream": true,
+                        "include": ["message.output_text.logprobs"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let text =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let events = parse_sse_events(&text);
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.reasoning_summary_part.added",
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_summary_text.done",
+            "response.reasoning_summary_part.done",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.completed",
+        ]
+    );
+    // Sequence numbers are strictly 0..N
+    for (idx, (_, payload)) in events.iter().enumerate() {
+        assert_eq!(payload["sequence_number"], idx as u64);
+    }
+    let text_delta = &events[10].1;
+    assert_eq!(text_delta["delta"], "4");
+    assert_eq!(text_delta["logprobs"][0]["token"], "4");
+    let completed = &events.last().unwrap().1;
+    assert_eq!(completed["response"]["status"], "completed");
+    assert_eq!(completed["response"]["output"].as_array().unwrap().len(), 2);
+
+    // 2. Streaming tool call
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "input": "Weather in Paris?",
+                        "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}],
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let text =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let events = parse_sse_events(&text);
+    let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"response.function_call_arguments.delta"));
+    assert!(names.contains(&"response.function_call_arguments.done"));
+    assert_eq!(names.last(), Some(&"response.completed"));
+    let fc_done = events
+        .iter()
+        .find(|(n, _)| n == "response.function_call_arguments.done")
+        .unwrap();
+    assert_eq!(fc_done.1["name"], "get_weather");
+    assert_eq!(fc_done.1["arguments"], r#"{"city":"Paris"}"#);
 }

@@ -5,6 +5,14 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **OpenAI Responses API (`POST /v1/responses`, `GET /v1/responses/{id}`):** Full non-streaming JSON and streaming SSE (`response.created`, `response.in_progress`, `response.output_item.*`, `response.reasoning_summary_*`, `response.output_text.*`, `response.function_call_arguments.*`, `response.completed` / `response.incomplete`) support for coding agents, including string and structured-item `input` (`message`, `function_call`, `function_call_output`, `reasoning`), `instructions`, flattened function `tools` + `tool_choice`, `reasoning.effort`, `text.format` (`json_object`/`json_schema`), `top_logprobs`/`include: ["message.output_text.logprobs"]`, repetition penalties, and bounded in-memory `previous_response_id` chaining (`store: false` opts out).
+- **OpenAI `tool_choice` enforcement:** Supports `"none"`, `"auto"`, `"required"`, named function (`{"type": "function", "function": {"name": "..."}}` and flattened `{"type": "function", "name": "..."}`), and `allowed_tools` across `/v1/chat/completions` and `/v1/responses` (plus shared deterministic constraint enforcement on `/v1/messages`), preserving optional `[THINK]...[/THINK]` before forcing `[TOOL_CALLS]` and resuming MTP-3 immediately after the tool prefix.
+- **Exact `logprobs` and repetition penalties:** Added `presence_penalty` (`[-2.0, 2.0]`), `frequency_penalty` (`[-2.0, 2.0]`), `repetition_penalty` (`(0.0, 100.0]`), and exact `f64`-accumulated `logprobs` / `top_logprobs` across `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` (both non-streaming and streaming SSE), maintaining bit-exact parity across single-session decode, MTP-3 verification, and multi-session batching while keeping zero overhead on the default greedy FlashSampling fast path.
+- **Server auth & management endpoints:** Added `--api-key <KEY>` (and `MIST_API_KEY` env fallback) enforcing constant-time `Authorization: Bearer` / `x-api-key` auth on `/v1/*` with OpenAI/Anthropic-native 401 envelopes (exempting `/health` and CORS `OPTIONS`), `GET /v1/models/{id}` supporting both unencoded `/` and `%2F` model IDs with 404 `model_not_found`, and `POST /v1/memory/release` for on-demand cache reclamation with `before`/`after` memory snapshots.
+
 ## [0.4.2] - 2026-12-29
 
 ### Added

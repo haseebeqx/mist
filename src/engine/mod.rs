@@ -20,8 +20,10 @@ use tokio::sync::mpsc;
 
 use crate::bench::{BenchConfig, BenchEvent};
 use crate::config::{MistralParams, VisionEncoderConfig};
+use crate::memory::MemorySnapshot;
 use crate::output::OutputDelta;
 use crate::prompt::RawChatMessage;
+use crate::sampler::ToolChoice;
 use crate::state::{ModelState, PrefixCacheDiskConfig, StorageStats, StorageTelemetry};
 use crate::tokenizer::{ModelSettings, TekkenTokenizer};
 use crate::weights::MemoryPlan;
@@ -110,6 +112,12 @@ pub struct SamplingParams {
     pub top_k: usize,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
+    pub logprobs: bool,
+    pub top_logprobs: usize,
+    pub tool_choice: ToolChoice,
 }
 
 impl Default for SamplingParams {
@@ -122,8 +130,22 @@ impl Default for SamplingParams {
             top_k: 0,
             seed: None,
             stop: Vec::new(),
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            logprobs: false,
+            top_logprobs: 0,
+            tool_choice: ToolChoice::Auto,
         }
     }
+}
+
+/// Telemetry returned by `EngineHandle::release_memory` (`POST /v1/memory/release`).
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryReleaseResult {
+    pub freed_bytes: u64,
+    pub before: Option<MemorySnapshot>,
+    pub after: Option<MemorySnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +251,9 @@ enum WorkerCommand {
     },
     ResetSession {
         reply: std_mpsc::SyncSender<()>,
+    },
+    ReleaseMemory {
+        reply: std_mpsc::SyncSender<MemoryReleaseResult>,
     },
     Shutdown,
 }
@@ -351,6 +376,21 @@ impl EngineHandle {
             .recv()
             .context("mist engine worker closed during reset")?;
         Ok(())
+    }
+
+    /// Release reclaimable caches (expert LRU, MTP experts, prefix RAM, idle Metal scratch,
+    /// and free macOS allocator pages) back to the OS on demand.
+    pub fn release_memory(&self) -> Result<MemoryReleaseResult> {
+        if self.shutdown.load(Ordering::Acquire) {
+            anyhow::bail!("mist engine is shutting down");
+        }
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        self.tx
+            .send(WorkerCommand::ReleaseMemory { reply: reply_tx })
+            .map_err(|_| anyhow::anyhow!("mist engine worker is no longer running"))?;
+        reply_rx
+            .recv()
+            .context("mist engine worker closed during memory release")
     }
 
     /// Gracefully stop the background engine worker thread and cancel any in-flight generation.

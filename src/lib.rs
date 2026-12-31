@@ -21,10 +21,13 @@ pub mod weights;
 
 pub use engine::{
     EngineConfig, EngineHandle, FinishReason, GenerateEvent, GenerateRequest, GenerateStartInfo,
-    GenerateStats, ModelInfo, SamplingParams,
+    GenerateStats, MemoryReleaseResult, ModelInfo, SamplingParams,
 };
-pub use output::{OutputDelta, ParsedCompletion, ParsedToolCall, TokenOutputParser};
+pub use output::{
+    OutputDelta, ParsedCompletion, ParsedToolCall, TokenLogprob, TokenOutputParser, TopLogprobItem,
+};
 pub use prompt::{RawChatMessage, RawPart};
+pub use sampler::ToolChoice;
 pub use server::{serve, ServerConfig};
 pub use state::{PrefixCacheDiskConfig, PrefixCacheWritePolicy, StorageStats};
 pub use tokenizer::ReasoningEffort;

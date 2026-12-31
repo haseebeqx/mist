@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use anyhow::Result;
 use tokio::sync::mpsc;
@@ -28,7 +28,7 @@ use crate::memory::{self, ClaimClass, MemoryManager, ReservationGuard, Transient
 use crate::model::{EmbeddingOverrides, NemoChonkModel, VerifyOutput};
 use crate::output::TokenOutputParser;
 use crate::prompt::{build_chat_prompt, build_completion_prompt, RawPart};
-use crate::sampler::{Sampler, SamplerConfig};
+use crate::sampler::{RawTokenLogprob, Sampler};
 use crate::state::{HiStatePrefixCache, MetalBatchDecodeScratch, ModelState};
 use crate::tokenizer::{
     ChatMessage, ContentPart, FormattedPrompt, TekkenTokenizer, TOK_BOS, TOK_EOS,
@@ -36,9 +36,9 @@ use crate::tokenizer::{
 use crate::weights::{ExpertStore, WeightSource};
 
 use super::generate::{
-    compute_radix_prev_key, flush_mtp_prefill_hidden, is_cancelled, is_final_radix_boundary,
-    make_cancelled_stats, maybe_save_radix_boundary, next_prefill_chunk_len,
-    preflight_state_growth,
+    build_sampler_for_request, compute_radix_prev_key, flush_mtp_prefill_hidden, is_cancelled,
+    is_final_radix_boundary, make_cancelled_stats, maybe_save_radix_boundary,
+    next_prefill_chunk_len, preflight_state_growth,
 };
 use super::{
     is_retryable_batch_scratch_error, FinishReason, GenerateEvent, GenerateRequest,
@@ -207,6 +207,7 @@ struct DecodeProgress {
     prefill_eval_secs: f64,
     t_decode: Instant,
     next_token: u32,
+    next_logprob: Option<RawTokenLogprob>,
     generated: usize,
     eos_emitted: bool,
     parser: TokenOutputParser,
@@ -684,23 +685,7 @@ impl ConcurrentScheduler {
             return Err((tx, anyhow::anyhow!("prompt produced zero tokens")));
         }
 
-        let seed = req.sampling.seed.unwrap_or_else(|| {
-            if req.sampling.temperature <= 0.0 {
-                42
-            } else {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(42)
-            }
-        });
-        let sampler = Sampler::new(SamplerConfig {
-            temperature: req.sampling.temperature,
-            top_p: req.sampling.top_p,
-            min_p: req.sampling.min_p,
-            top_k: req.sampling.top_k,
-            seed,
-        });
+        let sampler = build_sampler_for_request(&req, tokenizer, &formatted.token_ids);
 
         let use_prefix_cache = !formatted.has_images();
         let es_start = model.expert_store.stats();
@@ -1125,6 +1110,7 @@ impl ConcurrentScheduler {
             &mut sess.sampler,
             None,
         )?;
+        let next_logprob = sess.sampler.take_last_logprob();
         let prefill_secs = pf.t_prefill.elapsed().as_secs_f64();
         let prefill_eval_secs = pf.t_prefill_eval.elapsed().as_secs_f64();
         let prompt_len = prompt_ids.len();
@@ -1138,6 +1124,7 @@ impl ConcurrentScheduler {
             prefill_eval_secs,
             t_decode: Instant::now(),
             next_token,
+            next_logprob,
             generated: 0,
             eos_emitted: false,
             parser: TokenOutputParser::new(stop),
@@ -1170,7 +1157,11 @@ impl ConcurrentScheduler {
 
         // Emit current `dec.next_token`
         dec.generated += 1;
-        for delta in dec.parser.push_token(tokenizer, dec.next_token) {
+        let cur_lp = dec.next_logprob.take();
+        for delta in dec
+            .parser
+            .push_token_with_logprob(tokenizer, dec.next_token, cur_lp.as_ref())
+        {
             if sess.tx.send(GenerateEvent::Delta(delta)).is_err() {
                 return Ok(Some(FinishReason::Cancelled));
             }
@@ -1184,9 +1175,10 @@ impl ConcurrentScheduler {
         if is_cancelled(&sess.tx, shutdown) {
             return Ok(Some(FinishReason::Cancelled));
         }
+        sess.sampler.record_generated_token(dec.next_token);
 
         let mut mtp_kv_already_synced = false;
-        if sess.mtp.synced {
+        if sess.mtp.synced && sess.sampler.mtp_allowed() {
             if let Some(ref mtp) = model.mtp {
                 let remaining = max_tokens - dec.generated;
                 let req_depth = if !sess.mtp.seen_depth[0] {
@@ -1260,26 +1252,31 @@ impl ConcurrentScheduler {
                         let verify_out = model.verify_draft_batch(
                             &verify_batch,
                             &mut sess.state,
-                            sess.sampler.is_greedy(),
+                            sess.sampler.can_use_fast_greedy_argmax(),
                             &mut sess.mtp.verify_h,
                         )?;
                         let step_vf = t_vf.elapsed();
 
                         let mut accepted = 0usize;
                         let mut correction_or_bonus = 0u32;
+                        let mut correction_or_bonus_lp: Option<RawTokenLogprob> = None;
+                        let mut draft_logprobs: Vec<Option<RawTokenLogprob>> =
+                            Vec::with_capacity(draft_k);
                         let mut rejected = false;
                         let mut stopped_at_eos = false;
                         match verify_out {
                             VerifyOutput::GreedyTokens(ref target_toks) => {
-                                for i in 0..draft_k {
-                                    if target_toks[i] == drafts[i] {
+                                for &d_tok in &drafts {
+                                    if target_toks[accepted] == d_tok {
+                                        draft_logprobs.push(None);
                                         accepted += 1;
-                                        if drafts[i] == TOK_EOS {
+                                        if d_tok == TOK_EOS {
                                             stopped_at_eos = true;
                                             break;
                                         }
+                                        sess.sampler.record_generated_token(d_tok);
                                     } else {
-                                        correction_or_bonus = target_toks[i];
+                                        correction_or_bonus = target_toks[accepted];
                                         rejected = true;
                                         break;
                                     }
@@ -1295,14 +1292,18 @@ impl ConcurrentScheduler {
                                         .verify_draft_proposal(&proposals[i], &all_logits[i])
                                     {
                                         Ok(_) => {
+                                            draft_logprobs.push(sess.sampler.take_last_logprob());
                                             accepted += 1;
                                             if drafts[i] == TOK_EOS {
                                                 stopped_at_eos = true;
                                                 break;
                                             }
+                                            sess.sampler.record_generated_token(drafts[i]);
                                         }
                                         Err(corr_tok) => {
                                             correction_or_bonus = corr_tok;
+                                            correction_or_bonus_lp =
+                                                sess.sampler.take_last_logprob();
                                             rejected = true;
                                             break;
                                         }
@@ -1310,6 +1311,7 @@ impl ConcurrentScheduler {
                                 }
                                 if !rejected && !stopped_at_eos {
                                     correction_or_bonus = sess.sampler.sample(&all_logits[draft_k]);
+                                    correction_or_bonus_lp = sess.sampler.take_last_logprob();
                                 }
                             }
                         }
@@ -1391,13 +1393,17 @@ impl ConcurrentScheduler {
                             sess.mtp.ema_obs_acc[d] = 0.88 * sess.mtp.ema_obs_acc[d] + 0.12 * obs;
                         }
 
-                        for &acc_tok in &drafts[..accepted] {
+                        for (i, &acc_tok) in drafts[..accepted].iter().enumerate() {
                             if acc_tok == TOK_EOS {
                                 dec.eos_emitted = true;
                                 return Ok(Some(FinishReason::Stop));
                             }
                             dec.generated += 1;
-                            for delta in dec.parser.push_token(tokenizer, acc_tok) {
+                            let lp = draft_logprobs.get_mut(i).and_then(Option::take);
+                            for delta in
+                                dec.parser
+                                    .push_token_with_logprob(tokenizer, acc_tok, lp.as_ref())
+                            {
                                 if sess.tx.send(GenerateEvent::Delta(delta)).is_err() {
                                     return Ok(Some(FinishReason::Cancelled));
                                 }
@@ -1410,6 +1416,7 @@ impl ConcurrentScheduler {
                             }
                         }
                         dec.next_token = correction_or_bonus;
+                        dec.next_logprob = correction_or_bonus_lp;
                         return Ok(None);
                     }
                 }
@@ -1433,6 +1440,7 @@ impl ConcurrentScheduler {
             &mut sess.sampler,
             None,
         )?;
+        dec.next_logprob = sess.sampler.take_last_logprob();
         let s1_ms = t_s1.elapsed().as_secs_f32() * 1000.0;
         if sess.mtp.synced {
             sess.mtp.depth_obs[0] += 1;
@@ -1490,8 +1498,12 @@ impl ConcurrentScheduler {
                 continue;
             }
             dec.generated += 1;
+            let cur_lp = dec.next_logprob.take();
             let mut disconnected = false;
-            for delta in dec.parser.push_token(tokenizer, dec.next_token) {
+            for delta in
+                dec.parser
+                    .push_token_with_logprob(tokenizer, dec.next_token, cur_lp.as_ref())
+            {
                 if sess.tx.send(GenerateEvent::Delta(delta)).is_err() {
                     disconnected = true;
                     break;
@@ -1509,6 +1521,7 @@ impl ConcurrentScheduler {
                 to_retire.push((idx, FinishReason::Length));
                 continue;
             }
+            sess.sampler.record_generated_token(dec.next_token);
             // Mark MTP unsynced once a session steps through the batched/interleaved decode path
             // so `mtp_dsa` never diverges from `state.pos` when concurrent work is active.
             sess.mtp.synced = false;
@@ -1561,8 +1574,11 @@ impl ConcurrentScheduler {
             match batch_res {
                 Ok(next_toks) => {
                     for (&idx, nt) in live_indices.iter().zip(next_toks) {
-                        if let SessionPhase::Decoding(ref mut dec) = self.active[idx].phase {
+                        let sess = &mut self.active[idx];
+                        let lp = sess.sampler.take_last_logprob();
+                        if let SessionPhase::Decoding(ref mut dec) = sess.phase {
                             dec.next_token = nt;
+                            dec.next_logprob = lp;
                         }
                     }
                 }

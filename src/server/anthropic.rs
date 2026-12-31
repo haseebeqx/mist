@@ -21,6 +21,7 @@ use crate::engine::{
 };
 use crate::output::OutputDelta;
 use crate::prompt::{parse_anthropic_messages_value, RawPart};
+use crate::sampler::ToolChoice;
 use crate::tokenizer::{ModelSettings, ReasoningEffort};
 
 use super::format::{next_id, RequestLogMeta, RequestLogger};
@@ -266,16 +267,17 @@ fn extract_json_schema(
 fn convert_anthropic_tools(
     tools: Option<&serde_json::Value>,
     tool_choice: Option<&AnthropicToolChoice>,
-) -> Result<(Option<String>, usize), AnthropicApiError> {
-    let forced_name = match tool_choice {
-        None => None,
+) -> Result<(Option<String>, usize, ToolChoice), AnthropicApiError> {
+    let (choice, forced_name) = match tool_choice {
+        None => (ToolChoice::Auto, None),
         Some(tc) => match tc.kind.trim().to_ascii_lowercase().as_str() {
-            "auto" | "any" => None,
-            "none" => return Ok((None, 0)),
+            "auto" => (ToolChoice::Auto, None),
+            "any" => (ToolChoice::Required, None),
+            "none" => return Ok((None, 0, ToolChoice::None)),
             "tool" => {
                 let name = tc.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 match name {
-                    Some(n) => Some(n.to_string()),
+                    Some(n) => (ToolChoice::Named(n.to_string()), Some(n.to_string())),
                     None => {
                         return Err(AnthropicApiError::bad_request(
                             "tool_choice of type 'tool' requires non-empty 'name'",
@@ -297,7 +299,12 @@ fn convert_anthropic_tools(
                 "tool_choice requested tool '{name}', but no tools were provided"
             )));
         }
-        return Ok((None, 0));
+        if choice == ToolChoice::Required {
+            return Err(AnthropicApiError::bad_request(
+                "tool_choice of type 'any' requires non-empty 'tools'",
+            ));
+        }
+        return Ok((None, 0, choice));
     };
 
     let arr = tools_val
@@ -357,18 +364,24 @@ fn convert_anthropic_tools(
     }
 
     if converted.is_empty() {
-        Ok((None, 0))
+        if choice == ToolChoice::Required {
+            return Err(AnthropicApiError::bad_request(
+                "tool_choice of type 'any' requires non-empty 'tools'",
+            ));
+        }
+        Ok((None, 0, choice))
     } else {
         let num = converted.len();
         let json = serde_json::to_string(&converted)
             .map_err(|e| AnthropicApiError::bad_request(format!("invalid tools: {e}")))?;
-        Ok((Some(json), num))
+        Ok((Some(json), num, choice))
     }
 }
 
 struct PreparedPrompt {
     input: PromptInput,
     reasoning_effort: ReasoningEffort,
+    tool_choice: ToolChoice,
     num_tools: usize,
     num_images: usize,
 }
@@ -392,7 +405,7 @@ fn prepare_anthropic_prompt(
     let system = parse_system(system)?;
     let reasoning_effort = resolve_reasoning_effort(thinking, output_config)?;
     let json_schema = extract_json_schema(output_config)?;
-    let (tools_json, num_tools) = convert_anthropic_tools(tools, tool_choice)?;
+    let (tools_json, num_tools, tool_choice) = convert_anthropic_tools(tools, tool_choice)?;
     let num_images = messages
         .iter()
         .flat_map(|m| m.parts.iter())
@@ -410,6 +423,7 @@ fn prepare_anthropic_prompt(
             },
         },
         reasoning_effort,
+        tool_choice,
         num_tools,
         num_images,
     })
@@ -508,7 +522,7 @@ impl ContentBlocksBuilder {
                     self.cur_thinking.push_str(&s);
                 }
             }
-            OutputDelta::Content(s) => {
+            OutputDelta::Content(s) | OutputDelta::ContentLogprobs { text: s, .. } => {
                 if !s.is_empty() {
                     self.flush_thinking();
                     self.cur_text.push_str(&s);
@@ -563,6 +577,8 @@ pub(super) async fn messages_handler(
         top_k: body.top_k.unwrap_or(0),
         seed: None,
         stop: body.stop_sequences.unwrap_or_default(),
+        tool_choice: prepared.tool_choice,
+        ..SamplingParams::default()
     };
 
     let req = GenerateRequest {
@@ -827,7 +843,7 @@ fn anthropic_sse_response(
                             ));
                         }
                     }
-                    OutputDelta::Content(s) => {
+                    OutputDelta::Content(s) | OutputDelta::ContentLogprobs { text: s, .. } => {
                         if !s.is_empty() {
                             let idx = match open_block {
                                 Some(OpenBlock::Text(idx)) => idx,

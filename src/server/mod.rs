@@ -1,10 +1,12 @@
 //! Production OpenAI- and Anthropic-compatible HTTP server (`axum` + `tokio`) with SSE streaming,
-//! multimodal vision, native tool calls, JSON Schema, reasoning, token counting, and
-//! automatic client-disconnect cancellation.
+//! multimodal vision, native tool calls & `tool_choice`, OpenAI `/v1/responses`, JSON Schema,
+//! reasoning, logprobs, repetition penalties, API key authentication, memory release, token
+//! counting, and automatic client-disconnect cancellation.
 
 mod anthropic;
 mod format;
 mod handlers;
+mod responses;
 mod sse;
 mod types;
 
@@ -13,19 +15,24 @@ mod tests;
 
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Json, Router};
 use tokio::sync::{mpsc, oneshot, watch};
 use tower_http::cors::CorsLayer;
 
 use crate::engine::{
-    ConcurrencyStats, EngineHandle, GenerateEvent, GenerateRequest, ModelInfo, PromptInput,
+    ConcurrencyStats, EngineHandle, GenerateEvent, GenerateRequest, MemoryReleaseResult, ModelInfo,
+    PromptInput,
 };
+use crate::memory;
 use crate::state::StorageStats;
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB for base64 multimodal images
@@ -43,6 +50,24 @@ pub trait InferenceBackend: Send + Sync + 'static {
     }
     fn storage_stats(&self) -> Option<StorageStats> {
         None
+    }
+    fn release_memory(&self) -> Result<MemoryReleaseResult> {
+        if let Some(mgr) = memory::global() {
+            let before = mgr.snapshot();
+            let freed_bytes = mgr.release_reclaimable_caches();
+            let after = mgr.snapshot();
+            Ok(MemoryReleaseResult {
+                freed_bytes,
+                before: Some(before),
+                after: Some(after),
+            })
+        } else {
+            Ok(MemoryReleaseResult {
+                freed_bytes: 0,
+                before: None,
+                after: None,
+            })
+        }
     }
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>>;
     fn count_tokens(&self, input: &PromptInput) -> Result<usize>;
@@ -62,6 +87,10 @@ impl InferenceBackend for EngineHandle {
         Some(EngineHandle::storage_stats(self))
     }
 
+    fn release_memory(&self) -> Result<MemoryReleaseResult> {
+        EngineHandle::release_memory(self)
+    }
+
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>> {
         EngineHandle::generate(self, req)
     }
@@ -79,6 +108,7 @@ impl InferenceBackend for EngineHandle {
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
+    pub api_key: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -86,14 +116,17 @@ impl Default for ServerConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: 8080,
+            api_key: None,
         }
     }
 }
 
 #[derive(Clone)]
-pub(super) struct AppState {
-    pub(super) backend: Arc<dyn InferenceBackend>,
-    pub(super) shutdown: watch::Receiver<bool>,
+struct AppState {
+    backend: Arc<dyn InferenceBackend>,
+    shutdown: watch::Receiver<bool>,
+    api_key: Option<Arc<String>>,
+    response_store: Arc<Mutex<responses::ResponseStore>>,
 }
 
 pub(super) fn is_shutting_down(rx: &watch::Receiver<bool>) -> bool {
@@ -109,30 +142,132 @@ pub(super) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_provided_api_key(req: &Request) -> Option<&str> {
+    if let Some(auth) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let token = trimmed[7..].trim();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    if let Some(x_key) = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) {
+        let token = x_key.trim();
+        if !token.is_empty() {
+            return Some(token);
+        }
+    }
+    None
+}
+
+async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let Some(ref expected) = state.api_key else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path();
+    if req.method() == Method::OPTIONS || path == "/health" {
+        return next.run(req).await;
+    }
+
+    let authorized = extract_provided_api_key(&req)
+        .map(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+        .unwrap_or(false);
+    if authorized {
+        return next.run(req).await;
+    }
+
+    let body = if path.starts_with("/v1/messages") {
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "authentication_error",
+                "message": "Invalid API key",
+            }
+        })
+    } else {
+        serde_json::json!({
+            "error": {
+                "message": "Invalid API key",
+                "type": "authentication_error",
+                "param": serde_json::Value::Null,
+                "code": "invalid_api_key",
+            }
+        })
+    };
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(body),
+    )
+        .into_response()
+}
+
 /// Build the Axum router with all OpenAI-compatible, Anthropic-compatible, and health endpoints.
 pub fn build_router(backend: Arc<dyn InferenceBackend>) -> Router {
+    build_router_with_api_key(backend, None)
+}
+
+/// Build the Axum router with optional bearer / `x-api-key` authentication on `/v1/*` routes.
+pub fn build_router_with_api_key(
+    backend: Arc<dyn InferenceBackend>,
+    api_key: Option<String>,
+) -> Router {
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    build_router_with_shutdown(backend, shutdown_rx)
+    build_router_with_shutdown(backend, shutdown_rx, api_key)
 }
 
 fn build_router_with_shutdown(
     backend: Arc<dyn InferenceBackend>,
     shutdown: watch::Receiver<bool>,
+    api_key: Option<String>,
 ) -> Router {
-    let state = AppState { backend, shutdown };
+    let normalized_key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .map(Arc::new);
+    let state = AppState {
+        backend,
+        shutdown,
+        api_key: normalized_key,
+        response_store: Arc::new(Mutex::new(responses::ResponseStore::default())),
+    };
     Router::new()
         .route("/health", get(handlers::health_handler))
         .route("/v1/models", get(handlers::models_handler))
+        .route("/v1/models/{*id}", get(handlers::model_get_handler))
+        .route("/v1/memory/release", post(handlers::memory_release_handler))
         .route(
             "/v1/chat/completions",
             post(handlers::chat_completions_handler),
         )
         .route("/v1/completions", post(handlers::completions_handler))
+        .route("/v1/responses", post(responses::responses_handler))
+        .route("/v1/responses/{id}", get(responses::get_response_handler))
         .route("/v1/messages", post(anthropic::messages_handler))
         .route(
             "/v1/messages/count_tokens",
             post(anthropic::count_tokens_handler),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -160,8 +295,16 @@ pub async fn serve(engine: EngineHandle, cfg: ServerConfig) -> Result<()> {
         .with_context(|| format!("failed to bind HTTP server on {addr}"))?;
 
     eprintln!("{}", format_listening_log(addr, &info));
+    if cfg
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|k| !k.is_empty())
+    {
+        eprintln!("[mist] auth: enabled on /v1/* (Authorization: Bearer or x-api-key)");
+    }
     eprintln!(
-        "[mist] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /v1/messages, POST /v1/messages/count_tokens"
+        "[mist] endpoints: GET /health, GET /v1/models, GET /v1/models/{{id}}, POST /v1/memory/release, POST /v1/chat/completions, POST /v1/completions, POST /v1/responses, GET /v1/responses/{{id}}, POST /v1/messages, POST /v1/messages/count_tokens"
     );
 
     let (_signal_guard, first_rx, second_rx) = install_shutdown_signals();
@@ -177,6 +320,7 @@ pub async fn serve(engine: EngineHandle, cfg: ServerConfig) -> Result<()> {
     serve_on_listener(
         listener,
         Arc::new(engine),
+        cfg.api_key,
         first,
         second,
         GRACEFUL_SHUTDOWN_TIMEOUT,
@@ -187,13 +331,14 @@ pub async fn serve(engine: EngineHandle, cfg: ServerConfig) -> Result<()> {
 async fn serve_on_listener(
     listener: tokio::net::TcpListener,
     backend: Arc<dyn InferenceBackend>,
+    api_key: Option<String>,
     shutdown: impl Future<Output = ()> + Send + 'static,
     force_shutdown: impl Future<Output = ()> + Send + 'static,
     grace_timeout: Duration,
 ) -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_tx = Arc::new(shutdown_tx);
-    let app = build_router_with_shutdown(Arc::clone(&backend), shutdown_rx);
+    let app = build_router_with_shutdown(Arc::clone(&backend), shutdown_rx, api_key);
     let (triggered_tx, triggered_rx) = oneshot::channel::<()>();
 
     let shutdown_tx_signal = Arc::clone(&shutdown_tx);

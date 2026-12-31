@@ -1,19 +1,21 @@
-//! Axum route handlers for health, model discovery, chat completions and completions.
+//! Axum route handlers for health, model discovery, memory release, chat completions and completions.
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use crate::engine::{GenerateEvent, GenerateRequest, GenerateStats, PromptInput, SamplingParams};
 use crate::memory;
-use crate::output::{OutputDelta, ParsedCompletion};
+use crate::output::{OutputDelta, ParsedCompletion, TokenLogprob};
 use crate::prompt::{parse_openai_messages_value, RawPart};
-use crate::tokenizer::{ModelSettings, ReasoningEffort};
+use crate::tokenizer::ModelSettings;
 
 use super::format::{next_id, unix_timestamp, RequestLogMeta, RequestLogger};
 use super::sse::{chat_sse_response, completion_sse_response};
 use super::types::{
-    ApiError, ChatCompletionRequest, CompletionRequest, OpenAiToolCall, ResponseFormat, StopParam,
+    chat_logprobs_json, completion_logprobs_json, parse_openai_reasoning_effort,
+    resolve_openai_tools_and_choice, validate_chat_logprobs, validate_penalties, ApiError,
+    ChatCompletionRequest, CompletionRequest, OpenAiToolCall, ResponseFormat, StopParam,
     UsagePayload,
 };
 use super::{is_shutting_down, wait_for_shutdown, AppState};
@@ -37,30 +39,60 @@ pub(super) async fn health_handler(State(state): State<AppState>) -> impl IntoRe
     }))
 }
 
+fn model_object_json(info: &crate::engine::ModelInfo) -> serde_json::Value {
+    serde_json::json!({
+        "id": info.id,
+        "object": "model",
+        "created": unix_timestamp(),
+        "owned_by": "mistral",
+        "max_model_len": info.max_context,
+    })
+}
+
 pub(super) async fn models_handler(State(state): State<AppState>) -> impl IntoResponse {
     let info = state.backend.model_info();
     Json(serde_json::json!({
         "object": "list",
-        "data": [{
-            "id": info.id,
-            "object": "model",
-            "created": unix_timestamp(),
-            "owned_by": "mistral",
-            "max_model_len": info.max_context,
-        }]
+        "data": [model_object_json(info)]
     }))
 }
 
-fn parse_reasoning_effort(raw: Option<&str>) -> Result<ReasoningEffort, ApiError> {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("low") => Ok(ReasoningEffort::Low),
-        Some("high") => Ok(ReasoningEffort::High),
-        Some("max") => Ok(ReasoningEffort::Max),
-        Some("none") | Some("off") => Ok(ReasoningEffort::None),
-        Some(other) => Err(ApiError::bad_request(format!(
-            "unsupported reasoning_effort '{other}' (expected: low, high, max, none)"
-        ))),
+pub(super) async fn model_get_handler(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let requested = raw_id.trim_start_matches('/');
+    let info = state.backend.model_info();
+    if requested == info.id {
+        Ok(Json(model_object_json(info)).into_response())
+    } else {
+        Err(ApiError::not_found(
+            format!("The model '{requested}' does not exist"),
+            Some("model"),
+            Some("model_not_found"),
+        ))
     }
+}
+
+pub(super) async fn memory_release_handler(
+    State(state): State<AppState>,
+) -> Result<Response, ApiError> {
+    if is_shutting_down(&state.shutdown) {
+        return Err(ApiError::service_unavailable("server is shutting down"));
+    }
+    let backend = std::sync::Arc::clone(&state.backend);
+    let release = tokio::task::spawn_blocking(move || backend.release_memory())
+        .await
+        .map_err(|e| ApiError::internal(format!("memory release task failed: {e}")))?
+        .map_err(|e| ApiError::internal(format!("memory release failed: {e}")))?;
+
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "freed_bytes": release.freed_bytes,
+        "before": release.before,
+        "after": release.after,
+    }))
+    .into_response())
 }
 
 fn extract_json_schema(rf: Option<&ResponseFormat>) -> Option<serde_json::Value> {
@@ -88,25 +120,22 @@ pub(super) async fn chat_completions_handler(
         return Err(ApiError::bad_request("`messages` array must not be empty"));
     }
 
-    let reasoning_effort = parse_reasoning_effort(body.reasoning_effort.as_deref())?;
+    let reasoning_effort = parse_openai_reasoning_effort(body.reasoning_effort.as_deref())?;
     let json_schema = extract_json_schema(body.response_format.as_ref());
-    let num_tools = body
-        .tools
-        .as_ref()
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
+    let (tools_json, num_tools, tool_choice) =
+        resolve_openai_tools_and_choice(body.tools.as_ref(), body.tool_choice.as_ref())?;
+    let (presence_penalty, frequency_penalty, repetition_penalty) = validate_penalties(
+        body.presence_penalty,
+        body.frequency_penalty,
+        body.repetition_penalty,
+    )?;
+    let (want_logprobs, top_logprobs) = validate_chat_logprobs(body.logprobs, body.top_logprobs)?;
+
     let num_images = messages
         .iter()
         .flat_map(|m| m.parts.iter())
         .filter(|p| matches!(p, RawPart::ImageSource(_)))
         .count();
-    let tools_json = body
-        .tools
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|e| ApiError::bad_request(format!("invalid tools: {e}")))?;
 
     let max_tokens = body
         .max_completion_tokens
@@ -121,6 +150,12 @@ pub(super) async fn chat_completions_handler(
         top_k: body.top_k.unwrap_or(0),
         seed: body.seed,
         stop: body.stop.map(StopParam::into_vec).unwrap_or_default(),
+        presence_penalty,
+        frequency_penalty,
+        repetition_penalty,
+        logprobs: want_logprobs,
+        top_logprobs,
+        tool_choice,
     };
 
     let req = GenerateRequest {
@@ -175,6 +210,7 @@ pub(super) async fn chat_completions_handler(
             created,
             model_name,
             include_usage,
+            want_logprobs,
             logger,
         ));
     }
@@ -240,16 +276,25 @@ pub(super) async fn chat_completions_handler(
         );
     }
 
+    let mut choice_obj = serde_json::Map::new();
+    choice_obj.insert("index".into(), serde_json::json!(0));
+    choice_obj.insert("message".into(), serde_json::Value::Object(msg_obj));
+    if want_logprobs {
+        choice_obj.insert("logprobs".into(), chat_logprobs_json(&comp.logprobs));
+    } else {
+        choice_obj.insert("logprobs".into(), serde_json::Value::Null);
+    }
+    choice_obj.insert(
+        "finish_reason".into(),
+        serde_json::json!(stats.finish_reason.as_openai_str()),
+    );
+
     let payload = serde_json::json!({
         "id": completion_id,
         "object": "chat.completion",
         "created": created,
         "model": model_name,
-        "choices": [{
-            "index": 0,
-            "message": serde_json::Value::Object(msg_obj),
-            "finish_reason": stats.finish_reason.as_openai_str(),
-        }],
+        "choices": [serde_json::Value::Object(choice_obj)],
         "usage": UsagePayload::from_stats(&stats),
     });
 
@@ -260,6 +305,21 @@ pub(super) async fn completions_handler(
     State(state): State<AppState>,
     Json(body): Json<CompletionRequest>,
 ) -> Result<Response, ApiError> {
+    let (presence_penalty, frequency_penalty, repetition_penalty) = validate_penalties(
+        body.presence_penalty,
+        body.frequency_penalty,
+        body.repetition_penalty,
+    )?;
+    let (want_logprobs, top_logprobs) = match body.logprobs {
+        Some(n) if n > 5 => {
+            return Err(ApiError::bad_request(
+                "`logprobs` for /v1/completions must be between 0 and 5",
+            ));
+        }
+        Some(n) => (true, n),
+        None => (false, 0),
+    };
+
     let sampling = SamplingParams {
         max_tokens: body.max_tokens.unwrap_or(512).max(1),
         temperature: body.temperature.unwrap_or(0.0).max(0.0),
@@ -268,6 +328,12 @@ pub(super) async fn completions_handler(
         top_k: body.top_k.unwrap_or(0),
         seed: body.seed,
         stop: body.stop.map(StopParam::into_vec).unwrap_or_default(),
+        presence_penalty,
+        frequency_penalty,
+        repetition_penalty,
+        logprobs: want_logprobs,
+        top_logprobs,
+        ..SamplingParams::default()
     };
 
     let req = GenerateRequest {
@@ -318,11 +384,13 @@ pub(super) async fn completions_handler(
             created,
             model_name,
             include_usage,
+            want_logprobs,
             logger,
         ));
     }
 
     let mut text = String::new();
+    let mut logprobs: Vec<TokenLogprob> = Vec::new();
     let mut final_stats: Option<GenerateStats> = None;
 
     loop {
@@ -343,6 +411,13 @@ pub(super) async fn completions_handler(
                 logger.on_delta(&d);
                 match d {
                     OutputDelta::Content(s) | OutputDelta::Reasoning(s) => text.push_str(&s),
+                    OutputDelta::ContentLogprobs {
+                        text: s,
+                        logprobs: lps,
+                    } => {
+                        text.push_str(&s);
+                        logprobs.extend(lps);
+                    }
                     OutputDelta::ToolCall(_) => {}
                 }
             }
@@ -365,6 +440,11 @@ pub(super) async fn completions_handler(
             return Err(ApiError::internal("generation terminated early"));
         }
     };
+    let lp_val = if want_logprobs {
+        completion_logprobs_json(&logprobs, 0)
+    } else {
+        serde_json::Value::Null
+    };
     let payload = serde_json::json!({
         "id": completion_id,
         "object": "text_completion",
@@ -373,6 +453,7 @@ pub(super) async fn completions_handler(
         "choices": [{
             "index": 0,
             "text": text,
+            "logprobs": lp_val,
             "finish_reason": stats.finish_reason.as_openai_str(),
         }],
         "usage": UsagePayload::from_stats(&stats),

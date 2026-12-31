@@ -331,6 +331,7 @@ fn make_sampler(temp: f32, seed: u64) -> Sampler {
         min_p: 0.0,
         top_k: 0,
         seed,
+        ..Default::default()
     })
 }
 
@@ -503,10 +504,11 @@ pub(super) fn execute_bench<E: ExpertStore>(
                 state,
                 &mut w_sampler,
                 tok,
+                None,
                 w_dec + 1,
                 false,
                 true,
-                |_| (true, false),
+                |_, _| (true, false),
                 || is_bench_cancelled(tx, shutdown),
             )?;
             if outcome.cancelled {
@@ -641,10 +643,11 @@ pub(super) fn execute_bench<E: ExpertStore>(
                 state,
                 &mut dc_sampler,
                 first_tok,
+                None,
                 effective_cfg.tg + 1,
                 false,
                 true,
-                |_| (true, false),
+                |_, _| (true, false),
                 || is_bench_cancelled(tx, shutdown),
             )?;
             if outcome.cancelled {

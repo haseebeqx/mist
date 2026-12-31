@@ -1098,7 +1098,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         self.expert_store.trim_slab_pool(32);
 
         // 3. Final Readout + LM-Head (FlashSampling when all-greedy; single-pass batched logits when any sampled)
-        let all_greedy = samplers.iter().all(|s| s.is_greedy());
+        let all_greedy = samplers.iter().all(|s| s.can_use_fast_greedy_argmax());
         let lm_w_raw = self
             .output
             .mtl()

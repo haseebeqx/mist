@@ -23,8 +23,8 @@ use super::bench::execute_bench;
 use super::generate::execute_generate;
 use super::scheduler::{resolve_max_sessions, ConcurrentScheduler};
 use super::{
-    derive_max_context, infer_model_id, EngineConfig, EngineReady, GenerateEvent, ModelInfo,
-    WorkerCommand, FR_SPEC_VOCAB,
+    derive_max_context, infer_model_id, EngineConfig, EngineReady, GenerateEvent,
+    MemoryReleaseResult, ModelInfo, WorkerCommand, FR_SPEC_VOCAB,
 };
 
 fn warn_red(msg: &str) {
@@ -477,6 +477,17 @@ pub(super) fn run_engine_worker(
                         session_started = false;
                         scheduler.enqueue(req, tx, &tokenizer);
                     }
+                    Ok(WorkerCommand::ReleaseMemory { reply }) => {
+                        let before = mem_mgr.snapshot();
+                        let freed_bytes = mem_mgr.release_reclaimable_caches();
+                        let after = mem_mgr.snapshot();
+                        mem_mgr.maybe_log("api-release-busy");
+                        let _ = reply.send(MemoryReleaseResult {
+                            freed_bytes,
+                            before: Some(before),
+                            after: Some(after),
+                        });
+                    }
                     Ok(other) => {
                         deferred_cmds.push_back(other);
                     }
@@ -553,6 +564,19 @@ pub(super) fn run_engine_worker(
                 }
                 session_started = false;
                 let _ = reply.send(());
+            }
+            WorkerCommand::ReleaseMemory { reply } => {
+                let before = mem_mgr.snapshot();
+                scheduler.release_idle_scratch();
+                let freed_bytes = mem_mgr.release_reclaimable_caches();
+                let after = mem_mgr.snapshot();
+                idle_released = true;
+                mem_mgr.maybe_log("api-release");
+                let _ = reply.send(MemoryReleaseResult {
+                    freed_bytes,
+                    before: Some(before),
+                    after: Some(after),
+                });
             }
             WorkerCommand::Bench { cfg: bench_cfg, tx } => {
                 scheduler.drain_all(

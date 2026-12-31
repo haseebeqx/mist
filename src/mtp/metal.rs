@@ -309,8 +309,8 @@ impl<'a> MtpHead<'a> {
         // are special tokens + BPE merge-rank ordered -> 0 extra RAM, 8x less DRAM at 32K, 100% lossless!)
         let draft_v = self.fr_spec_vocab as u32;
         let e_first = if self.concat_e_first { 1u32 } else { 0u32 };
-        let is_greedy = sampler.is_greedy();
-        let need_logits = !is_greedy || gate.is_some();
+        let is_fast_greedy = sampler.can_use_fast_greedy_argmax();
+        let need_logits = !is_fast_greedy || gate.is_some();
 
         let m = state.metal.as_mut().unwrap();
         m.ensure_mtp_buffers(p)?;

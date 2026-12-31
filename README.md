@@ -187,12 +187,16 @@ mist serve --model /path/to/checkpoint
 
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /health` | Liveness status, loaded model, backend, `max_context`, vision/MTP flags, and live memory telemetry |
+| `GET /health` | Liveness status, loaded model, backend, `max_context`, vision/MTP flags, and live memory telemetry (unauthenticated) |
 | `GET /v1/models` | OpenAI model list with `max_model_len` |
-| `POST /v1/chat/completions` | OpenAI streaming SSE & non-streaming JSON chat: `reasoning_effort` (`low`/`high`/`max`/`none`), `reasoning_content`, `tools`/`tool_calls`, `response_format` (`json_schema` / `json_object`), multimodal `image_url` (base64 data URI), `stream_options.include_usage`, `temperature`, `top_p`, `min_p`, `top_k`, `seed`, `stop` |
-| `POST /v1/completions` | Raw text completions and Fill-In-The-Middle (FIM) via `suffix` |
+| `GET /v1/models/{id}` | Retrieve a single OpenAI model object by ID (supports both unencoded `/` and `%2F` model IDs; returns 404 `model_not_found` for unknown IDs) |
+| `POST /v1/chat/completions` | OpenAI streaming SSE & non-streaming JSON chat: `reasoning_effort` (`low`/`medium`/`high`/`max`/`none`), `reasoning_content`, `tools`/`tool_calls`, `tool_choice` (`none`/`auto`/`required`/named function/`allowed_tools`), `response_format` (`json_schema` / `json_object`), multimodal `image_url` (base64 data URI), `logprobs`/`top_logprobs`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `stream_options.include_usage`, `temperature`, `top_p`, `min_p`, `top_k`, `seed`, `stop` |
+| `POST /v1/completions` | Raw text completions and Fill-In-The-Middle (FIM) via `suffix`, plus `logprobs` (`0–5`) and `presence_penalty`/`frequency_penalty`/`repetition_penalty` |
+| `POST /v1/responses` | OpenAI Responses API (streaming SSE & non-streaming JSON): string or item-array `input` (`message`, `function_call`, `function_call_output`, `reasoning`), `instructions`, `previous_response_id` (bounded in-memory store; `store: false` opts out), flattened function `tools` + `tool_choice`, `reasoning.effort`, `text.format` (`text`/`json_object`/`json_schema`), `top_logprobs`/`include: ["message.output_text.logprobs"]`, repetition penalties, and `metadata` |
+| `GET /v1/responses/{id}` | Retrieve a stored OpenAI response by ID |
 | `POST /v1/messages` | Anthropic Messages API (streaming SSE & non-streaming JSON): `system` (string or text blocks), extended `thinking` (`enabled`/`adaptive`/`disabled`), `output_config` (`effort`, `format.json_schema`), `tools`/`tool_choice`/`tool_use`/`tool_result`, multimodal base64 `image` blocks, `stop_sequences`, and prefix-cache `cache_read_input_tokens` |
 | `POST /v1/messages/count_tokens` | Anthropic exact prompt token counting (`{"input_tokens": N}`) |
+| `POST /v1/memory/release` | On-demand reclamation of evictable caches (expert LRU, MTP experts, prefix RAM, idle Metal scratch, and free macOS allocator pages), returning `freed_bytes` and `before`/`after` memory snapshots |
 
 **Anthropic Messages API & Claude Code:**
 
@@ -488,7 +492,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 
 ### Subcommand Flags
 
-- **`mist serve`:** `--host <ADDR>` (default `127.0.0.1`), `--port <PORT>` (default `8080`).
+- **`mist serve`:** `--host <ADDR>` (default `127.0.0.1`), `--port <PORT>` (default `8080`), `--api-key <KEY>` (optional auth key required on `/v1/*` via `Authorization: Bearer <KEY>` or `x-api-key: <KEY>`; falls back to `MIST_API_KEY`), `--max-sessions <N>`.
 - **`mist run <PROMPT>`:** `-i, --image <PATH>` (repeatable, file path or data URI; interleave with `<image>`), `--system <TEXT>`, `-n, --max-tokens <N>` (default `1024`), `--temp <F32>` (default `0.0`), `--reasoning-effort <low|high|max|none>` (default `low`), `--hide-thinking`, `--stats`.
 - **`mist chat`:** `--system <TEXT>`, `-n, --max-tokens <N>`, `--temp <F32>`, `--reasoning-effort <low|high|max|none>`, `--hide-thinking`, `--stats`.
 - **`mist bench`:** `--frontiers <LIST>` (default `0,2k,4k,8k,16k,32k`, supports `K`/`M` binary suffixes), `--1m` / `--full-context` (sweeps the full power-of-two ladder `0, 2K, 4K, ..., 512K, ~1M` up to `max_context`), `--pp <N>` (default `1024`), `--tg <N>` (default `64`), `--warmup <N>` (default `512`, `0` = cold), `--reps <N>` (default `1`), `--temp <F32>` (default `0.0`), `--seed <U64>` (default `42`), `--prompt-file <PATH>`, `--format <table|markdown|json>` (default `table`), `--json-out <PATH>`, `--compare <BASELINE.json>`.
@@ -503,6 +507,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | `MIST_MAX_CACHE_DISK_WRITES` | `auto` | Rolling 24-hour SSD write budget for `HiState v3` prefix cache (`auto` = `25–200 GiB` by volume size, `0` = RAM-only, `unlimited` disables cap) |
 | `MIST_PREFIX_CACHE_POLICY` | `write-back` | Disk write policy for `HiState v3` (`write-back`, `selective`, or `write-through`) |
 | `MIST_PREFIX_CACHE_TTL_DAYS` | `14` | Auto-expire `HiState v3` prefix cache files untouched for longer than `N` days (`0` disables) |
+| `MIST_API_KEY` | Unset | Optional fallback API key for `mist serve` when `--api-key` is omitted (enforced on `/v1/*`, `/health` exempt) |
 | `MIST_IDLE_RELEASE_SECS` | `600` | Seconds of server idleness before releasing reclaimable caches back to macOS (`0` disables) |
 | `MIST_PREFILL_CHUNK` | `auto` | Override prefill chunk size (default up to `8192`) |
 | `MIST_FULL_EMBEDDINGS` | Unset | Keep full uncompressed BF16 token embedding table in RAM instead of tiered hot embeddings |

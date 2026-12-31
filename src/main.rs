@@ -221,7 +221,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Start the OpenAI/Anthropic-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/health`).
+    /// Start the OpenAI/Anthropic-compatible HTTP server (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/v1/memory/release`, `/health`).
     Serve {
         #[command(flatten)]
         engine: EngineArgs,
@@ -233,6 +233,10 @@ enum Command {
         /// Bind port.
         #[arg(long, default_value_t = 8080)]
         port: u16,
+
+        /// Optional API key required on `/v1/*` endpoints (`Authorization: Bearer <KEY>` or `x-api-key: <KEY>`); falls back to `MIST_API_KEY` env var when unset.
+        #[arg(long, value_name = "KEY")]
+        api_key: Option<String>,
 
         /// Maximum concurrent active sessions (auto-calibrated by RAM & expert residency if omitted: 4 on Deep-NVMe/<=40G, 8 on 48-96G, 16 on 128G+).
         #[arg(long)]
@@ -370,13 +374,26 @@ async fn main() -> Result<()> {
             engine,
             host,
             port,
+            api_key,
             max_sessions,
         } => {
             let mut cfg = engine.into_config()?;
             cfg.max_sessions = max_sessions;
+            let resolved_api_key = api_key
+                .or_else(|| std::env::var("MIST_API_KEY").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let handle = EngineHandle::spawn(cfg)?;
             print_startup_banner(&handle);
-            let res = serve(handle.clone(), ServerConfig { host, port }).await;
+            let res = serve(
+                handle.clone(),
+                ServerConfig {
+                    host,
+                    port,
+                    api_key: resolved_api_key,
+                },
+            )
+            .await;
             handle.shutdown();
             res
         }
@@ -590,7 +607,7 @@ async fn stream_to_stdout(
                         stdout.flush()?;
                     }
                 }
-                OutputDelta::Content(s) => {
+                OutputDelta::Content(s) | OutputDelta::ContentLogprobs { text: s, .. } => {
                     if in_reasoning && !hide_thinking {
                         print!("[/THINK]");
                         in_reasoning = false;
