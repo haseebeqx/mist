@@ -5,7 +5,7 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-31
 
 ### Added
 - **Community benchmark ledger (`BENCHMARKS.md`):** Added a provenance-tiered Apple Silicon hardware ledger (`owner-measured`, `community-submitted`, `community-reproduced`) and hardware-gaps matrix, seeded with the M1 Max 64 GiB reference rows and the first community Apple M5 Max 128 GiB Metal 4 submission (`#2`).

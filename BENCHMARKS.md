@@ -18,14 +18,14 @@ Want to add your Mac? See [How to submit](#how-to-submit) or open a [benchmark i
 
 ### `NemoChonk-Nano-95B-A7B-Preview` (95B / 7B active, official unmodified BF16 + MXFP4)
 
-| Mac / SoC | RAM | GPU Cores | Backend | Expert Residency | Prefill (med / max) | Decode (med / max) | Context Sweep | Version | Provenance | Credit / Source |
+| Mac / SoC | RAM | GPU Cores | Backend | Expert Residency | Prefill (med / max) | Decode (med / max) | Context Sweep | Measured Version | Provenance | Credit / Source |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Apple M5 Max** (`Mac17,7`, 6P+12E) | 128 GiB | *TBD* | `metal4` (Apple10, experimental) | 100.0% (`14336/14336`) | **694.5** / 746.8 tok/s | **60.9** / 63.4 tok/s | `0 → 32K` (`pp=1024, tg=64, reps=3`) | `v0.4.2` (`fac6f90d68`) | `community-submitted` | [@hokreb](https://github.com/hokreb) · [Issue #2](https://github.com/haseebeqx/mist/issues/2) |
-| **Apple M1 Max** (`MacBookPro18,2`, 8P+2E) | 64 GiB | 32 | `metal3` | 82.6% (`11847/14336`) | **373.5** / 396.7 tok/s | **34.2** / 38.1 tok/s | `0 → 32K` (`pp=1024, tg=64, reps=3`) | `v0.5.0` (`main`) | `owner-measured` | [@haseebeqx](https://github.com/haseebeqx) · [Details](#apple-m1-max-64-gib-macbookpro182--nemochonk-nano-95b-a7b-preview) |
+| **Apple M5 Max** (`Mac17,7`, 6P+12E) | 128 GiB | *TBD* | `metal4` (Apple10, experimental) | 100.0% (`14336/14336`) | **694.5** / 746.8 tok/s | **60.9** / 63.4 tok/s | `0 → 32K` (`pp=1024, tg=64, reps=3`) | `v0.4.2` | `community-submitted` | [@hokreb](https://github.com/hokreb) · [Issue #2](https://github.com/haseebeqx/mist/issues/2) |
+| **Apple M1 Max** (`MacBookPro18,2`, 8P+2E) | 64 GiB | 32 | `metal3` | 82.6% (`11847/14336`) | **373.5** / 396.7 tok/s | **34.2** / 38.1 tok/s | `0 → 32K` (`pp=1024, tg=64, reps=3`) | `v0.6.0` | `owner-measured` | [@haseebeqx](https://github.com/haseebeqx) · [Details](#apple-m1-max-64-gib-macbookpro182--nemochonk-nano-95b-a7b-preview) |
 
 ### `NemoChonk-Flash-422B-A24B-Preview` (422B / 24B active, official unmodified BF16 + MXFP4)
 
-| Mac / SoC | RAM | GPU Cores | Backend | Expert Residency | Prefill | Decode | Notes | Version | Provenance | Credit / Source |
+| Mac / SoC | RAM | GPU Cores | Backend | Expert Residency | Prefill | Decode | Notes | Measured Version | Provenance | Credit / Source |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :--- |
 | **Apple M1 Max** (`MacBookPro18,2`, 8P+2E) | 64 GiB | 32 | `metal3` | 9.3% (`4-pread-shards`) | 45.6 tok/s (`PF-3K`) | **2.31–3.29 tok/s** | Deep-NVMe streaming (`mtp=off`, 5.25 GiB/s SSD) | `v0.2.0` | `owner-measured` | [@haseebeqx](https://github.com/haseebeqx) · [README](README.md#nemochonk-flash-422b-a24b-preview-on-m1-max-64-gib) |
 
@@ -37,8 +37,9 @@ Want to add your Mac? See [How to submit](#how-to-submit) or open a [benchmark i
 
 - **Submitted by:** [@hokreb](https://github.com/hokreb) on 2026-12-30 ([Issue #2](https://github.com/haseebeqx/mist/issues/2))
 - **Provenance:** `community-submitted` *(raw JSON, GPU core count, and M1↔M5 greedy output parity check pending)*
+- **Measured version:** `mist v0.4.2`
 - **Hardware:** Apple M5 Max (`Mac17,7`), 6P+12E CPU, 128.0 GiB RAM, macOS 27.3 (`26C62`)
-- **Runtime:** `mist v0.4.2` (`fac6f90d68`) · `metal4(Apple M5 Max [MTL4-experimental/unverified+Apple10])` · KV `F32 (all-RAM)` · MTP `MTP-3+Bayes-SVIP` · Experts `14336/14336` (100.0%, `scales-raw`)
+- **Runtime:** `metal4(Apple M5 Max [MTL4-experimental/unverified+Apple10])` · KV `F32 (all-RAM)` · MTP `MTP-3+Bayes-SVIP` · Experts `14336/14336` (100.0%, `scales-raw`)
 - **Probe:** `pp=1024` · `tg=64` · `temp=0.0` · `warmup=512` · `reps=3`
 
 | Context | Instant Prefill | Instant Decode | ms/tok | MTP Acc | PF Hit | DC Hit | SSD (PF / DC) | State | Footprint |
@@ -53,6 +54,7 @@ Want to add your Mac? See [How to submit](#how-to-submit) or open a [benchmark i
 *Total `73.8s` · Prefill min/med/max: **600.9 / 694.5 / 746.8 tok/s** · Decode min/med/max: **46.8 / 60.9 / 63.4 tok/s***
 
 **Notes:**
+- Recorded on `mist v0.4.2`, prior to the `v0.6.0` Metal 3/4 kernel and M5 NAX prefill optimizations.
 - First real-hardware execution of `mist`'s `MTL4` + `Apple10` path; completed all 6 frontiers with zero crashes and 100% decode expert residency.
 - Decode at `32K` dropped from `63.4` to `46.8 tok/s` (`+5.6 ms/tok`) despite `79.4%` MTP acceptance and `100.0%` decode hit; under investigation alongside Metal 4 vs Metal 3 A/B comparison (`MIST_NO_METAL4=1`).
 
@@ -60,8 +62,9 @@ Want to add your Mac? See [How to submit](#how-to-submit) or open a [benchmark i
 
 - **Measured by:** [@haseebeqx](https://github.com/haseebeqx) on 2026-12-31
 - **Provenance:** `owner-measured`
+- **Measured version:** `mist v0.6.0`
 - **Hardware:** Apple M1 Max (`MacBookPro18,2`), 8P+2E CPU, 32-core GPU, 64.0 GiB RAM, macOS 27.3 (`26C62`)
-- **Runtime:** `mist v0.5.0` (`main`) · `metal3(Apple M1 Max)` · KV `F32 (RAM ~341K tok)` · MTP `MTP-3+Bayes-SVIP` + `SAM` · Experts `11847/14336` (82.6%, `scales-raw`)
+- **Runtime:** `metal3(Apple M1 Max)` · KV `F32 (RAM ~341K tok)` · MTP `MTP-3+Bayes-SVIP` + `SAM` · Experts `11847/14336` (82.6%, `scales-raw`)
 - **Probe:** `pp=1024` · `tg=64` · `temp=0.0` · `warmup=512` · `reps=3` · Token digest: `3166074dbf09f184`
 
 | Context | Instant Prefill | Instant Decode | ms/tok | MTP Acc | PF Hit | DC Hit | SSD (PF / DC) | State | Footprint |
