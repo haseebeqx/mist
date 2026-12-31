@@ -30,8 +30,9 @@ use crate::tokenizer::{ChatRole, ModelSettings, ToolCall};
 use super::format::{next_id, unix_timestamp, RequestLogMeta, RequestLogger};
 use super::sse::cancellable_event_stream;
 use super::types::{
-    is_memory_error_message, parse_openai_reasoning_effort, resolve_openai_tools_and_choice,
-    validate_penalties, ApiError, StopParam,
+    build_constrained_spec, compile_request_constraint, is_memory_error_message,
+    parse_openai_reasoning_effort, resolve_openai_tools_and_choice, validate_penalties, ApiError,
+    StopParam,
 };
 use super::{is_shutting_down, wait_for_shutdown, AppState};
 
@@ -584,13 +585,27 @@ pub(super) async fn responses_handler(
     let reasoning_effort =
         parse_openai_reasoning_effort(body.reasoning.as_ref().and_then(|r| r.effort.as_deref()))?;
     let json_schema = extract_responses_json_schema(body.text.as_ref())?;
-    let (tools_json, num_tools, tool_choice) =
+    let resolved_tools =
         resolve_openai_tools_and_choice(body.tools.as_ref(), body.tool_choice.as_ref())?;
     let (presence_penalty, frequency_penalty, repetition_penalty) = validate_penalties(
         body.presence_penalty,
         body.frequency_penalty,
         body.repetition_penalty,
     )?;
+
+    let constraint_spec = build_constrained_spec(
+        json_schema.as_ref(),
+        &resolved_tools.tool_specs,
+        &resolved_tools.tool_choice,
+        body.parallel_tool_calls.unwrap_or(true),
+    );
+    let constraint = compile_request_constraint(&state.backend, constraint_spec)
+        .await
+        .map_err(ApiError::bad_request)?;
+
+    let tools_json = resolved_tools.tools_json;
+    let num_tools = resolved_tools.num_tools;
+    let tool_choice = resolved_tools.tool_choice;
 
     if let Some(n) = body.top_logprobs {
         if n > 20 {
@@ -630,6 +645,7 @@ pub(super) async fn responses_handler(
         logprobs: want_logprobs,
         top_logprobs,
         tool_choice,
+        constraint,
     };
 
     let should_store = body.store.unwrap_or(true);

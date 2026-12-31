@@ -1770,7 +1770,29 @@ async fn chat_and_completions_logprobs_and_repetition_penalties_work() {
     assert_eq!(res.status(), StatusCode::OK);
     let text =
         String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert!(text.contains(r#""logprobs":{"content":[{"bytes":[52],"logprob":-0.05"#));
+    let lp_chunk = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        .find(|v| v["choices"][0]["logprobs"]["content"].is_array())
+        .expect("SSE stream must contain a chunk with logprobs.content");
+    assert_eq!(
+        lp_chunk["choices"][0]["logprobs"]["content"][0]["token"],
+        "4"
+    );
+    assert_eq!(
+        lp_chunk["choices"][0]["logprobs"]["content"][0]["bytes"],
+        serde_json::json!([52])
+    );
+    assert!(
+        (lp_chunk["choices"][0]["logprobs"]["content"][0]["logprob"]
+            .as_f64()
+            .unwrap()
+            - (-0.05))
+            .abs()
+            < 1e-6
+    );
 
     // 3. Legacy /v1/completions logprobs format
     let res = app
@@ -3024,4 +3046,237 @@ async fn model_aliases_expose_on_models_and_route_base_and_lora_requests() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn constrained_decoding_compiles_and_validates_across_all_endpoints() {
+    let backend = Arc::new(MockBackend::new());
+    let app = build_router(backend.clone());
+
+    // 1. /v1/chat/completions valid response_format json_schema compiles constraint AND keeps
+    //    json_schema in [MODEL_SETTINGS] prompt conditioning.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "return json"}],
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "status",
+                                "strict": true,
+                                "schema": {
+                                    "type": "object",
+                                    "properties": { "ok": { "type": "boolean" } },
+                                    "required": ["ok"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = backend.take_last_req().unwrap();
+    let constraint = req
+        .sampling
+        .constraint
+        .as_ref()
+        .expect("compiled json_schema constraint must be attached");
+    assert!(constraint.has_json_schema());
+    assert!(!constraint.has_tools());
+    match req.input {
+        PromptInput::Chat { settings, .. } => assert!(settings.json_schema.is_some()),
+        _ => panic!("expected PromptInput::Chat"),
+    }
+
+    // 2. /v1/chat/completions rejects invalid JSON schema upfront with 400 Bad Request
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "bad schema"}],
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "bad",
+                                "schema": {
+                                    "type": "object",
+                                    "properties": 123
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 3. /v1/chat/completions strict tool with invalid schema returns 400; non-strict falls back
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "call tool"}],
+                        "tools": [{
+                            "type": "function",
+                            "function": {
+                                "name": "broken_strict",
+                                "strict": true,
+                                "parameters": { "type": "object", "properties": 42 }
+                            }
+                        }],
+                        "tool_choice": "required"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "call tool"}],
+                        "tools": [{
+                            "type": "function",
+                            "function": {
+                                "name": "loose_tool",
+                                "parameters": { "type": "object", "properties": 42 }
+                            }
+                        }],
+                        "tool_choice": "required",
+                        "parallel_tool_calls": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = backend.take_last_req().unwrap();
+    let c = req.sampling.constraint.as_ref().expect("tools constraint");
+    assert!(c.has_tools());
+    assert!(c.tools_required());
+
+    // 4. /v1/responses validates text.format json_schema upfront
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "input": "hello",
+                        "text": {
+                            "format": {
+                                "type": "json_schema",
+                                "schema": { "type": "object", "properties": 99 }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 5. /v1/messages (Anthropic) compiles output_config.format and rejects invalid schemas
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "test",
+                        "max_tokens": 64,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "output_config": {
+                            "format": {
+                                "type": "json_schema",
+                                "schema": {
+                                    "type": "object",
+                                    "properties": { "ok": { "type": "boolean" } },
+                                    "required": ["ok"]
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = backend.take_last_req().unwrap();
+    assert!(req
+        .sampling
+        .constraint
+        .as_ref()
+        .is_some_and(|c| c.has_json_schema()));
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "test",
+                        "max_tokens": 64,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "output_config": {
+                            "format": {
+                                "type": "json_schema",
+                                "schema": { "type": "object", "properties": 7 }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }

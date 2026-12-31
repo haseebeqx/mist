@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
+use crate::constrained::{ConstrainedSpec, ToolGrammarSpec};
 use crate::engine::{
     GenerateEvent, GenerateRequest, GenerateStartInfo, GenerateStats, PromptInput, SamplingParams,
 };
@@ -27,7 +28,7 @@ use crate::tokenizer::{ModelSettings, ReasoningEffort};
 
 use super::format::{next_id, RequestLogMeta, RequestLogger};
 use super::sse::cancellable_event_stream;
-use super::types::is_memory_error_message;
+use super::types::{build_constrained_spec, compile_request_constraint, is_memory_error_message};
 use super::{is_shutting_down, wait_for_shutdown, AppState};
 
 // --- Error Handling ---
@@ -126,6 +127,8 @@ pub(super) struct AnthropicToolChoice {
     #[serde(rename = "type")]
     pub(super) kind: String,
     pub(super) name: Option<String>,
+    #[serde(default)]
+    pub(super) disable_parallel_tool_use: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,13 +280,13 @@ fn extract_json_schema(
 fn convert_anthropic_tools(
     tools: Option<&serde_json::Value>,
     tool_choice: Option<&AnthropicToolChoice>,
-) -> Result<(Option<String>, usize, ToolChoice), AnthropicApiError> {
+) -> Result<(Option<String>, usize, ToolChoice, Vec<ToolGrammarSpec>), AnthropicApiError> {
     let (choice, forced_name) = match tool_choice {
         None => (ToolChoice::Auto, None),
         Some(tc) => match tc.kind.trim().to_ascii_lowercase().as_str() {
             "auto" => (ToolChoice::Auto, None),
             "any" => (ToolChoice::Required, None),
-            "none" => return Ok((None, 0, ToolChoice::None)),
+            "none" => return Ok((None, 0, ToolChoice::None, Vec::new())),
             "tool" => {
                 let name = tc.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 match name {
@@ -314,7 +317,7 @@ fn convert_anthropic_tools(
                 "tool_choice of type 'any' requires non-empty 'tools'",
             ));
         }
-        return Ok((None, 0, choice));
+        return Ok((None, 0, choice, Vec::new()));
     };
 
     let arr = tools_val
@@ -322,6 +325,7 @@ fn convert_anthropic_tools(
         .ok_or_else(|| AnthropicApiError::bad_request("`tools` must be a JSON array"))?;
 
     let mut converted = Vec::with_capacity(arr.len());
+    let mut tool_specs = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let obj = item.as_object().ok_or_else(|| {
             AnthropicApiError::bad_request(format!("tools[{idx}] must be an object"))
@@ -357,6 +361,12 @@ fn convert_anthropic_tools(
             .or_else(|| obj.get("parameters"))
             .cloned()
             .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+        let strict = obj.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
+        tool_specs.push(ToolGrammarSpec {
+            name: name.to_string(),
+            parameters: parameters.clone(),
+            strict,
+        });
         func.insert("parameters".into(), parameters);
 
         converted.push(serde_json::json!({
@@ -379,12 +389,12 @@ fn convert_anthropic_tools(
                 "tool_choice of type 'any' requires non-empty 'tools'",
             ));
         }
-        Ok((None, 0, choice))
+        Ok((None, 0, choice, Vec::new()))
     } else {
         let num = converted.len();
         let json = serde_json::to_string(&converted)
             .map_err(|e| AnthropicApiError::bad_request(format!("invalid tools: {e}")))?;
-        Ok((Some(json), num, choice))
+        Ok((Some(json), num, choice, tool_specs))
     }
 }
 
@@ -392,6 +402,7 @@ struct PreparedPrompt {
     input: PromptInput,
     reasoning_effort: ReasoningEffort,
     tool_choice: ToolChoice,
+    constraint_spec: ConstrainedSpec,
     num_tools: usize,
     num_images: usize,
 }
@@ -415,7 +426,17 @@ fn prepare_anthropic_prompt(
     let system = parse_system(system)?;
     let reasoning_effort = resolve_reasoning_effort(thinking, output_config)?;
     let json_schema = extract_json_schema(output_config)?;
-    let (tools_json, num_tools, tool_choice) = convert_anthropic_tools(tools, tool_choice)?;
+    let allow_parallel = !tool_choice
+        .and_then(|tc| tc.disable_parallel_tool_use)
+        .unwrap_or(false);
+    let (tools_json, num_tools, tool_choice, tool_specs) =
+        convert_anthropic_tools(tools, tool_choice)?;
+    let constraint_spec = build_constrained_spec(
+        json_schema.as_ref(),
+        &tool_specs,
+        &tool_choice,
+        allow_parallel,
+    );
     let num_images = messages
         .iter()
         .flat_map(|m| m.parts.iter())
@@ -434,6 +455,7 @@ fn prepare_anthropic_prompt(
         },
         reasoning_effort,
         tool_choice,
+        constraint_spec,
         num_tools,
         num_images,
     })
@@ -579,6 +601,10 @@ pub(super) async fn messages_handler(
         body.output_config.as_ref(),
     )?;
 
+    let constraint = compile_request_constraint(&state.backend, prepared.constraint_spec)
+        .await
+        .map_err(AnthropicApiError::bad_request)?;
+
     let sampling = SamplingParams {
         max_tokens: body.max_tokens.unwrap_or(4096),
         temperature: body.temperature.unwrap_or(0.0).max(0.0),
@@ -588,6 +614,7 @@ pub(super) async fn messages_handler(
         seed: None,
         stop: body.stop_sequences.unwrap_or_default(),
         tool_choice: prepared.tool_choice,
+        constraint,
         ..SamplingParams::default()
     };
 

@@ -16,10 +16,10 @@ use crate::tokenizer::ModelSettings;
 use super::format::{next_id, unix_timestamp, RequestLogMeta, RequestLogger};
 use super::sse::{chat_sse_response, completion_sse_response};
 use super::types::{
-    chat_logprobs_json, completion_logprobs_json, parse_openai_reasoning_effort,
-    resolve_openai_tools_and_choice, validate_chat_logprobs, validate_penalties, ApiError,
-    ChatCompletionRequest, CompletionRequest, LoadLoraRequest, OpenAiToolCall, ResponseFormat,
-    StopParam, UnloadLoraRequest, UsagePayload,
+    build_constrained_spec, chat_logprobs_json, compile_request_constraint,
+    completion_logprobs_json, parse_openai_reasoning_effort, resolve_openai_tools_and_choice,
+    validate_chat_logprobs, validate_penalties, ApiError, ChatCompletionRequest, CompletionRequest,
+    LoadLoraRequest, OpenAiToolCall, ResponseFormat, StopParam, UnloadLoraRequest, UsagePayload,
 };
 use super::{is_shutting_down, wait_for_shutdown, AppState, ModelAliasTarget};
 
@@ -305,19 +305,29 @@ pub(super) async fn memory_release_handler(
     .into_response())
 }
 
-fn extract_json_schema(rf: Option<&ResponseFormat>) -> Option<serde_json::Value> {
-    let rf = rf?;
-    if rf.kind == "json_schema" {
-        if let Some(ref js) = rf.json_schema {
+fn extract_json_schema(rf: Option<&ResponseFormat>) -> Result<Option<serde_json::Value>, ApiError> {
+    let Some(rf) = rf else {
+        return Ok(None);
+    };
+    match rf.kind.trim().to_ascii_lowercase().as_str() {
+        "text" => Ok(None),
+        "json_object" => Ok(Some(serde_json::json!({"type": "object"}))),
+        "json_schema" => {
+            let js = rf.json_schema.as_ref().ok_or_else(|| {
+                ApiError::bad_request(
+                    "`response_format` of type 'json_schema' missing 'json_schema'",
+                )
+            })?;
             if let Some(inner) = js.get("schema") {
-                return Some(inner.clone());
+                Ok(Some(inner.clone()))
+            } else {
+                Ok(Some(js.clone()))
             }
-            return Some(js.clone());
         }
-    } else if rf.kind == "json_object" {
-        return Some(serde_json::json!({"type": "object"}));
+        other => Err(ApiError::bad_request(format!(
+            "unsupported response_format.type '{other}' (expected: text, json_object, json_schema)"
+        ))),
     }
-    None
 }
 
 pub(super) async fn chat_completions_handler(
@@ -331,8 +341,8 @@ pub(super) async fn chat_completions_handler(
     }
 
     let reasoning_effort = parse_openai_reasoning_effort(body.reasoning_effort.as_deref())?;
-    let json_schema = extract_json_schema(body.response_format.as_ref());
-    let (tools_json, num_tools, tool_choice) =
+    let json_schema = extract_json_schema(body.response_format.as_ref())?;
+    let resolved_tools =
         resolve_openai_tools_and_choice(body.tools.as_ref(), body.tool_choice.as_ref())?;
     let (presence_penalty, frequency_penalty, repetition_penalty) = validate_penalties(
         body.presence_penalty,
@@ -340,6 +350,20 @@ pub(super) async fn chat_completions_handler(
         body.repetition_penalty,
     )?;
     let (want_logprobs, top_logprobs) = validate_chat_logprobs(body.logprobs, body.top_logprobs)?;
+
+    let constraint_spec = build_constrained_spec(
+        json_schema.as_ref(),
+        &resolved_tools.tool_specs,
+        &resolved_tools.tool_choice,
+        body.parallel_tool_calls.unwrap_or(true),
+    );
+    let constraint = compile_request_constraint(&state.backend, constraint_spec)
+        .await
+        .map_err(ApiError::bad_request)?;
+
+    let tools_json = resolved_tools.tools_json;
+    let num_tools = resolved_tools.num_tools;
+    let tool_choice = resolved_tools.tool_choice;
 
     let num_images = messages
         .iter()
@@ -366,6 +390,7 @@ pub(super) async fn chat_completions_handler(
         logprobs: want_logprobs,
         top_logprobs,
         tool_choice,
+        constraint,
     };
 
     let lora = match state.resolve_model_request(body.model.as_deref(), body.lora.as_deref()) {

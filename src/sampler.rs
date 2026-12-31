@@ -7,6 +7,7 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
+use crate::constrained::GrammarConstraint;
 use crate::tokenizer::{TOK_END_THINK, TOK_EOS, TOK_THINK, TOK_TOOL_CALLS};
 
 /// Tool-calling constraint applied during generation (`tool_choice`).
@@ -161,6 +162,7 @@ pub struct Sampler {
     gen_counts: HashMap<u32, u32>,
     work_logits: Vec<f32>,
     tool_constraint: ToolConstraintState,
+    grammar: Option<GrammarConstraint>,
     last_logprob: Option<RawTokenLogprob>,
 }
 
@@ -406,6 +408,7 @@ impl Sampler {
             gen_counts: HashMap::new(),
             work_logits: Vec::new(),
             tool_constraint: ToolConstraintState::Inactive,
+            grammar: None,
             last_logprob: None,
         }
     }
@@ -431,6 +434,52 @@ impl Sampler {
         !matches!(self.tool_constraint, ToolConstraintState::Inactive)
     }
 
+    /// True if an `llguidance` grammar mask is currently active for this decode step.
+    /// Returns `false` during unconstrained text in `tool_choice: auto` until `[TOOL_CALLS]`.
+    pub fn has_active_grammar_mask(&self) -> bool {
+        self.grammar
+            .as_ref()
+            .is_some_and(GrammarConstraint::needs_logit_mask)
+    }
+
+    /// True when in unconstrained `tool_choice: auto` mode watching for `[TOOL_CALLS]` to
+    /// engage the strict tool-call grammar.
+    pub fn is_watching_for_tool_trigger(&self) -> bool {
+        self.grammar
+            .as_ref()
+            .is_some_and(GrammarConstraint::is_watching_for_tool_trigger)
+    }
+
+    /// Attach a per-session `llguidance` grammar constraint (strictly subsumes `tool_choice`
+    /// masking when present).
+    pub fn set_grammar(&mut self, grammar: GrammarConstraint) {
+        self.grammar = Some(grammar);
+        self.tool_constraint = ToolConstraintState::Inactive;
+    }
+
+    /// Save a speculative grammar checkpoint before an MTP-3 `draft_chain` rollout.
+    pub fn begin_speculative_grammar(&mut self) {
+        if let Some(ref mut g) = self.grammar {
+            g.begin_speculative();
+        }
+    }
+
+    /// Advance the grammar speculatively during an MTP-3 draft step.
+    /// Returns `false` when drafting should stop after this token (EOS or grammar end).
+    pub fn speculative_advance_grammar(&mut self, tok: u32) -> bool {
+        match self.grammar {
+            Some(ref mut g) => g.speculative_advance(tok),
+            None => tok != TOK_EOS,
+        }
+    }
+
+    /// Roll back all speculative grammar advances after an MTP-3 `draft_chain` completes.
+    pub fn rollback_speculative_grammar(&mut self) {
+        if let Some(ref mut g) = self.grammar {
+            g.rollback_speculative();
+        }
+    }
+
     /// True when MTP-3 speculative drafting can safely run for the current decode step.
     /// Forced tool-choice prefixes run 1-token steps until `[TOOL_CALLS]` (+ tool name) is emitted,
     /// then MTP-3 automatically resumes at full speed for the arguments.
@@ -447,6 +496,7 @@ impl Sampler {
             && !self.has_penalties()
             && !self.cfg.logprobs
             && !self.has_active_tool_choice_constraint()
+            && !self.has_active_grammar_mask()
     }
 
     /// Configure an optional `tool_choice` logit constraint for this generation.
@@ -544,6 +594,9 @@ impl Sampler {
         if let Some(st) = next_state {
             self.tool_constraint = st;
         }
+        if let Some(ref mut g) = self.grammar {
+            g.consume_token(tok);
+        }
     }
 
     /// Take the `RawTokenLogprob` computed during the most recent `sample` / `verify_draft_proposal`.
@@ -558,12 +611,13 @@ impl Sampler {
     }
 
     /// Populate `self.work_logits` with penalized/masked logits when any transform is active.
-    /// Returns `true` if `self.work_logits` was populated and should be read instead of `logits`.
-    fn prepare_work_logits(&mut self, logits: &[f32], apply_tool_mask: bool) -> bool {
+    /// Returns `(used_work_logits, any_allowed_in_range)`.
+    fn prepare_work_logits(&mut self, logits: &[f32], apply_masks: bool) -> (bool, bool) {
         let do_pen = self.has_penalties();
-        let do_mask = apply_tool_mask && self.has_active_tool_choice_constraint();
-        if !do_pen && !do_mask {
-            return false;
+        let do_tool_mask = apply_masks && self.has_active_tool_choice_constraint();
+        let do_grammar_mask = apply_masks && self.has_active_grammar_mask();
+        if !do_pen && !do_tool_mask && !do_grammar_mask {
+            return (false, true);
         }
         self.work_logits.clear();
         self.work_logits.extend_from_slice(logits);
@@ -611,7 +665,7 @@ impl Sampler {
             }
         }
 
-        if do_mask {
+        if do_tool_mask {
             match &self.tool_constraint {
                 ToolConstraintState::Inactive => {}
                 ToolConstraintState::ForbidTools => {
@@ -661,12 +715,23 @@ impl Sampler {
                 }
             }
         }
-        true
+
+        let any_allowed = if do_grammar_mask {
+            if let Some(ref mut g) = self.grammar {
+                g.apply_mask_to_logits(&mut self.work_logits)
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+
+        (true, any_allowed)
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
         debug_assert!(!logits.is_empty());
-        let used_work = self.prepare_work_logits(logits, true);
+        let (used_work, _) = self.prepare_work_logits(logits, true);
         let eff = if used_work {
             &self.work_logits[..]
         } else {
@@ -683,16 +748,23 @@ impl Sampler {
 
     /// Sample an exact draft proposal `(token, q(token), sparse q support)` from `draft_logits`
     /// for mathematically lossless (`L-Dist`) speculative decoding at any temperature!
-    pub fn sample_draft(&mut self, draft_logits: &[f32]) -> DraftProposal {
+    ///
+    /// Returns `None` when a grammar mask is active and zero allowed tokens fall inside
+    /// `0..draft_logits.len()` (e.g., FR-Spec 32K doesn't cover a required rare token), so
+    /// callers can stop speculative drafting cleanly and let the full-vocab target pick it.
+    pub fn try_sample_draft(&mut self, draft_logits: &[f32]) -> Option<DraftProposal> {
         debug_assert!(!draft_logits.is_empty());
-        let used_work = self.prepare_work_logits(draft_logits, true);
+        let (used_work, any_allowed) = self.prepare_work_logits(draft_logits, true);
+        if !any_allowed {
+            return None;
+        }
         let eff = if used_work {
             &self.work_logits[..]
         } else {
             draft_logits
         };
         if self.cfg.temperature <= 0.0 {
-            return DraftProposal::greedy_from_logits(eff);
+            return Some(DraftProposal::greedy_from_logits(eff));
         }
         build_filtered_dist_into(&self.cfg, &mut self.candidates, eff);
         let q_max = self.candidates.first().map(|c| c.1).unwrap_or(1.0);
@@ -708,12 +780,19 @@ impl Sampler {
         }
         let mut support = self.candidates.clone();
         support.sort_unstable_by_key(|&(id, _)| id);
-        DraftProposal {
+        Some(DraftProposal {
             token: chosen.0,
             prob: chosen.1,
             confidence: q_max,
             support,
-        }
+        })
+    }
+
+    /// Sample an exact draft proposal `(token, q(token), sparse q support)` from `draft_logits`
+    /// for mathematically lossless (`L-Dist`) speculative decoding at any temperature!
+    pub fn sample_draft(&mut self, draft_logits: &[f32]) -> DraftProposal {
+        self.try_sample_draft(draft_logits)
+            .unwrap_or_else(|| DraftProposal::greedy_from_logits(draft_logits))
     }
 
     /// Stage 6: Strictly lossless speculative rejection sampling (Leviathan et al., ICML '23).
@@ -736,7 +815,7 @@ impl Sampler {
             }
         }
 
-        let used_work = self.prepare_work_logits(target_logits, true);
+        let (used_work, _) = self.prepare_work_logits(target_logits, true);
         let eff = if used_work {
             &self.work_logits[..]
         } else {
@@ -1095,5 +1174,206 @@ mod tests {
         let good_draft = DraftProposal::greedy(1);
         assert_eq!(s_mtp.verify_draft_proposal(&good_draft, &logits), Ok(1));
         assert_eq!(s_mtp.take_last_logprob().unwrap(), ref_lp);
+    }
+
+    #[test]
+    fn constrained_grammar_mtp3_speculative_verify_is_bit_exact_to_single_step() {
+        use crate::constrained::{
+            build_parser_factory, build_test_byte_tok_env, compile_with_factory, ConstrainedSpec,
+        };
+
+        let env = build_test_byte_tok_env();
+        let factory = build_parser_factory(&env).expect("factory");
+        let spec = ConstrainedSpec {
+            json_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "n": { "type": "integer", "minimum": 1, "maximum": 9 }
+                },
+                "required": ["ok", "n"],
+                "additionalProperties": false
+            })),
+            ..Default::default()
+        };
+        let compiled = compile_with_factory(&factory, &spec).expect("compile");
+        let vocab = 38 + 256;
+
+        // Deterministic synthetic target logits per token position (deliberately giving high
+        // scores to invalid tokens too, so grammar masking actively steers every step).
+        let target_logits_for = |step: usize| -> Vec<f32> {
+            let mut l = vec![-2.0f32; vocab];
+            for (i, slot) in l.iter_mut().enumerate() {
+                let h = ((step as u64)
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((i as u64).wrapping_mul(1442695040888963407)))
+                    >> 32;
+                *slot = ((h % 1000) as f32) / 100.0 - 5.0;
+            }
+            // Gently prefer ending cleanly once past the JSON body
+            if step >= 18 {
+                l[TOK_EOS as usize] = 9.0;
+            }
+            l
+        };
+
+        let cfg = SamplerConfig {
+            temperature: 0.0,
+            logprobs: true,
+            top_logprobs: 3,
+            ..Default::default()
+        };
+
+        // Path A: 1-token reference decode
+        let mut s_ref = Sampler::new(cfg);
+        s_ref.set_grammar(compiled.instantiate(false));
+        assert!(!s_ref.can_use_fast_greedy_argmax());
+        assert!(s_ref.mtp_allowed());
+
+        let mut ref_toks = Vec::new();
+        let mut ref_lps = Vec::new();
+        for step in 0..64 {
+            let logits = target_logits_for(step);
+            let tok = s_ref.sample(&logits);
+            ref_lps.push(s_ref.take_last_logprob().unwrap());
+            ref_toks.push(tok);
+            if tok == TOK_EOS {
+                break;
+            }
+            s_ref.record_generated_token(tok);
+        }
+        assert_eq!(*ref_toks.last().unwrap(), TOK_EOS);
+        let ref_bytes: Vec<u8> = ref_toks[..ref_toks.len() - 1]
+            .iter()
+            .map(|&t| (t - 38) as u8)
+            .collect();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&ref_bytes).expect("must be strictly valid JSON");
+        assert!(parsed["ok"].is_boolean());
+        assert!(parsed["n"].is_i64());
+
+        // Path B: MTP-3 speculative draft (with perturbed draft logits causing mix of accepts
+        // & rejects) + speculative rollback + verify_draft_proposal!
+        let mut s_mtp = Sampler::new(cfg);
+        s_mtp.set_grammar(compiled.instantiate(false));
+
+        let mut mtp_toks = Vec::new();
+        let mut mtp_lps = Vec::new();
+        let mut pos = 0usize;
+        while pos < 64 {
+            let mut proposals = Vec::new();
+            s_mtp.begin_speculative_grammar();
+            for d in 0..3 {
+                let mut draft_logits = target_logits_for(pos + d);
+                // Perturb every other draft step so we test BOTH accepts and rejects!
+                if (pos + d) % 2 == 1 {
+                    draft_logits.reverse();
+                }
+                let Some(prop) = s_mtp.try_sample_draft(&draft_logits) else {
+                    break;
+                };
+                let tok = prop.token;
+                proposals.push(prop);
+                if !s_mtp.speculative_advance_grammar(tok) {
+                    break;
+                }
+            }
+            s_mtp.rollback_speculative_grammar();
+
+            let mut rejected = false;
+            let mut stopped = false;
+            for prop in &proposals {
+                let t_logits = target_logits_for(pos);
+                match s_mtp.verify_draft_proposal(prop, &t_logits) {
+                    Ok(tok) => {
+                        mtp_lps.push(s_mtp.take_last_logprob().unwrap());
+                        mtp_toks.push(tok);
+                        pos += 1;
+                        if tok == TOK_EOS {
+                            stopped = true;
+                            break;
+                        }
+                        s_mtp.record_generated_token(tok);
+                    }
+                    Err(corr) => {
+                        mtp_lps.push(s_mtp.take_last_logprob().unwrap());
+                        mtp_toks.push(corr);
+                        pos += 1;
+                        rejected = true;
+                        if corr == TOK_EOS {
+                            stopped = true;
+                        } else {
+                            s_mtp.record_generated_token(corr);
+                        }
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+            if !rejected {
+                // Bonus token after full draft accept
+                let t_logits = target_logits_for(pos);
+                let bonus = s_mtp.sample(&t_logits);
+                mtp_lps.push(s_mtp.take_last_logprob().unwrap());
+                mtp_toks.push(bonus);
+                pos += 1;
+                if bonus == TOK_EOS {
+                    break;
+                }
+                s_mtp.record_generated_token(bonus);
+            }
+        }
+
+        // Bit-exact parity: identical token sequence AND identical logprobs!
+        assert_eq!(mtp_toks, ref_toks);
+        assert_eq!(mtp_lps, ref_lps);
+    }
+
+    #[test]
+    fn auto_tools_grammar_keeps_fast_greedy_until_tool_calls_token() {
+        use crate::constrained::{
+            build_parser_factory, build_test_byte_tok_env, compile_with_factory, ConstrainedSpec,
+            ToolGrammarSpec,
+        };
+
+        let env = build_test_byte_tok_env();
+        let factory = build_parser_factory(&env).expect("factory");
+        let spec = ConstrainedSpec {
+            tools: vec![ToolGrammarSpec {
+                name: "ping".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                strict: true,
+            }],
+            tools_required: false,
+            forbid_tools: false,
+            allow_parallel_tools: false,
+            json_schema: None,
+        };
+        let compiled = compile_with_factory(&factory, &spec).expect("compile");
+
+        let mut s = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        });
+        s.set_grammar(compiled.instantiate(true));
+        assert!(s.can_use_fast_greedy_argmax());
+        assert!(s.is_watching_for_tool_trigger());
+
+        s.record_generated_token(38 + b'H' as u32);
+        assert!(s.can_use_fast_greedy_argmax());
+
+        // Triggering [TOOL_CALLS] switches immediately to strict grammar masking
+        s.record_generated_token(TOK_TOOL_CALLS);
+        assert!(!s.can_use_fast_greedy_argmax());
+        assert!(s.has_active_grammar_mask());
+        assert!(!s.is_watching_for_tool_trigger());
+
+        // First byte of tool name must be 'p'
+        let mut logits = vec![0.0f32; 38 + 256];
+        logits[38 + b'z' as usize] = 10.0;
+        logits[38 + b'p' as usize] = 1.0;
+        assert_eq!(s.sample(&logits), 38 + b'p' as u32);
     }
 }

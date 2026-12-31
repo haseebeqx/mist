@@ -212,11 +212,15 @@ pub(super) fn build_sampler_for_request(
         }
         PromptInput::Completion { .. } => false,
     };
-    let name_tokens = match &req.sampling.tool_choice {
-        ToolChoice::Named(name) => tokenizer.encode_ordinary(name),
-        _ => Vec::new(),
-    };
-    sampler.set_tool_choice(&req.sampling.tool_choice, allow_thinking, &name_tokens);
+    if let Some(ref compiled) = req.sampling.constraint {
+        sampler.set_grammar(compiled.instantiate(allow_thinking));
+    } else {
+        let name_tokens = match &req.sampling.tool_choice {
+            ToolChoice::Named(name) => tokenizer.encode_ordinary(name),
+            _ => Vec::new(),
+        };
+        sampler.set_tool_choice(&req.sampling.tool_choice, allow_thinking, &name_tokens);
+    }
     sampler.seed_prompt_tokens(prompt_ids);
     sampler
 }

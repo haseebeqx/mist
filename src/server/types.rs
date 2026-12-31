@@ -7,9 +7,11 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::constrained::{CompiledConstraint, ConstrainedSpec, ToolGrammarSpec};
 use crate::engine::GenerateStats;
 use crate::output::{ParsedToolCall, TokenLogprob};
 use crate::sampler::ToolChoice;
+use crate::server::InferenceBackend;
 use crate::tokenizer::ReasoningEffort;
 
 // --- Error Handling ---
@@ -357,22 +359,104 @@ fn parse_openai_tool_choice(val: Option<&serde_json::Value>) -> Result<ParsedToo
     }
 }
 
-/// Resolve OpenAI `tools` and `tool_choice` into `(tools_json, num_tools, ToolChoice)`.
+/// Resolved OpenAI `tools` + `tool_choice` ready for both prompt formatting and `llguidance`.
+pub(super) struct ResolvedTools {
+    pub(super) tools_json: Option<String>,
+    pub(super) num_tools: usize,
+    pub(super) tool_choice: ToolChoice,
+    pub(super) tool_specs: Vec<ToolGrammarSpec>,
+}
+
+fn tool_specs_from_normalized(vals: &[serde_json::Value]) -> Vec<ToolGrammarSpec> {
+    vals.iter()
+        .filter_map(|v| {
+            let func = v.get("function")?.as_object()?;
+            let name = func.get("name")?.as_str()?.to_string();
+            let parameters = func
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+            let strict = func
+                .get("strict")
+                .and_then(|s| s.as_bool())
+                .unwrap_or(false);
+            Some(ToolGrammarSpec {
+                name,
+                parameters,
+                strict,
+            })
+        })
+        .collect()
+}
+
+/// Build a `ConstrainedSpec` from parsed request schema, tools, and `tool_choice`.
+pub(super) fn build_constrained_spec(
+    json_schema: Option<&serde_json::Value>,
+    tool_specs: &[ToolGrammarSpec],
+    tool_choice: &ToolChoice,
+    allow_parallel_tools: bool,
+) -> ConstrainedSpec {
+    let forbid_tools = matches!(tool_choice, ToolChoice::None);
+    let tools_required = matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_));
+    ConstrainedSpec {
+        json_schema: json_schema.cloned(),
+        tools: if forbid_tools {
+            Vec::new()
+        } else {
+            tool_specs.to_vec()
+        },
+        tools_required,
+        forbid_tools,
+        allow_parallel_tools,
+    }
+}
+
+/// Compile a request's `ConstrainedSpec` off the async runtime (no-op when empty).
+pub(super) async fn compile_request_constraint(
+    backend: &std::sync::Arc<dyn InferenceBackend>,
+    spec: ConstrainedSpec,
+) -> Result<Option<CompiledConstraint>, String> {
+    if spec.is_empty() {
+        return Ok(None);
+    }
+    let backend = std::sync::Arc::clone(backend);
+    tokio::task::spawn_blocking(move || backend.compile_constraint(&spec))
+        .await
+        .map_err(|e| format!("constraint compilation task failed: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Resolve OpenAI `tools` and `tool_choice` into `ResolvedTools`.
 /// Works identically for both `/v1/chat/completions` and `/v1/responses`.
 pub(super) fn resolve_openai_tools_and_choice(
     tools: Option<&serde_json::Value>,
     tool_choice: Option<&serde_json::Value>,
-) -> Result<(Option<String>, usize, ToolChoice), ApiError> {
+) -> Result<ResolvedTools, ApiError> {
     let parsed_choice = parse_openai_tool_choice(tool_choice)?;
 
     if matches!(parsed_choice, ParsedToolChoice::None) {
-        return Ok((None, 0, ToolChoice::None));
+        return Ok(ResolvedTools {
+            tools_json: None,
+            num_tools: 0,
+            tool_choice: ToolChoice::None,
+            tool_specs: Vec::new(),
+        });
     }
 
     let Some(tools_val) = tools else {
         return match parsed_choice {
-            ParsedToolChoice::Auto => Ok((None, 0, ToolChoice::Auto)),
-            ParsedToolChoice::None => Ok((None, 0, ToolChoice::None)),
+            ParsedToolChoice::Auto => Ok(ResolvedTools {
+                tools_json: None,
+                num_tools: 0,
+                tool_choice: ToolChoice::Auto,
+                tool_specs: Vec::new(),
+            }),
+            ParsedToolChoice::None => Ok(ResolvedTools {
+                tools_json: None,
+                num_tools: 0,
+                tool_choice: ToolChoice::None,
+                tool_specs: Vec::new(),
+            }),
             ParsedToolChoice::Required => Err(ApiError::bad_request(
                 "`tool_choice` is 'required', but no `tools` were provided",
             )),
@@ -385,7 +469,12 @@ pub(super) fn resolve_openai_tools_and_choice(
                         "`tool_choice` of type 'allowed_tools' requires matching `tools`",
                     ))
                 } else {
-                    Ok((None, 0, ToolChoice::Auto))
+                    Ok(ResolvedTools {
+                        tools_json: None,
+                        num_tools: 0,
+                        tool_choice: ToolChoice::Auto,
+                        tool_specs: Vec::new(),
+                    })
                 }
             }
         };
@@ -407,15 +496,31 @@ pub(super) fn resolve_openai_tools_and_choice(
     match parsed_choice {
         ParsedToolChoice::Auto => {
             if normalized.is_empty() {
-                return Ok((None, 0, ToolChoice::Auto));
+                return Ok(ResolvedTools {
+                    tools_json: None,
+                    num_tools: 0,
+                    tool_choice: ToolChoice::Auto,
+                    tool_specs: Vec::new(),
+                });
             }
             let vals: Vec<serde_json::Value> = normalized.into_iter().map(|(_, v)| v).collect();
+            let tool_specs = tool_specs_from_normalized(&vals);
             let num = vals.len();
             let json = serde_json::to_string(&vals)
                 .map_err(|e| ApiError::bad_request(format!("invalid tools: {e}")))?;
-            Ok((Some(json), num, ToolChoice::Auto))
+            Ok(ResolvedTools {
+                tools_json: Some(json),
+                num_tools: num,
+                tool_choice: ToolChoice::Auto,
+                tool_specs,
+            })
         }
-        ParsedToolChoice::None => Ok((None, 0, ToolChoice::None)),
+        ParsedToolChoice::None => Ok(ResolvedTools {
+            tools_json: None,
+            num_tools: 0,
+            tool_choice: ToolChoice::None,
+            tool_specs: Vec::new(),
+        }),
         ParsedToolChoice::Required => {
             if normalized.is_empty() {
                 return Err(ApiError::bad_request(
@@ -428,10 +533,16 @@ pub(super) fn resolve_openai_tools_and_choice(
                 ToolChoice::Required
             };
             let vals: Vec<serde_json::Value> = normalized.into_iter().map(|(_, v)| v).collect();
+            let tool_specs = tool_specs_from_normalized(&vals);
             let num = vals.len();
             let json = serde_json::to_string(&vals)
                 .map_err(|e| ApiError::bad_request(format!("invalid tools: {e}")))?;
-            Ok((Some(json), num, choice))
+            Ok(ResolvedTools {
+                tools_json: Some(json),
+                num_tools: num,
+                tool_choice: choice,
+                tool_specs,
+            })
         }
         ParsedToolChoice::Named(target) => {
             let filtered: Vec<serde_json::Value> = normalized
@@ -444,10 +555,16 @@ pub(super) fn resolve_openai_tools_and_choice(
                     "`tool_choice` requested unknown tool '{target}'"
                 )));
             }
+            let tool_specs = tool_specs_from_normalized(&filtered);
             let num = filtered.len();
             let json = serde_json::to_string(&filtered)
                 .map_err(|e| ApiError::bad_request(format!("invalid tools: {e}")))?;
-            Ok((Some(json), num, ToolChoice::Named(target)))
+            Ok(ResolvedTools {
+                tools_json: Some(json),
+                num_tools: num,
+                tool_choice: ToolChoice::Named(target),
+                tool_specs,
+            })
         }
         ParsedToolChoice::AllowedTools { required, names } => {
             let avail: HashSet<&str> = normalized.iter().map(|(n, _)| n.as_str()).collect();
@@ -469,7 +586,12 @@ pub(super) fn resolve_openai_tools_and_choice(
                         "`tool_choice` mode 'required' matched zero allowed tools",
                     ));
                 }
-                return Ok((None, 0, ToolChoice::None));
+                return Ok(ResolvedTools {
+                    tools_json: None,
+                    num_tools: 0,
+                    tool_choice: ToolChoice::None,
+                    tool_specs: Vec::new(),
+                });
             }
             let choice = if required {
                 if filtered.len() == 1 {
@@ -481,10 +603,16 @@ pub(super) fn resolve_openai_tools_and_choice(
                 ToolChoice::Auto
             };
             let vals: Vec<serde_json::Value> = filtered.into_iter().map(|(_, v)| v).collect();
+            let tool_specs = tool_specs_from_normalized(&vals);
             let num = vals.len();
             let json = serde_json::to_string(&vals)
                 .map_err(|e| ApiError::bad_request(format!("invalid tools: {e}")))?;
-            Ok((Some(json), num, choice))
+            Ok(ResolvedTools {
+                tools_json: Some(json),
+                num_tools: num,
+                tool_choice: choice,
+                tool_specs,
+            })
         }
     }
 }
@@ -568,6 +696,7 @@ pub(super) struct ChatCompletionRequest {
     pub(super) messages: serde_json::Value,
     pub(super) tools: Option<serde_json::Value>,
     pub(super) tool_choice: Option<serde_json::Value>,
+    pub(super) parallel_tool_calls: Option<bool>,
     pub(super) response_format: Option<ResponseFormat>,
     pub(super) reasoning_effort: Option<String>,
     pub(super) max_tokens: Option<usize>,

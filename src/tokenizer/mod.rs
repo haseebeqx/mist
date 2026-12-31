@@ -590,6 +590,42 @@ impl TekkenTokenizer {
             .map(|(s, c)| (s.as_str(), *c))
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        num_special_tokens: u32,
+        specials: &[(u32, &str)],
+        extra_merges: &[&[u8]],
+    ) -> Self {
+        let mut encoder: FxMap<Vec<u8>, u32> = HashMap::default();
+        let mut decoder = Vec::with_capacity(256 + extra_merges.len());
+        for b in 0u8..=255 {
+            encoder.insert(vec![b], b as u32);
+            decoder.push(vec![b]);
+        }
+        for &m in extra_merges {
+            let rank = decoder.len() as u32;
+            encoder.insert(m.to_vec(), rank);
+            decoder.push(m.to_vec());
+        }
+        let mut special_by_id = vec![(String::new(), true); num_special_tokens as usize];
+        let mut special_by_str: FxMap<String, u32> = HashMap::default();
+        for &(id, s) in specials {
+            if (id as usize) < special_by_id.len() {
+                special_by_id[id as usize] = (s.to_string(), true);
+                special_by_str.insert(s.to_string(), id);
+            }
+        }
+        Self {
+            num_special_tokens,
+            vocab_size: (num_special_tokens as usize) + decoder.len(),
+            encoder,
+            decoder,
+            special_by_id,
+            special_by_str,
+            chunk_memo: RwLock::new(HashMap::default()),
+        }
+    }
+
     #[allow(dead_code)]
     pub fn special_id(&self, s: &str) -> Option<u32> {
         self.special_by_str.get(s).copied()

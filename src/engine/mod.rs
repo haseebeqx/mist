@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::bench::{BenchConfig, BenchEvent};
 use crate::config::{BlockSpec, MistralParams, VisionEncoderConfig};
+use crate::constrained::{CompiledConstraint, ConstrainedEngine, ConstrainedSpec};
 use crate::lora::{
     infer_adapter_name, LoraAdapter, LoraInfo, LoraRegistry, LoraSpec, ModelResolution,
 };
@@ -124,6 +125,7 @@ pub struct SamplingParams {
     pub logprobs: bool,
     pub top_logprobs: usize,
     pub tool_choice: ToolChoice,
+    pub constraint: Option<CompiledConstraint>,
 }
 
 impl Default for SamplingParams {
@@ -142,6 +144,7 @@ impl Default for SamplingParams {
             logprobs: false,
             top_logprobs: 0,
             tool_choice: ToolChoice::Auto,
+            constraint: None,
         }
     }
 }
@@ -300,6 +303,7 @@ pub struct EngineHandle {
     queued_sessions: Arc<AtomicUsize>,
     storage_telemetry: Arc<StorageTelemetry>,
     loras: Arc<RwLock<LoraRegistry>>,
+    constrained: Arc<ConstrainedEngine>,
 }
 
 impl EngineHandle {
@@ -321,6 +325,7 @@ impl EngineHandle {
             .recv()
             .context("mist engine worker exited unexpectedly during startup")??;
 
+        let constrained = Arc::new(ConstrainedEngine::new(Arc::clone(&ready.tokenizer)));
         Ok(Self {
             info: Arc::new(ready.info),
             params: ready.params,
@@ -333,7 +338,14 @@ impl EngineHandle {
             queued_sessions: ready.queued_sessions,
             storage_telemetry: ready.storage_telemetry,
             loras: ready.loras,
+            constrained,
         })
+    }
+
+    /// Compile and validate a token-level `llguidance` constraint against the loaded Tekken
+    /// tokenizer (lazy-initializing `TokTrie` on first constrained request).
+    pub fn compile_constraint(&self, spec: &ConstrainedSpec) -> Result<Option<CompiledConstraint>> {
+        self.constrained.compile(spec)
     }
 
     pub fn model_info(&self) -> &ModelInfo {

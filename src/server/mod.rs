@@ -30,6 +30,7 @@ use axum::{Json, Router};
 use tokio::sync::{mpsc, oneshot, watch};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
+use crate::constrained::{validate_with_fallback_factory, CompiledConstraint, ConstrainedSpec};
 use crate::engine::{
     ConcurrencyStats, EngineHandle, GenerateEvent, GenerateRequest, MemoryReleaseResult, ModelInfo,
     PromptInput,
@@ -74,6 +75,9 @@ pub trait InferenceBackend: Send + Sync + 'static {
     }
     fn generate(&self, req: GenerateRequest) -> Result<mpsc::UnboundedReceiver<GenerateEvent>>;
     fn count_tokens(&self, input: &PromptInput) -> Result<usize>;
+    fn compile_constraint(&self, spec: &ConstrainedSpec) -> Result<Option<CompiledConstraint>> {
+        validate_with_fallback_factory(spec)
+    }
     fn list_loras(&self) -> Vec<LoraInfo> {
         Vec::new()
     }
@@ -119,6 +123,10 @@ impl InferenceBackend for EngineHandle {
 
     fn count_tokens(&self, input: &PromptInput) -> Result<usize> {
         EngineHandle::count_tokens(self, input)
+    }
+
+    fn compile_constraint(&self, spec: &ConstrainedSpec) -> Result<Option<CompiledConstraint>> {
+        EngineHandle::compile_constraint(self, spec)
     }
 
     fn list_loras(&self) -> Vec<LoraInfo> {

@@ -3,6 +3,7 @@
 
 pub mod bench;
 pub mod config;
+pub mod constrained;
 pub mod engine;
 pub mod kernels;
 pub mod lora;
