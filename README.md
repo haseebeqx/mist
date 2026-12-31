@@ -55,7 +55,7 @@ Other entry points:
 - **Coding-agent API completeness:** OpenAI Responses API (`POST /v1/responses`, `GET /v1/responses/{id}`), deterministic `tool_choice` enforcement, exact `f64`-accumulated `logprobs`/`top_logprobs`, repetition/presence/frequency penalties, `GET /v1/models/{id}`, `POST /v1/memory/release`, and drop-in `--model-alias` routing.
 - **Encrypted SSD caching & server hardening:** optional `XChaCha20-Poly1305` AEAD encryption for `HiState v3` SSD cache (`--prefix-cache-encrypt` / `--prefix-cache-key`, including ephemeral OS-CSPRNG and macOS Keychain keys) and per-file `ChaCha20` Tier-2 NVMe KV spill encryption, plus `--api-key` auth, active `--cors-origin` enforcement, and loopback-by-default `--allowed-host` DNS-rebinding protection. See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
-**Got a Mac with the checkpoint?** Run `mist bench --format markdown --reps 3` and share the output through the [benchmark issue template](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md). M5 and 96 GB+ results are especially welcome.
+**Got a Mac with the checkpoint?** Run `mist bench --format markdown --reps 3 --json-out mymac.json` and share the output through the [benchmark issue template](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md) — see [BENCHMARKS.md](BENCHMARKS.md) for the live community ledger (including the first M5 Max 128 GiB run in [#2](https://github.com/haseebeqx/mist/issues/2)).
 
 ---
 
@@ -77,7 +77,7 @@ Other entry points:
 
 | Requirement | Minimum | Recommended |
 | :--- | :--- | :--- |
-| **Hardware** | Apple Silicon Mac (`arm64` — M1/M2/M3/M4; M5 experimental/unverified, [M5 reports wanted](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md)) | M1/M2/M3/M4 Max or Ultra |
+| **Hardware** | Apple Silicon Mac (`arm64` — M1/M2/M3/M4; M5/Metal 4 experimental, first community M5 Max run in [#2](https://github.com/haseebeqx/mist/issues/2), [more reports wanted](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md)) | M1/M2/M3/M4/M5 Max or Ultra |
 | **Unified Memory** | **32 GiB** (Nano-95B, 1M ctx) / **64 GiB** (Flash-422B, Deep-NVMe streaming) | **64–128 GiB** (Nano-95B) / **128–256+ GiB** (Flash-422B) |
 | **OS** | macOS on Apple Silicon (Metal 3+) | macOS 15+ |
 | **Disk Space (APFS SSD)** | ~110 GiB (Nano-95B) / ~260 GiB (Flash-422B, no 1-blob duplication) | ~150 GiB (Nano-95B) / ~300 GiB (Flash-422B) |
@@ -421,9 +421,16 @@ On 64 GiB Macs, MTP-3 is disabled automatically to maximize expert cache (overri
 
 ---
 
-## Performance on Apple M1 Max (64 GiB)
+## Performance & Community Benchmarks
 
-All measurements below were recorded with the production `mist 0.2.0` release binary (`5.3 MiB`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP enabled). These remain the reference M1 Max figures for v0.5.0; there are no public `mist` benchmarks above 64 GiB or on M5 yet.
+All owner-measured M1 Max figures below were recorded with the production `mist 0.2.0` release binary (`5.3 MiB`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP enabled). These remain the reference M1 Max figures for v0.5.0.
+
+See **[BENCHMARKS.md](BENCHMARKS.md)** for the full community hardware ledger and hardware gaps wanted. First external high-RAM result (Nano-95B, official unmodified weights, 100% experts in RAM, all-RAM F32 KV, `0 → 32K`, `pp=1024`, `tg=64`, `reps=3`):
+
+| Machine / SoC | Backend | Prefill (med / max) | Decode (med / max) | Provenance & Credit |
+| :--- | :--- | :---: | :---: | :--- |
+| **Apple M5 Max** (128 GiB, `Mac17,7`) | `metal4` (experimental) | **694.5** / 746.8 tok/s | **60.9** / 63.4 tok/s | `community-submitted` · [@hokreb](https://github.com/hokreb) ([#2](https://github.com/haseebeqx/mist/issues/2)) |
+| **Apple M1 Max** (64 GiB, `MacBookPro18,2`) | `metal3` | 325.7–354.2 tok/s | **24.8–26.3 tok/s** | `owner-measured` · [@haseebeqx](https://github.com/haseebeqx) |
 
 ### Like-for-like comparisons & weight classes
 
@@ -552,6 +559,7 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | `MIST_MTP_EXPERT_BUDGET` | Unset (all 512) | Cap resident MTP routed experts with an LRU budget (e.g. `1G`, `2G`), useful when forcing MTP-3 on 64 GiB Flash-422B |
 | `MIST_FORCE_BLOB` | Unset | Force building the 1-blob APFS expert cache even for `>= 8 MiB` experts (such as Flash-422B) |
 | `MIST_NO_LOOKAHEAD` | Unset | Disable speculative next-layer router lookahead prefetching during prefill (`100%` lossless cache warming) |
+| `MIST_NO_METAL4` | Unset | Set to `1` on Apple M5 / macOS 26+ to bypass experimental Metal 4 (`MTL4`) and run Direct Metal 3 (useful for A/B benchmarking) |
 | `MIST_MEM_LOG` | Unset | Print detailed memory reservation & pressure watchdog logs to stderr when set |
 | `MIST_MEM_GUARD_MS` | `500` | Polling interval (ms) for background macOS memory-pressure watchdog |
 

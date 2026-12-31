@@ -94,6 +94,9 @@ pub struct BenchSystemInfo {
     pub perf_cores: usize,
     pub eff_cores: usize,
     pub total_cores: usize,
+    /// Detected Apple Silicon GPU core count (`0` if unavailable or legacy report).
+    #[serde(default)]
+    pub gpu_cores: usize,
     pub total_ram_bytes: u64,
     pub recommended_gpu_ws_bytes: u64,
     pub backend: String,
@@ -159,6 +162,9 @@ pub struct FrontierMetrics {
     pub kv_cold_ssd_read_bytes: u64,
     pub phys_footprint_bytes: u64,
     pub memory_pressure: u32,
+    /// Compact 16-hex-char BLAKE3 digest of emitted decode token IDs for cross-chip parity checks.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_hash: String,
 }
 
 /// Aggregate min/median/max statistics across all benchmarked frontiers.
@@ -301,6 +307,43 @@ pub fn build_full_context_frontiers(
         out.push(ceiling);
     }
     Ok(out)
+}
+
+/// Compute a compact 16-hex-char BLAKE3 digest of an emitted token-ID sequence
+/// (little-endian `u32`s) for cross-chip bit-exact parity verification.
+pub fn hash_token_ids_hex(tokens: &[u32]) -> String {
+    let mut bytes = Vec::with_capacity(tokens.len() * 4);
+    for &t in tokens {
+        bytes.extend_from_slice(&t.to_le_bytes());
+    }
+    let digest = crate::state::blake3_hash(&bytes);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    )
+}
+
+/// Compute a single 16-hex-char aggregate BLAKE3 digest over all frontiers that recorded
+/// `output_hash` (returns `None` for legacy reports without token digests).
+pub fn compute_sweep_digest(frontiers: &[FrontierMetrics]) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut count = 0usize;
+    for f in frontiers {
+        if !f.output_hash.is_empty() {
+            count += 1;
+            buf.extend_from_slice(&(f.context_depth as u64).to_le_bytes());
+            buf.extend_from_slice(f.output_hash.as_bytes());
+            buf.push(b'\n');
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let digest = crate::state::blake3_hash(&buf);
+    Some(format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    ))
 }
 
 /// Compute exact median of a non-empty slice of finite floats (returns `0.0` if empty).

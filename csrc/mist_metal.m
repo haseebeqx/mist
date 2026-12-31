@@ -687,27 +687,37 @@ int mist_metal_init(void) {
         if (!dev) return -1;
 
         if (mist_device_is_apple10_or_m5(dev)) {
+            const char *no_mtl4 = getenv("MIST_NO_METAL4");
+            BOOL disable_mtl4 = (no_mtl4 && no_mtl4[0] != '\0' && strcmp(no_mtl4, "0") != 0);
 #if MIST_HAS_METAL4_SDK
-            if (@available(macOS 26.0, *)) {
-                if ([dev supportsFamily:MTLGPUFamilyMetal4]) {
-                    int rc = mist_metal_init_ex(1);
-                    if (rc == 0) {
+            if (!disable_mtl4) {
+                if (@available(macOS 26.0, *)) {
+                    if ([dev supportsFamily:MTLGPUFamilyMetal4]) {
+                        int rc = mist_metal_init_ex(1);
+                        if (rc == 0) {
+                            fprintf(stderr,
+                                    "[mist] %s: experimental unverified M5 support active (Metal 4)\n",
+                                    [[dev name] UTF8String]);
+                            return 0;
+                        }
                         fprintf(stderr,
-                                "[mist] %s: experimental unverified M5 support active (Metal 4)\n",
-                                [[dev name] UTF8String]);
-                        return 0;
+                                "[mist] %s: experimental Metal 4 init failed (rc=%d), falling back to Direct Metal 3\n",
+                                [[dev name] UTF8String], rc);
                     }
-                    fprintf(stderr,
-                            "[mist] %s: experimental Metal 4 init failed (rc=%d), falling back to Direct Metal 3\n",
-                            [[dev name] UTF8String], rc);
                 }
             }
 #endif
             int rc = mist_metal_init_ex(0);
             if (rc == 0) {
-                fprintf(stderr,
-                        "[mist] %s: experimental unverified M5 support active (Direct Metal 3)\n",
-                        [[dev name] UTF8String]);
+                if (disable_mtl4) {
+                    fprintf(stderr,
+                            "[mist] %s: MIST_NO_METAL4 set, using Direct Metal 3\n",
+                            [[dev name] UTF8String]);
+                } else {
+                    fprintf(stderr,
+                            "[mist] %s: experimental unverified M5 support active (Direct Metal 3)\n",
+                            [[dev name] UTF8String]);
+                }
             }
             return rc;
         }

@@ -6,6 +6,7 @@
 #import <Accelerate/Accelerate.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
+#import <IOKit/IOKitLib.h>
 #import <Security/Security.h>
 #import <pthread/qos.h>
 #import <sys/sysctl.h>
@@ -72,6 +73,58 @@ uint64_t mist_metal_recommended_working_set_bytes(void) {
         if (!dev) return 0;
         return (uint64_t)[dev recommendedMaxWorkingSetSize];
     }
+}
+
+// Return Apple Silicon GPU core count from IOKit (`IOAccelerator` -> `gpu-core-count`), or 0 if unavailable
+// (for example on virtualized CI runners or restricted sandboxes).
+uint32_t mist_macos_gpu_core_count(void) {
+    CFMutableDictionaryRef matching = IOServiceMatching("IOAccelerator");
+    if (!matching) return 0;
+    io_iterator_t iter = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter);
+    if (kr != KERN_SUCCESS || iter == IO_OBJECT_NULL) return 0;
+
+    uint32_t cores = 0;
+    io_registry_entry_t service = IO_OBJECT_NULL;
+    while ((service = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(
+            service,
+            CFSTR("gpu-core-count"),
+            kCFAllocatorDefault,
+            0
+        );
+        if (!prop) {
+            prop = IORegistryEntrySearchCFProperty(
+                service,
+                kIOServicePlane,
+                CFSTR("gpu-core-count"),
+                kCFAllocatorDefault,
+                kIORegistryIterateRecursively | kIORegistryIterateParents
+            );
+        }
+        IOObjectRelease(service);
+        if (prop) {
+            if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+                int32_t val = 0;
+                if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &val) && val > 0) {
+                    cores = (uint32_t)val;
+                }
+            } else if (CFGetTypeID(prop) == CFDataGetTypeID()) {
+                CFIndex len = CFDataGetLength((CFDataRef)prop);
+                if (len >= (CFIndex)sizeof(uint32_t)) {
+                    uint32_t val = 0;
+                    CFDataGetBytes((CFDataRef)prop, CFRangeMake(0, sizeof(uint32_t)), (UInt8 *)&val);
+                    if (val > 0 && val < 4096) {
+                        cores = val;
+                    }
+                }
+            }
+            CFRelease(prop);
+            if (cores > 0) break;
+        }
+    }
+    IOObjectRelease(iter);
+    return cores;
 }
 
 // Live macOS GCD memory-pressure monitor (`0 = NORMAL`, `1 = WARN`, `2 = CRITICAL`).

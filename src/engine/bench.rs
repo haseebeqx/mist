@@ -10,8 +10,8 @@ use tokio::sync::mpsc;
 use crate::bench::corpus::build_bench_corpus;
 use crate::bench::sysinfo::{detect_host_hardware, process_footprint_bytes};
 use crate::bench::{
-    build_full_context_frontiers, compute_summary, median, BenchConfig, BenchEvent, BenchReport,
-    BenchSystemInfo, FrontierMetrics, BENCH_SCHEMA_VERSION,
+    build_full_context_frontiers, compute_summary, hash_token_ids_hex, median, BenchConfig,
+    BenchEvent, BenchReport, BenchSystemInfo, FrontierMetrics, BENCH_SCHEMA_VERSION,
 };
 use crate::lora::LoraAdapter;
 use crate::memory::{self, ClaimClass, MemoryManager};
@@ -374,6 +374,7 @@ fn build_system_info<E: ExpertStore>(
         perf_cores: hw.perf_cores,
         eff_cores: hw.eff_cores,
         total_cores: hw.total_cores,
+        gpu_cores: hw.gpu_cores,
         total_ram_bytes: info.total_ram_bytes,
         recommended_gpu_ws_bytes: hw.recommended_gpu_ws_bytes,
         backend: info.backend.clone(),
@@ -402,6 +403,7 @@ struct DecodeRepSample {
     hit_pct: f64,
     ssd_bytes: u64,
     cold_kv_ssd_bytes: u64,
+    output_hash: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -653,6 +655,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
                 effective_cfg.temperature,
                 effective_cfg.seed.wrapping_add(rep as u64),
             );
+            let mut emitted_tokens: Vec<u32> = Vec::with_capacity(effective_cfg.tg + 1);
             let outcome = run_decode_core(
                 model,
                 lora,
@@ -663,13 +666,17 @@ pub(super) fn execute_bench<E: ExpertStore>(
                 effective_cfg.tg + 1,
                 false,
                 true,
-                |_, _| (true, false),
+                |tok, _| {
+                    emitted_tokens.push(tok);
+                    (true, false)
+                },
                 || is_bench_cancelled(tx, shutdown),
             )?;
             if outcome.cancelled {
                 state.reset();
                 bail!("benchmark cancelled");
             }
+            let output_hash = hash_token_ids_hex(&emitted_tokens);
             let timed_toks = outcome.generated.saturating_sub(1).max(1);
             let dc_tps = timed_toks as f64 / outcome.decode_secs.max(1e-9);
             let (hit_pct, ssd_bytes) = expert_hit_pct(model);
@@ -683,7 +690,17 @@ pub(super) fn execute_bench<E: ExpertStore>(
                 hit_pct,
                 ssd_bytes,
                 cold_kv_ssd_bytes: cold_kv_after_dc.saturating_sub(cold_kv_before_dc),
+                output_hash,
             });
+        }
+
+        if effective_cfg.temperature == 0.0 && rep_samples.len() > 1 {
+            let ref_hash = &rep_samples[0].output_hash;
+            if rep_samples.iter().any(|s| &s.output_hash != ref_hash) {
+                eprintln!(
+                    "[mist bench] WARNING: non-deterministic greedy output across reps at ctx={frontier} (ref={ref_hash})"
+                );
+            }
         }
 
         let tps_vals: Vec<f64> = rep_samples.iter().map(|s| s.decode_tps).collect();
@@ -740,6 +757,7 @@ pub(super) fn execute_bench<E: ExpertStore>(
             kv_cold_ssd_read_bytes: pf_cold_kv_ssd.saturating_add(med_rep.cold_kv_ssd_bytes),
             phys_footprint_bytes,
             memory_pressure,
+            output_hash: med_rep.output_hash.clone(),
         };
 
         // 5. Roll back decode (or prefill+decode if overlapping) before advancing to next frontier.

@@ -18,6 +18,7 @@ fn sample_system(chip: &str, git_sha: &str, has_mtp: bool) -> BenchSystemInfo {
         perf_cores: 8,
         eff_cores: 2,
         total_cores: 10,
+        gpu_cores: 32,
         total_ram_bytes: 64 * 1024 * 1024 * 1024,
         recommended_gpu_ws_bytes: 51 * 1024 * 1024 * 1024,
         backend: format!("metal3({chip})"),
@@ -68,6 +69,7 @@ fn sample_metric(depth: usize, pf_tps: f64, dc_tps: f64, spilled: bool) -> Front
         kv_cold_ssd_read_bytes: if spilled { 4 * 1024 * 1024 } else { 0 },
         phys_footprint_bytes: 44 * 1024 * 1024 * 1024,
         memory_pressure: 0,
+        output_hash: hash_token_ids_hex(&[depth as u32, 101, 202, 303]),
     }
 }
 
@@ -218,6 +220,7 @@ fn report_json_round_trip_and_formatters_work() {
 
     let header = format_table_header(&current.system, &cfg);
     assert!(header.contains("Apple M1 Max"));
+    assert!(header.contains("32-core GPU"));
     assert!(header.contains("bbb2222"));
 
     let cols = format_table_columns(true);
@@ -228,13 +231,83 @@ fn report_json_round_trip_and_formatters_work() {
 
     let summary = format_table_summary(&current);
     assert!(summary.contains("Tier-2 NVMe KV spill"));
+    assert!(summary.contains("digest="));
 
     let cmp = format_comparison_table(&current, &baseline);
     assert!(cmp.contains("+5.0%"));
     assert!(cmp.contains("aaa1111 -> bbb2222"));
+    assert!(cmp.contains("parity:  EXACT (3/3"));
 
     let md = format_markdown(&current, Some(&baseline));
+    assert!(md.contains("32-core GPU"));
     assert!(md.contains("| Context | Instant Prefill | Instant Decode |"));
+    assert!(md.contains("Token digest:"));
     assert!(md.contains("#### Regression Diff"));
+    assert!(md.contains("Token parity: **EXACT**"));
     assert!(md.contains("+5.0%"));
+}
+
+#[test]
+fn token_digest_detects_parity_diffs_and_loads_legacy_json() {
+    let h1 = hash_token_ids_hex(&[1, 2, 3, 4]);
+    let h2 = hash_token_ids_hex(&[1, 2, 3, 4]);
+    let h3 = hash_token_ids_hex(&[1, 2, 3, 5]);
+    assert_eq!(h1.len(), 16);
+    assert_eq!(h1, h2);
+    assert_ne!(h1, h3);
+
+    let cfg = BenchConfig::default();
+    let base_metrics = vec![
+        sample_metric(0, 300.0, 25.0, false),
+        sample_metric(8192, 305.0, 22.0, false),
+    ];
+    let mut cur_metrics = base_metrics.clone();
+    cur_metrics[1].output_hash = h3;
+
+    let baseline = BenchReport {
+        schema_version: BENCH_SCHEMA_VERSION,
+        timestamp_unix: 1_700_000_000,
+        system: sample_system("Apple M1 Max", "aaa1111", true),
+        config: cfg.clone(),
+        summary: compute_summary(&base_metrics, 80.0, 3.0),
+        frontiers: base_metrics,
+    };
+    let current = BenchReport {
+        schema_version: BENCH_SCHEMA_VERSION,
+        timestamp_unix: 1_700_000_100,
+        system: sample_system("Apple M5 Max", "bbb2222", true),
+        config: cfg,
+        summary: compute_summary(&cur_metrics, 40.0, 2.0),
+        frontiers: cur_metrics,
+    };
+
+    let cmp = format_comparison_table(&current, &baseline);
+    assert!(cmp.contains("parity:  DIFF (1/2 exact; differs at 8K)"));
+    let md = format_markdown(&current, Some(&baseline));
+    assert!(md.contains("Token parity: **DIFF** (1/2 exact; differs at `8K`)"));
+
+    // Legacy JSON without `gpu_cores` or `output_hash` must still deserialize cleanly.
+    let mut legacy_val = serde_json::to_value(&baseline).unwrap();
+    legacy_val["system"]
+        .as_object_mut()
+        .unwrap()
+        .remove("gpu_cores");
+    for f in legacy_val["frontiers"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("output_hash");
+    }
+    let legacy: BenchReport = serde_json::from_value(legacy_val).unwrap();
+    assert_eq!(legacy.system.gpu_cores, 0);
+    assert!(legacy.frontiers[0].output_hash.is_empty());
+    assert!(compute_sweep_digest(&legacy.frontiers).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn host_hardware_detects_macos_metadata_cleanly() {
+    let hw = super::sysinfo::detect_host_hardware();
+    assert!(!hw.chip.is_empty());
+    assert!(hw.total_cores > 0);
+    // `gpu_cores` is populated on physical Apple Silicon hosts and gracefully returns `0`
+    // in virtualized CI runners or sandboxes that restrict IOKit property reads.
+    assert!(hw.gpu_cores < 4096);
 }

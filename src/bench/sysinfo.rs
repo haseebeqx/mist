@@ -10,6 +10,7 @@ pub struct HostHardwareInfo {
     pub perf_cores: usize,
     pub eff_cores: usize,
     pub total_cores: usize,
+    pub gpu_cores: usize,
     pub recommended_gpu_ws_bytes: u64,
 }
 
@@ -98,6 +99,7 @@ pub fn detect_host_hardware() -> HostHardwareInfo {
     {
         extern "C" {
             fn mist_metal_recommended_working_set_bytes() -> u64;
+            fn mist_macos_gpu_core_count() -> u32;
         }
         let mtl_name = crate::metal::device_name();
         let cpu_brand = sysctl_string("machdep.cpu.brand_string").unwrap_or_default();
@@ -115,6 +117,7 @@ pub fn detect_host_hardware() -> HostHardwareInfo {
         let total_cores = sysctl_u32("hw.ncpu").unwrap_or(0) as usize;
         let perf_cores = sysctl_u32("hw.perflevel0.physicalcpu").unwrap_or(0) as usize;
         let eff_cores = sysctl_u32("hw.perflevel1.physicalcpu").unwrap_or(0) as usize;
+        let gpu_cores = unsafe { mist_macos_gpu_core_count() as usize };
         let recommended_gpu_ws_bytes = unsafe { mist_metal_recommended_working_set_bytes() };
 
         HostHardwareInfo {
@@ -125,6 +128,7 @@ pub fn detect_host_hardware() -> HostHardwareInfo {
             perf_cores,
             eff_cores,
             total_cores,
+            gpu_cores,
             recommended_gpu_ws_bytes,
         }
     }
@@ -141,6 +145,7 @@ pub fn detect_host_hardware() -> HostHardwareInfo {
             perf_cores: total_cores,
             eff_cores: 0,
             total_cores,
+            gpu_cores: 0,
             recommended_gpu_ws_bytes: 0,
         }
     }

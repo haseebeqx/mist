@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{BenchConfig, BenchReport, BenchSystemInfo, FrontierMetrics};
+use super::{compute_sweep_digest, BenchConfig, BenchReport, BenchSystemInfo, FrontierMetrics};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MIB: f64 = 1024.0 * 1024.0;
@@ -26,12 +26,40 @@ fn format_bytes_gib(bytes: u64) -> String {
 }
 
 fn format_cores(sys: &BenchSystemInfo) -> String {
-    if sys.perf_cores > 0 && sys.eff_cores > 0 {
+    let cpu = if sys.perf_cores > 0 && sys.eff_cores > 0 {
         format!("{}P+{}E CPU", sys.perf_cores, sys.eff_cores)
     } else if sys.total_cores > 0 {
         format!("{} CPU", sys.total_cores)
     } else {
         "CPU".to_string()
+    };
+    if sys.gpu_cores > 0 {
+        format!("{cpu}, {}-core GPU", sys.gpu_cores)
+    } else {
+        cpu
+    }
+}
+
+fn format_parity_status(
+    rows: &[(&FrontierMetrics, &FrontierMetrics)],
+) -> Option<(usize, usize, Vec<String>)> {
+    let mut compared = 0usize;
+    let mut matched = 0usize;
+    let mut diffs = Vec::new();
+    for &(cur, base) in rows {
+        if !cur.output_hash.is_empty() && !base.output_hash.is_empty() {
+            compared += 1;
+            if cur.output_hash == base.output_hash {
+                matched += 1;
+            } else {
+                diffs.push(format_ctx_label(cur.context_depth));
+            }
+        }
+    }
+    if compared == 0 {
+        None
+    } else {
+        Some((matched, compared, diffs))
     }
 }
 
@@ -224,13 +252,16 @@ pub fn format_table_row(m: &FrontierMetrics, has_mtp: bool) -> String {
 pub fn format_table_summary(report: &BenchReport) -> String {
     let s = &report.summary;
     let any_spill = report.frontiers.iter().any(|f| f.kv_spilled);
+    let digest_part = compute_sweep_digest(&report.frontiers)
+        .map(|d| format!(" | digest={d}"))
+        .unwrap_or_default();
     let spill_note = if any_spill {
         "\nnote:    * indicates Tier-2 NVMe KV spill active at that frontier"
     } else {
         ""
     };
     format!(
-        "summary: total={:.1}s (warmup={:.1}s) | prefill min/med/max = {:.1} / {:.1} / {:.1} tok/s | decode min/med/max = {:.1} / {:.1} / {:.1} tok/s{spill_note}",
+        "summary: total={:.1}s (warmup={:.1}s) | prefill min/med/max = {:.1} / {:.1} / {:.1} tok/s | decode min/med/max = {:.1} / {:.1} / {:.1} tok/s{digest_part}{spill_note}",
         s.total_secs,
         s.warmup_secs,
         s.prefill_min_tps,
@@ -313,9 +344,11 @@ pub fn format_comparison_table(current: &BenchReport, baseline: &BenchReport) ->
     ));
 
     let mut matched = 0usize;
+    let mut paired = Vec::new();
     for cur in &current.frontiers {
         if let Some(base) = base_by_ctx.get(&cur.context_depth) {
             matched += 1;
+            paired.push((cur, *base));
             out.push_str(&format!(
                 "{:>6} | {:>10.1} | {:>10.1} | {:>8} | {:>10.1} | {:>10.1} | {:>8}\n",
                 format_ctx_label(cur.context_depth),
@@ -330,6 +363,17 @@ pub fn format_comparison_table(current: &BenchReport, baseline: &BenchReport) ->
     }
     if matched == 0 {
         out.push_str("  (no overlapping context depths between current run and baseline)\n");
+    } else if let Some((ok, total, diffs)) = format_parity_status(&paired) {
+        if diffs.is_empty() {
+            out.push_str(&format!(
+                "parity:  EXACT ({ok}/{total} overlapping frontiers match token-for-token)\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "parity:  DIFF ({ok}/{total} exact; differs at {})\n",
+                diffs.join(", ")
+            ));
+        }
     }
     out
 }
@@ -430,8 +474,11 @@ pub fn format_markdown(report: &BenchReport, baseline: Option<&BenchReport>) -> 
     }
 
     let s = &report.summary;
+    let digest_md = compute_sweep_digest(&report.frontiers)
+        .map(|d| format!(" · Token digest: `{d}`"))
+        .unwrap_or_default();
     md.push_str(&format!(
-        "\n*Total {:.1}s · Prefill min/med/max: **{:.1} / {:.1} / {:.1} tok/s** · Decode min/med/max: **{:.1} / {:.1} / {:.1} tok/s***\n",
+        "\n*Total {:.1}s · Prefill min/med/max: **{:.1} / {:.1} / {:.1} tok/s** · Decode min/med/max: **{:.1} / {:.1} / {:.1} tok/s***{digest_md}\n",
         s.total_secs,
         s.prefill_min_tps,
         s.prefill_median_tps,
@@ -459,7 +506,7 @@ pub fn format_markdown(report: &BenchReport, baseline: Option<&BenchReport>) -> 
             ));
             md.push_str("| Context | Prefill Base | Prefill Cur | Prefill Δ | Decode Base | Decode Cur | Decode Δ |\n");
             md.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
-            for (cur, b) in rows {
+            for (cur, b) in &rows {
                 md.push_str(&format!(
                     "| `{}` | {:.1} tok/s | {:.1} tok/s | **{}** | {:.1} tok/s | {:.1} tok/s | **{}** |\n",
                     format_ctx_label(cur.context_depth),
@@ -470,6 +517,18 @@ pub fn format_markdown(report: &BenchReport, baseline: Option<&BenchReport>) -> 
                     cur.decode_tps,
                     format_pct_delta(cur.decode_tps, b.decode_tps),
                 ));
+            }
+            if let Some((ok, total, diffs)) = format_parity_status(&rows) {
+                if diffs.is_empty() {
+                    md.push_str(&format!(
+                        "\n*Token parity: **EXACT** ({ok}/{total} overlapping frontiers match)*\n"
+                    ));
+                } else {
+                    md.push_str(&format!(
+                        "\n*Token parity: **DIFF** ({ok}/{total} exact; differs at `{}`)*\n",
+                        diffs.join("`, `")
+                    ));
+                }
             }
         }
     }
