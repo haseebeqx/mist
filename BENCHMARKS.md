@@ -21,7 +21,7 @@ Want to add your Mac? See [How to submit](#how-to-submit) or open a [benchmark i
 | Mac / SoC | RAM | GPU Cores | Backend | Expert Residency | Prefill (med / max) | Decode (med / max) | Context Sweep | Version | Provenance | Credit / Source |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | **Apple M5 Max** (`Mac17,7`, 6P+12E) | 128 GiB | *TBD* | `metal4` (Apple10, experimental) | 100.0% (`14336/14336`) | **694.5** / 746.8 tok/s | **60.9** / 63.4 tok/s | `0 → 32K` (`pp=1024, tg=64, reps=3`) | `v0.4.2` (`fac6f90d68`) | `community-submitted` | [@hokreb](https://github.com/hokreb) · [Issue #2](https://github.com/haseebeqx/mist/issues/2) |
-| **Apple M1 Max** (`MacBookPro18,2`, 8P+2E) | 64 GiB | 32 | `metal3` | 82.6% (`11847/14336`) | 325.7–354.2 tok/s | **24.8–26.3 tok/s** | Short / 3.5K–30K | `v0.2.0` | `owner-measured` | [@haseebeqx](https://github.com/haseebeqx) · [README](README.md#performance-on-apple-m1-max-64-gib) |
+| **Apple M1 Max** (`MacBookPro18,2`, 8P+2E) | 64 GiB | 32 | `metal3` | 82.6% (`11847/14336`) | **373.5** / 396.7 tok/s | **34.2** / 38.1 tok/s | `0 → 32K` (`pp=1024, tg=64, reps=3`) | `v0.5.0` (`main`) | `owner-measured` | [@haseebeqx](https://github.com/haseebeqx) · [Details](#apple-m1-max-64-gib-macbookpro182--nemochonk-nano-95b-a7b-preview) |
 
 ### `NemoChonk-Flash-422B-A24B-Preview` (422B / 24B active, official unmodified BF16 + MXFP4)
 
@@ -55,6 +55,30 @@ Want to add your Mac? See [How to submit](#how-to-submit) or open a [benchmark i
 **Notes:**
 - First real-hardware execution of `mist`'s `MTL4` + `Apple10` path; completed all 6 frontiers with zero crashes and 100% decode expert residency.
 - Decode at `32K` dropped from `63.4` to `46.8 tok/s` (`+5.6 ms/tok`) despite `79.4%` MTP acceptance and `100.0%` decode hit; under investigation alongside Metal 4 vs Metal 3 A/B comparison (`MIST_NO_METAL4=1`).
+
+### Apple M1 Max (64 GiB, `MacBookPro18,2`) — `NemoChonk-Nano-95B-A7B-Preview`
+
+- **Measured by:** [@haseebeqx](https://github.com/haseebeqx) on 2026-12-31
+- **Provenance:** `owner-measured`
+- **Hardware:** Apple M1 Max (`MacBookPro18,2`), 8P+2E CPU, 32-core GPU, 64.0 GiB RAM, macOS 27.3 (`26C62`)
+- **Runtime:** `mist v0.5.0` (`main`) · `metal3(Apple M1 Max)` · KV `F32 (RAM ~341K tok)` · MTP `MTP-3+Bayes-SVIP` + `SAM` · Experts `11847/14336` (82.6%, `scales-raw`)
+- **Probe:** `pp=1024` · `tg=64` · `temp=0.0` · `warmup=512` · `reps=3` · Token digest: `3166074dbf09f184`
+
+| Context | Instant Prefill | Instant Decode | ms/tok | MTP Acc | PF Hit | DC Hit | SSD (PF / DC) | State | Footprint |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0` | **384.3 tok/s** | **38.1 tok/s** | 26.2 | 67.3% | 93.0% | 100.0% | 2.52 / 0.01 GiB | 80 MiB | 46.1 GiB |
+| `2K` | **396.7 tok/s** | **32.8 tok/s** | 30.5 | 56.4% | 89.1% | 100.0% | 3.82 / 0.01 GiB | 125 MiB | 45.7 GiB |
+| `4K` | **362.8 tok/s** | **33.6 tok/s** | 29.7 | 61.4% | 67.2% | 100.0% | 11.43 / 0.00 GiB | 215 MiB | 45.5 GiB |
+| `8K` | **305.1 tok/s** | **34.8 tok/s** | 28.7 | 67.3% | 59.4% | 100.0% | 13.88 / 0.00 GiB | 395 MiB | 44.5 GiB |
+| `16K` | **348.5 tok/s** | **29.7 tok/s** | 33.7 | 55.9% | 93.9% | 100.0% | 2.02 / 0.00 GiB | 755 MiB | 44.5 GiB |
+| `32K` | **388.2 tok/s** | **35.1 tok/s** | 28.5 | 66.7% | 95.0% | 100.0% | 1.59 / 0.01 GiB | 1.09 GiB | 44.6 GiB |
+
+*Total `119.0s` · Prefill min/med/max: **305.1 / 373.5 / 396.7 tok/s** (sustained `461.6 tok/s` during `16K → 32K` chunk fill) · Decode min/med/max: **29.7 / 34.2 / 38.1 tok/s***
+
+**Notes:**
+- Apples-to-apples probe matching the M5 Max 128 GiB submission above (`pp=1024, tg=64, warmup=512, reps=3`, strict IEEE-754 F32 math and KV).
+- `100.0%` decode expert cache hit rate across all 6 frontiers (`0 → 32K`), sustaining **35.1 tok/s** decode and **388.2 tok/s** instant prefill at `32K` context on 64 GiB unified memory.
+- Standalone `pp=4096` probes on the same machine (`--headroom 16G`): **390.1 tok/s** cold (`11.1%` expert hit, `39.0 GiB` SSD streamed) and **419.2 tok/s** after a 1-token warmup (`24.6%` expert hit), with identical greedy token digest `7bdceee6fd621453`.
 
 ---
 

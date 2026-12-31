@@ -17,6 +17,7 @@ extern "C" {
     ) -> i32;
     pub(super) fn mist_metal_is_metal4() -> i32;
     pub(super) fn mist_metal_uses_nax() -> i32;
+    pub(super) fn mist_metal_has_residency_set() -> i32;
     pub(super) fn mist_metal_supports_metal4() -> i32;
     pub(super) fn mist_metal_device_name(buf: *mut std::os::raw::c_char, max_len: usize);
     pub(super) fn mist_mtl_buf_alloc(bytes: usize) -> *mut c_void;
@@ -212,6 +213,17 @@ extern "C" {
         stride: u32,
         k: u32,
     );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_dsa_topk_multi_batch(
+        scores: *mut c_void,
+        scratch: *mut c_void,
+        sel_idx: *mut c_void,
+        sel_off: usize,
+        t: u32,
+        base_pos: u32,
+        stride: u32,
+        k: u32,
+    );
     pub fn mist_mtl_enc_mxfp4_gather_gemv(
         w_bufs: *const *mut c_void,
         w_offs: *const u32,
@@ -261,14 +273,43 @@ extern "C" {
         flags: u32,
         t: u32,
     );
+    #[allow(clippy::too_many_arguments)]
     pub fn mist_mtl_enc_mxfp4_gather_indexed_gemv(
         table: *mut c_void,
+        table_off: usize,
         top_ids: *mut c_void,
         x: *mut c_void,
         out: *mut c_void,
         m: u32,
         k: u32,
         topk: u32,
+        is_w1: u32,
+        relu_limit: f32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_moe_verify_bucket(
+        top_ids: *mut c_void,
+        top_wts: *mut c_void,
+        slot_tok: *mut c_void,
+        tok_slots: *mut c_void,
+        tok_wts: *mut c_void,
+        entries: *mut c_void,
+        meta: *mut c_void,
+        t: u32,
+        topk: u32,
+        ne: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_mxfp4_gather_indexed_verify(
+        table: *mut c_void,
+        table_off: usize,
+        entries: *mut c_void,
+        meta: *mut c_void,
+        x: *mut c_void,
+        out: *mut c_void,
+        m: u32,
+        k: u32,
+        max_entries: u32,
         is_w1: u32,
         relu_limit: f32,
     );
@@ -479,6 +520,37 @@ extern "C" {
         o_norm: *mut c_void,
         t: u32,
         eps: f32,
+    );
+    pub fn mist_mtl_enc_gdp_recurrent_batch_nobarrier(
+        ssm: *mut c_void,
+        q_conv: *mut c_void,
+        k_conv: *mut c_void,
+        v_conv: *mut c_void,
+        fused_all: *mut c_void,
+        neg_exp_a: *mut c_void,
+        dt_bias: *mut c_void,
+        gb_scratch: *mut c_void,
+        out_all: *mut c_void,
+        t: u32,
+        fused_stride: u32,
+        beta_off: u32,
+        decay_off: u32,
+        gate_off: u32,
+        lower_bnd: f32,
+    );
+    pub fn mist_mtl_enc_mxfp4_grouped_prefill(
+        w_bufs: *const *mut c_void,
+        w_offs: *const u32,
+        s_bufs: *const *mut c_void,
+        s_offs: *const u32,
+        start_toks: *const u32,
+        cnts: *const u32,
+        n_experts: u32,
+        x: *mut c_void,
+        out: *mut c_void,
+        m: u32,
+        k: u32,
+        relu_limit: f32,
     );
     pub fn mist_mtl_enc_copy_f32(
         src: *mut c_void,

@@ -1085,6 +1085,7 @@ pub struct MetalVerifyScratch {
     pub dsa_iq: MtlBuf,
     pub dsa_iw: MtlBuf,
     pub dsa_scores_b: MtlBuf,
+    pub dsa_topk_scratch_b: MtlBuf,
     pub dsa_sel: MtlBuf,
     pub dsa_part_o: MtlBuf,
     pub dsa_part_m: MtlBuf,
@@ -1104,6 +1105,9 @@ pub struct MetalVerifyScratch {
     pub slot_tok: MtlBuf,
     pub tok_slots: MtlBuf,
     pub tok_wts: MtlBuf,
+    pub layer_exp_table: MtlBuf,
+    pub verify_entries: MtlBuf,
+    pub verify_meta: MtlBuf,
     pub flash_blk_max: MtlBuf,
     pub flash_blk_idx: MtlBuf,
     pub logits_b: Option<MtlBuf>,
@@ -1122,6 +1126,12 @@ impl MetalVerifyScratch {
         let gdp_fused_rows = h * d + h * r * d + h * r * v + h * r + h + h * v;
         let topk_moe = p.moe.num_experts_per_tok;
         let total_routed = t * topk_moe;
+        let n_moe_layers = p
+            .parse_blocks()?
+            .iter()
+            .filter(|b| b.moe_idx.is_some())
+            .count()
+            .max(1);
         let n_flash_tg = p.vocab_size.div_ceil(32);
         Ok(Self {
             streams: MtlBuf::alloc(t * p.num_streams() * dim * 4).context("MTL verify streams")?,
@@ -1144,6 +1154,8 @@ impl MetalVerifyScratch {
                 .context("MTL verify dsa_iq")?,
             dsa_iw: MtlBuf::alloc(t * p.dsa.n_heads * 4).context("MTL verify dsa_iw")?,
             dsa_scores_b: MtlBuf::alloc(t * 4096 * 4).context("MTL verify dsa_scores_b")?,
+            dsa_topk_scratch_b: MtlBuf::alloc(t * 12800 * 4)
+                .context("MTL verify dsa_topk_scratch_b")?,
             dsa_sel: MtlBuf::alloc(t * p.dsa.topk * 4).context("MTL verify dsa_sel")?,
             dsa_part_o: MtlBuf::alloc(t * 8 * p.n_heads * p.head_dim * 4)
                 .context("MTL verify dsa_part_o")?,
@@ -1169,6 +1181,11 @@ impl MetalVerifyScratch {
             slot_tok: MtlBuf::alloc(total_routed * 4).context("MTL verify slot_tok")?,
             tok_slots: MtlBuf::alloc(total_routed * 4).context("MTL verify tok_slots")?,
             tok_wts: MtlBuf::alloc(total_routed * 4).context("MTL verify tok_wts")?,
+            layer_exp_table: MtlBuf::alloc(n_moe_layers * p.moe.num_experts * 4 * 8)
+                .context("MTL verify layer_exp_table")?,
+            verify_entries: MtlBuf::alloc(total_routed * 16)
+                .context("MTL verify verify_entries")?,
+            verify_meta: MtlBuf::alloc(16).context("MTL verify verify_meta")?,
             flash_blk_max: MtlBuf::alloc(t * n_flash_tg * 4).context("MTL verify flash_blk_max")?,
             flash_blk_idx: MtlBuf::alloc(t * n_flash_tg * 4).context("MTL verify flash_blk_idx")?,
             logits_b: None,
@@ -1194,6 +1211,7 @@ impl MetalVerifyScratch {
             + self.dsa_iq.byte_len()
             + self.dsa_iw.byte_len()
             + self.dsa_scores_b.byte_len()
+            + self.dsa_topk_scratch_b.byte_len()
             + self.dsa_sel.byte_len()
             + self.dsa_part_o.byte_len()
             + self.dsa_part_m.byte_len()
@@ -1213,6 +1231,9 @@ impl MetalVerifyScratch {
             + self.slot_tok.byte_len()
             + self.tok_slots.byte_len()
             + self.tok_wts.byte_len()
+            + self.layer_exp_table.byte_len()
+            + self.verify_entries.byte_len()
+            + self.verify_meta.byte_len()
             + self.flash_blk_max.byte_len()
             + self.flash_blk_idx.byte_len()
             + self.logits_b.as_ref().map_or(0, MtlBuf::byte_len)
@@ -1615,8 +1636,17 @@ impl MetalModelState {
                 .context("MTL scratch exp_out")?,
             exp_weights: MtlBuf::alloc(topk * 4).context("MTL scratch exp_weights")?,
             exp_top_ids: MtlBuf::alloc(topk.max(32) * 4).context("MTL scratch exp_top_ids")?,
-            layer_exp_table: MtlBuf::alloc(p.moe.num_experts * 4 * 8)
-                .context("MTL scratch layer_exp_table")?,
+            layer_exp_table: MtlBuf::alloc(
+                p.parse_blocks()?
+                    .iter()
+                    .filter(|b| b.moe_idx.is_some())
+                    .count()
+                    .max(1)
+                    * p.moe.num_experts
+                    * 4
+                    * 8,
+            )
+            .context("MTL scratch layer_exp_table")?,
             flash_blk_max: MtlBuf::alloc(n_flash_tg * 4).context("MTL scratch flash_blk_max")?,
             flash_blk_idx: MtlBuf::alloc(n_flash_tg * 4).context("MTL scratch flash_blk_idx")?,
             logits: MtlBuf::alloc(p.vocab_size * 4).context("MTL scratch logits")?,

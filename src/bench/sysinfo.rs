@@ -102,9 +102,15 @@ pub fn detect_host_hardware() -> HostHardwareInfo {
             fn mist_macos_gpu_core_count() -> u32;
         }
         let mtl_name = crate::metal::device_name();
+        let mtl_chip = mtl_name
+            .split('[')
+            .next()
+            .unwrap_or(&mtl_name)
+            .trim()
+            .to_string();
         let cpu_brand = sysctl_string("machdep.cpu.brand_string").unwrap_or_default();
-        let chip = if !mtl_name.is_empty() && mtl_name != "none" {
-            mtl_name
+        let chip = if !mtl_chip.is_empty() && mtl_chip != "none" {
+            mtl_chip
         } else if !cpu_brand.is_empty() {
             cpu_brand
         } else {

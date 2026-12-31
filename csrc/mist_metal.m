@@ -11,6 +11,7 @@
 #import <mach/mach.h>
 #import <mach/task_info.h>
 #import <malloc/malloc.h>
+#import <stdatomic.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -69,6 +70,7 @@
     id<MTLComputePipelineState> pso_dsa_mqa_split_batch[2];
     id<MTLComputePipelineState> pso_dsa_mqa_merge_batch;
     id<MTLComputePipelineState> pso_dsa_mqa_batch[2];
+    id<MTLComputePipelineState> pso_dsa_mqa_batch_sg[2];
     id<MTLComputePipelineState> pso_dsa_indexer;
     id<MTLComputePipelineState> pso_dsa_indexer_batch;
     id<MTLComputePipelineState> pso_dsa_indexer_batch_sg;
@@ -86,13 +88,24 @@
     id<MTLComputePipelineState> pso_mxfp4_gemv[2][2];      // [even_m][has_relu]
     id<MTLComputePipelineState> pso_mxfp4_gather_gemv[2][2]; // [shared_x][has_relu]
     id<MTLComputePipelineState> pso_mxfp4_gather_indexed[2][2]; // [is_w1][has_relu]
+    id<MTLComputePipelineState> pso_mxfp4_gather_indexed_verify[2][2]; // [is_w1][has_relu]
     id<MTLComputePipelineState> pso_mxfp4_gather_gemm_batch[2]; // [has_relu]
     id<MTLComputePipelineState> pso_moe_router_topk;
+    id<MTLComputePipelineState> pso_moe_verify_bucket;
+    id<MTLComputePipelineState> pso_write_sentinel;
+    id<MTLBuffer> b_sentinel;
+    uint32_t sent_seq;
+    BOOL use_spin_wait;
+    BOOL in_concurrent3;
     id<MTLComputePipelineState> pso_pezzulli_mxfp4_gemv;
     id<MTLComputePipelineState> pso_mxfp4_gemm_batch[5][2];// [B: 0=dyn, 1..4=const][has_relu]
     id<MTLComputePipelineState> pso_pezzulli_mxfp4_gemm_batch;
     id<MTLComputePipelineState> pso_mxfp4_gemm_sg;
     id<MTLComputePipelineState> pso_mxfp4_gemm_sg64[2]; // [has_relu]
+    id<MTLComputePipelineState> pso_mxfp4_grouped_sg64[2]; // [has_relu]
+    id<MTLComputePipelineState> pso_mxfp4_grouped_sg32[2]; // [has_relu]
+    id<MTLComputePipelineState> pso_mxfp4_grouped_sg16[2]; // [has_relu]
+    id<MTLComputePipelineState> pso_mxfp4_grouped_sg8[2];  // [has_relu]
     id<MTLComputePipelineState> pso_mxfp4_gemm_nax[2];  // [has_relu] (Apple10 / M5 MPP NAX)
     id<MTLComputePipelineState> pso_pezzulli_mxfp4_gemm_sg;
     id<MTLComputePipelineState> pso_moe_accum;
@@ -105,6 +118,8 @@
     id<MTLComputePipelineState> pso_gdp_conv1d_batch;
     id<MTLComputePipelineState> pso_gdp_recurrent_batch;
     id<MTLComputePipelineState> pso_gdp_recurrent_batch_split;
+    id<MTLComputePipelineState> pso_gdp_prep_batch;
+    id<MTLComputePipelineState> pso_gdp_recurrent_batch_nobarrier;
     id<MTLComputePipelineState> pso_gdp_out_norm_batch;
     id<MTLComputePipelineState> pso_copy_f32;
     id<MTLComputePipelineState> pso_moe_gather;
@@ -152,6 +167,7 @@
     id<MTL4ArgumentTable> arg_table4 API_AVAILABLE(macos(26.0));
     NSMutableArray<id<MTL4CommandBuffer>> *pending_cbs4 API_AVAILABLE(macos(26.0));
     NSMutableArray<id<MTL4CommandAllocator>> *pending_allocs4 API_AVAILABLE(macos(26.0));
+    NSMutableArray<id<MTLBuffer>> *overflow_const4;
     id<MTLSharedEvent> sync_event4;
     uint64_t sync_val4;
     id<MTLBuffer> const_ring4;
@@ -286,11 +302,15 @@ static BOOL mist_compile_model_psos(MistMetalEngine *e, uint32_t gdp_heads,
     e->pso_dsa_mqa_split_batch[1]   = make_pso_dsa(dev, lib, @"dsa_mqa_split_batch_k", NO, YES, dsa_q_heads, &ok);
     e->pso_dsa_mqa_batch[0]         = make_pso_model_fc(dev, lib, @"dsa_mqa_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_dsa_mqa_batch[1]         = make_pso_model_fc(dev, lib, @"dsa_mqa_batch_cold_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_mqa_batch_sg[0]      = make_pso_model_fc(dev, lib, @"dsa_mqa_batch_sg_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_mqa_batch_sg[1]      = make_pso_model_fc(dev, lib, @"dsa_mqa_batch_sg_cold_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_dsa_indexer              = make_pso_model_fc(dev, lib, @"dsa_indexer_score_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_dsa_indexer_batch        = make_pso_model_fc(dev, lib, @"dsa_indexer_score_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_dsa_indexer_batch_sg     = make_pso_model_fc(dev, lib, @"dsa_indexer_score_batch_sg_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_gdp_recurrent_batch      = make_pso_model_fc(dev, lib, @"gdp_recurrent_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_gdp_recurrent_batch_split = make_pso_model_fc(dev, lib, @"gdp_recurrent_batch_split_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_gdp_prep_batch           = make_pso_model_fc(dev, lib, @"gdp_prep_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_gdp_recurrent_batch_nobarrier = make_pso_model_fc(dev, lib, @"gdp_recurrent_batch_nobarrier_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_gdp_out_norm_batch       = make_pso_model_fc(dev, lib, @"gdp_out_norm_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     if (!ok) {
         if (all_ok) *all_ok = NO;
@@ -379,7 +399,6 @@ static inline void mist_enc_begin(id<MTLComputePipelineState> pso) {
                                  visibilityOptions:MTL4VisibilityOptionDevice];
         }
         [g_eng->enc4 setComputePipelineState:pso];
-        [g_eng->enc4 setArgumentTable:g_eng->arg_table4];
     }
 #endif
 }
@@ -406,7 +425,17 @@ static inline void mist_enc_bytes(const void *ptr, size_t len, NSUInteger index)
     if (@available(macOS 26.0, *)) {
         size_t aligned = (len + 15u) & ~15u;
         if (g_eng->const_off4 + aligned > g_eng->const_cap4) {
-            // Wrap safety: ring is 16 MiB (plenty for any command batch), reset if exceeded.
+            // Retain the exhausted ring buffer until GPU completion instead of silently overwriting
+            // live in-flight GPU uniforms, and allocate a fresh ring buffer for subsequent dispatches.
+            size_t new_cap = g_eng->const_cap4;
+            if (aligned > new_cap) new_cap = (aligned + 4095u) & ~4095u;
+            id<MTLBuffer> fresh = [g_eng->device newBufferWithLength:new_cap options:MTLResourceStorageModeShared];
+            if (fresh) {
+                mist_residency_add(fresh);
+                [g_eng->overflow_const4 addObject:g_eng->const_ring4];
+                g_eng->const_ring4 = fresh;
+                g_eng->const_cap4 = new_cap;
+            }
             g_eng->const_off4 = 0;
         }
         size_t off = g_eng->const_off4;
@@ -452,6 +481,15 @@ int mist_metal_is_metal4(void) {
 
 int mist_metal_uses_nax(void) {
     return (g_eng && g_eng->use_nax) ? 1 : 0;
+}
+
+int mist_metal_has_residency_set(void) {
+#if MIST_HAS_RESIDENCY_SET_SDK
+    if (@available(macOS 15.0, *)) {
+        return (g_eng && g_eng->residency_set != nil) ? 1 : 0;
+    }
+#endif
+    return 0;
 }
 
 static BOOL mist_device_is_apple10_or_m5(id<MTLDevice> dev) {
@@ -556,6 +594,7 @@ int mist_metal_init_ex(int prefer_metal4) {
                 e->const_off4 = 0;
                 e->pending_cbs4 = [NSMutableArray array];
                 e->pending_allocs4 = [NSMutableArray array];
+                e->overflow_const4 = [NSMutableArray array];
 
                 MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
                 rsd.initialCapacity = 8192;
@@ -632,11 +671,30 @@ int mist_metal_init_ex(int prefer_metal4) {
             for (int hr = 0; hr < 2; hr++) {
                 e->pso_mxfp4_gather_gemv[sx][hr] = make_pso_fc(dev, lib, @"mxfp4_gather_gemv_k", YES, 0, hr != 0, sx != 0, &all_ok);
                 e->pso_mxfp4_gather_indexed[sx][hr] = make_pso_fc(dev, lib, @"mxfp4_gather_indexed_gemv_k", YES, 0, hr != 0, sx != 0, &all_ok);
+                e->pso_mxfp4_gather_indexed_verify[sx][hr] = make_pso_fc(dev, lib, @"mxfp4_gather_indexed_verify_k", NO, 0, hr != 0, sx != 0, &all_ok);
             }
         }
         e->pso_mxfp4_gather_gemm_batch[0] = make_pso_fc(dev, lib, @"mxfp4_gather_gemm_batch_k", NO, 0, NO, NO, &all_ok);
         e->pso_mxfp4_gather_gemm_batch[1] = make_pso_fc(dev, lib, @"mxfp4_gather_gemm_batch_k", NO, 0, YES, NO, &all_ok);
         e->pso_moe_router_topk     = make_pso(dev, lib, @"moe_router_topk_k", &all_ok);
+        e->pso_moe_verify_bucket   = make_pso(dev, lib, @"moe_verify_bucket_k", &all_ok);
+        e->pso_write_sentinel      = make_pso(dev, lib, @"mist_write_sentinel_k", &all_ok);
+        e->b_sentinel = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        if (e->b_sentinel) {
+            memset(e->b_sentinel.contents, 0, 64);
+#if MIST_HAS_RESIDENCY_SET_SDK
+            if (@available(macOS 15.0, *)) {
+                if (e->residency_set) {
+                    [e->residency_set addAllocation:e->b_sentinel];
+                    e->residency_dirty = YES;
+                }
+            }
+#endif
+        }
+        e->sent_seq = 0;
+        e->in_concurrent3 = NO;
+        const char *no_spin = getenv("MIST_NO_SPIN");
+        e->use_spin_wait = (e->b_sentinel != nil && e->pso_write_sentinel != nil && (!no_spin || no_spin[0] == '0' || no_spin[0] == '\0'));
         e->pso_pezzulli_mxfp4_gemv = make_pso(dev, lib, @"pezzulli_mxfp4_gemv_k", &all_ok);
         for (uint32_t b = 0; b <= 4; b++) {
             for (int hr = 0; hr < 2; hr++) {
@@ -647,6 +705,14 @@ int mist_metal_init_ex(int prefer_metal4) {
         e->pso_mxfp4_gemm_sg       = make_pso(dev, lib, @"mxfp4_gemm_sg_k", &all_ok);
         e->pso_mxfp4_gemm_sg64[0]  = make_pso_fc(dev, lib, @"mxfp4_gemm_sg64_k", NO, 0, NO, NO, &all_ok);
         e->pso_mxfp4_gemm_sg64[1]  = make_pso_fc(dev, lib, @"mxfp4_gemm_sg64_k", NO, 0, YES, NO, &all_ok);
+        e->pso_mxfp4_grouped_sg64[0] = make_pso_fc(dev, lib, @"mxfp4_grouped_sg64_k", NO, 0, NO, NO, &all_ok);
+        e->pso_mxfp4_grouped_sg64[1] = make_pso_fc(dev, lib, @"mxfp4_grouped_sg64_k", NO, 0, YES, NO, &all_ok);
+        e->pso_mxfp4_grouped_sg32[0] = make_pso_fc(dev, lib, @"mxfp4_grouped_sg32_k", NO, 0, NO, NO, &all_ok);
+        e->pso_mxfp4_grouped_sg32[1] = make_pso_fc(dev, lib, @"mxfp4_grouped_sg32_k", NO, 0, YES, NO, &all_ok);
+        e->pso_mxfp4_grouped_sg16[0] = make_pso_fc(dev, lib, @"mxfp4_grouped_sg16_k", NO, 0, NO, NO, &all_ok);
+        e->pso_mxfp4_grouped_sg16[1] = make_pso_fc(dev, lib, @"mxfp4_grouped_sg16_k", NO, 0, YES, NO, &all_ok);
+        e->pso_mxfp4_grouped_sg8[0]  = make_pso_fc(dev, lib, @"mxfp4_grouped_sg8_k",  NO, 0, NO, NO, &all_ok);
+        e->pso_mxfp4_grouped_sg8[1]  = make_pso_fc(dev, lib, @"mxfp4_grouped_sg8_k",  NO, 0, YES, NO, &all_ok);
         e->pso_pezzulli_mxfp4_gemm_sg = make_pso(dev, lib, @"pezzulli_mxfp4_gemm_sg_k", &all_ok);
         e->pso_moe_accum           = make_pso(dev, lib, @"moe_accum_k", &all_ok);
         e->pso_flash_lm            = make_pso(dev, lib, @"flash_sampling_lm_k", &all_ok);
@@ -853,6 +919,7 @@ void mist_mtl_begin_batch(void) {
                 g_eng->cb4 = [g_eng->device newCommandBuffer];
                 [g_eng->cb4 beginCommandBufferWithAllocator:g_eng->alloc4];
                 g_eng->enc4 = [g_eng->cb4 computeCommandEncoder];
+                [g_eng->enc4 setArgumentTable:g_eng->arg_table4];
                 g_eng->in_concurrent4 = NO;
                 g_eng->has_dispatched4 = NO;
             }
@@ -861,6 +928,7 @@ void mist_mtl_begin_batch(void) {
 #endif
         g_eng->cur_cb = [g_eng->queue commandBuffer];
         g_eng->cur_enc = [g_eng->cur_cb computeCommandEncoder];
+        g_eng->in_concurrent3 = NO;
     }
 }
 
@@ -886,6 +954,7 @@ void mist_mtl_flush_async(void) {
                 g_eng->cb4 = [g_eng->device newCommandBuffer];
                 [g_eng->cb4 beginCommandBufferWithAllocator:g_eng->alloc4];
                 g_eng->enc4 = [g_eng->cb4 computeCommandEncoder];
+                [g_eng->enc4 setArgumentTable:g_eng->arg_table4];
                 // Metal 4 has no implicit cross-CB hazard tracking; wait for prior flushed dispatches.
                 [g_eng->enc4 barrierAfterQueueStages:MTLStageDispatch
                                         beforeStages:MTLStageDispatch
@@ -909,6 +978,7 @@ void mist_mtl_flush_async(void) {
         [g_eng->pending_cbs addObject:g_eng->cur_cb];
         g_eng->cur_cb = [g_eng->queue commandBuffer];
         g_eng->cur_enc = [g_eng->cur_cb computeCommandEncoder];
+        g_eng->in_concurrent3 = NO;
     }
 }
 
@@ -936,6 +1006,7 @@ void mist_mtl_begin_concurrent(void) {
             g_eng->cur_enc = nil;
         }
         g_eng->cur_enc = [g_eng->cur_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        g_eng->in_concurrent3 = YES;
     }
 }
 
@@ -980,6 +1051,7 @@ void mist_mtl_end_concurrent(void) {
             g_eng->cur_enc = nil;
         }
         g_eng->cur_enc = [g_eng->cur_cb computeCommandEncoder];
+        g_eng->in_concurrent3 = NO;
     }
 }
 
@@ -1005,6 +1077,12 @@ void mist_mtl_commit_and_wait(void) {
                 }
                 [g_eng->pending_cbs4 removeAllObjects];
                 [g_eng->pending_allocs4 removeAllObjects];
+                if ([g_eng->overflow_const4 count] > 0) {
+                    for (id<MTLBuffer> ob in g_eng->overflow_const4) {
+                        mist_residency_remove(ob);
+                    }
+                    [g_eng->overflow_const4 removeAllObjects];
+                }
                 g_eng->cb4 = nil;
                 g_eng->const_off4 = 0;
             }
@@ -1012,19 +1090,52 @@ void mist_mtl_commit_and_wait(void) {
         }
 #endif
         if (!g_eng->cur_cb) return;
+        uint32_t target_seq = 0;
+        if (g_eng->use_spin_wait && g_eng->cur_enc) {
+            if (g_eng->in_concurrent3) {
+                [g_eng->cur_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            target_seq = ++g_eng->sent_seq;
+            [g_eng->cur_enc setComputePipelineState:g_eng->pso_write_sentinel];
+            [g_eng->cur_enc setBuffer:g_eng->b_sentinel offset:0 atIndex:0];
+            [g_eng->cur_enc setBytes:&target_seq length:4 atIndex:1];
+            [g_eng->cur_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        }
         if (g_eng->cur_enc) {
             [g_eng->cur_enc endEncoding];
             g_eng->cur_enc = nil;
         }
+        g_eng->in_concurrent3 = NO;
         mist_residency_commit_if_dirty();
         [g_eng->cur_cb commit];
-        if (g_eng->pending_cbs && [g_eng->pending_cbs count] > 0) {
-            for (id<MTLCommandBuffer> cb in g_eng->pending_cbs) {
-                [cb waitUntilCompleted];
+        if (target_seq != 0) {
+            volatile _Atomic uint32_t *sent = (volatile _Atomic uint32_t *)g_eng->b_sentinel.contents;
+            uint64_t spins = 0;
+            while (atomic_load_explicit(sent, memory_order_acquire) < target_seq) {
+                if ((++spins & 0xFFFFu) == 0u) {
+                    MTLCommandBufferStatus st = [g_eng->cur_cb status];
+                    if (st == MTLCommandBufferStatusCompleted || st == MTLCommandBufferStatusError) break;
+                    if (spins > 200000000ULL) { [g_eng->cur_cb waitUntilCompleted]; break; }
+                }
+                __asm__ volatile("yield");
             }
-            [g_eng->pending_cbs removeAllObjects];
+            if (g_eng->pending_cbs && [g_eng->pending_cbs count] > 0) {
+                for (id<MTLCommandBuffer> cb in g_eng->pending_cbs) {
+                    if ([cb status] != MTLCommandBufferStatusCompleted) {
+                        [cb waitUntilCompleted];
+                    }
+                }
+                [g_eng->pending_cbs removeAllObjects];
+            }
+        } else {
+            if (g_eng->pending_cbs && [g_eng->pending_cbs count] > 0) {
+                for (id<MTLCommandBuffer> cb in g_eng->pending_cbs) {
+                    [cb waitUntilCompleted];
+                }
+                [g_eng->pending_cbs removeAllObjects];
+            }
+            [g_eng->cur_cb waitUntilCompleted];
         }
-        [g_eng->cur_cb waitUntilCompleted];
         g_eng->cur_cb = nil;
     }
 }
@@ -1094,7 +1205,10 @@ void mist_mtl_enc_bf16_gemv(void *W, size_t w_off, void *x, size_t x_off, void *
 }
 
 void mist_mtl_enc_bf16_gemm(void *W, void *X, void *out, uint32_t M, uint32_t K, uint32_t T) {
-    if (T >= 32 && M >= 64 && g_eng->pso_bf16_gemm_nax) {
+    BOOL nax_ok_dim = ((uint64_t)M * (uint64_t)T <= (1ULL << 29)) &&
+                      ((uint64_t)M * (uint64_t)K <= (1ULL << 30)) &&
+                      ((uint64_t)T * (uint64_t)K <= (1ULL << 29));
+    if (T >= 32 && M >= 64 && nax_ok_dim && g_eng->pso_bf16_gemm_nax) {
         mist_enc_begin(g_eng->pso_bf16_gemm_nax);
         mist_enc_buf(W,   0, 0);
         mist_enc_buf(X,   0, 1);
@@ -1103,7 +1217,7 @@ void mist_mtl_enc_bf16_gemm(void *W, void *X, void *out, uint32_t M, uint32_t K,
         mist_enc_bytes(&K, 4, 4);
         mist_enc_bytes(&T, 4, 5);
         mist_enc_dispatch(MTLSizeMake((M + 63) / 64, (T + 63) / 64, 1), MTLSizeMake(128, 1, 1));
-    } else if (T >= 16 && g_eng->pso_bf16_gemm_nax32) {
+    } else if (T >= 16 && nax_ok_dim && g_eng->pso_bf16_gemm_nax32) {
         mist_enc_begin(g_eng->pso_bf16_gemm_nax32);
         mist_enc_buf(W,   0, 0);
         mist_enc_buf(X,   0, 1);
@@ -1139,7 +1253,7 @@ void mist_mtl_enc_bf16_gemm(void *W, void *X, void *out, uint32_t M, uint32_t K,
         mist_enc_bytes(&M, 4, 3);
         mist_enc_bytes(&K, 4, 4);
         mist_enc_bytes(&T, 4, 5);
-        mist_enc_dispatch(MTLSizeMake((M + 3) / 4, (T + 3) / 4, 1), MTLSizeMake(128, 1, 1));
+        mist_enc_dispatch(MTLSizeMake((M + 7) / 8, (T + 3) / 4, 1), MTLSizeMake(128, 1, 1));
     }
 }
 
@@ -1234,7 +1348,9 @@ void mist_mtl_enc_dsa_mqa_split(void *Q, void *kv_pages, void *sel_idx, void *co
 
 void mist_mtl_enc_dsa_mqa_batch(void *Q, void *kv_pages, void *sel_idx, void *cold_kv, void *out,
                                 uint32_t T, uint32_t base_pos, uint32_t topk) {
-    mist_enc_begin(g_eng->pso_dsa_mqa_batch[cold_kv != NULL ? 1 : 0]);
+    int ci = cold_kv != NULL ? 1 : 0;
+    BOOL use_sg = (T >= 16u && g_eng->pso_dsa_mqa_batch_sg[ci] != nil);
+    mist_enc_begin(use_sg ? g_eng->pso_dsa_mqa_batch_sg[ci] : g_eng->pso_dsa_mqa_batch[ci]);
     mist_enc_buf(Q,        0, 0);
     mist_enc_buf(kv_pages, 0, 1);
     mist_enc_buf(sel_idx ? sel_idx : Q, 0, 2);
@@ -1242,14 +1358,16 @@ void mist_mtl_enc_dsa_mqa_batch(void *Q, void *kv_pages, void *sel_idx, void *co
     mist_enc_bytes(&base_pos, 4, 4);
     mist_enc_bytes(&topk,     4, 5);
     if (cold_kv != NULL) mist_enc_buf(cold_kv, 0, 6);
-    mist_enc_dispatch(MTLSizeMake(T, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(T, g_eng->mqa_q_groups, 1), MTLSizeMake(use_sg ? 256 : 512, 1, 1));
 }
 
 void mist_mtl_enc_dsa_mqa_batch_off(void *Q, size_t q_off, void *kv_pages,
                                     void *sel_idx, size_t sel_off, void *cold_kv,
                                     void *out, size_t out_off,
                                     uint32_t T, uint32_t base_pos, uint32_t topk) {
-    mist_enc_begin(g_eng->pso_dsa_mqa_batch[cold_kv != NULL ? 1 : 0]);
+    int ci = cold_kv != NULL ? 1 : 0;
+    BOOL use_sg = (T >= 16u && g_eng->pso_dsa_mqa_batch_sg[ci] != nil);
+    mist_enc_begin(use_sg ? g_eng->pso_dsa_mqa_batch_sg[ci] : g_eng->pso_dsa_mqa_batch[ci]);
     mist_enc_buf(Q,        q_off,   0);
     mist_enc_buf(kv_pages, 0,       1);
     mist_enc_buf(sel_idx ? sel_idx : Q, sel_idx ? sel_off : 0, 2);
@@ -1257,7 +1375,7 @@ void mist_mtl_enc_dsa_mqa_batch_off(void *Q, size_t q_off, void *kv_pages,
     mist_enc_bytes(&base_pos, 4, 4);
     mist_enc_bytes(&topk,     4, 5);
     if (cold_kv != NULL) mist_enc_buf(cold_kv, 0, 6);
-    mist_enc_dispatch(MTLSizeMake(T, g_eng->mqa_q_groups, 1), MTLSizeMake(512, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(T, g_eng->mqa_q_groups, 1), MTLSizeMake(use_sg ? 256 : 512, 1, 1));
 }
 
 void mist_mtl_enc_dsa_indexer(void *idx_q, void *idx_w, void *kv_pages, void *scores, uint32_t N_kv) {
@@ -1320,6 +1438,152 @@ void mist_mtl_enc_dsa_topk_batch_tg(void *scores, void *sel_idx, size_t sel_off,
     mist_enc_bytes(&stride,   4, 3);
     mist_enc_bytes(&K,        4, 4);
     mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+// Multi-TG batched exact radix Top-K for small-T (MTP verify T <= 4) at large context (N >= 4K).
+// Runs all T tokens concurrently across each of the 10 radix stages with only 9 barriers total,
+// saturating all 32-40 Apple Silicon GPU cores while matching single-token `mist_mtl_enc_dsa_topk`
+// bit-for-bit! `scratch` must provide `T * 12800 * 4` bytes of disjoint per-token scratch.
+void mist_mtl_enc_dsa_topk_multi_batch(void *scores, void *scratch, void *sel_idx, size_t sel_off,
+                                       uint32_t T, uint32_t base_pos, uint32_t stride, uint32_t K) {
+    if (T == 0u) return;
+    const size_t scratch_stride = (size_t)12800u * 4u;
+    uint32_t n_active = 0u;
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        if (base_pos + ti + 1u > K) n_active++;
+    }
+    if (n_active == 0u) return;
+
+    mist_mtl_begin_concurrent();
+
+    // Stage 0: clear scratch
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        if (base_pos + ti + 1u <= K) continue;
+        mist_enc_begin(g_eng->pso_dsa_topk_clear);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride, 0);
+        mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    mist_mtl_concurrent_barrier();
+
+    // Stage 1: hist_hi
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        uint32_t N = base_pos + ti + 1u;
+        if (N <= K) continue;
+        uint32_t n_tg = (N + 1023u) / 1024u;
+        if (n_tg < 1u) n_tg = 1u;
+        if (n_tg > 256u) n_tg = 256u;
+        mist_enc_begin(g_eng->pso_dsa_topk_hist_hi);
+        mist_enc_buf(scores,  (size_t)ti * (size_t)stride * 4u, 0);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride,      1);
+        mist_enc_bytes(&N, 4, 2);
+        mist_enc_dispatch(MTLSizeMake(n_tg, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    mist_mtl_concurrent_barrier();
+
+    // Stage 2: find_hi
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        if (base_pos + ti + 1u <= K) continue;
+        mist_enc_begin(g_eng->pso_dsa_topk_find_hi);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride, 0);
+        mist_enc_bytes(&K, 4, 1);
+        mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    mist_mtl_concurrent_barrier();
+
+    // Stage 3: hist_mid
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        uint32_t N = base_pos + ti + 1u;
+        if (N <= K) continue;
+        uint32_t n_tg = (N + 1023u) / 1024u;
+        if (n_tg < 1u) n_tg = 1u;
+        if (n_tg > 256u) n_tg = 256u;
+        mist_enc_begin(g_eng->pso_dsa_topk_hist_mid);
+        mist_enc_buf(scores,  (size_t)ti * (size_t)stride * 4u, 0);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride,      1);
+        mist_enc_bytes(&N, 4, 2);
+        mist_enc_dispatch(MTLSizeMake(n_tg, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    mist_mtl_concurrent_barrier();
+
+    // Stage 4: find_mid
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        if (base_pos + ti + 1u <= K) continue;
+        mist_enc_begin(g_eng->pso_dsa_topk_find_mid);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride, 0);
+        mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    mist_mtl_concurrent_barrier();
+
+    // Stage 5: hist_lo
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        uint32_t N = base_pos + ti + 1u;
+        if (N <= K) continue;
+        uint32_t n_tg = (N + 1023u) / 1024u;
+        if (n_tg < 1u) n_tg = 1u;
+        if (n_tg > 256u) n_tg = 256u;
+        mist_enc_begin(g_eng->pso_dsa_topk_hist_lo);
+        mist_enc_buf(scores,  (size_t)ti * (size_t)stride * 4u, 0);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride,      1);
+        mist_enc_bytes(&N, 4, 2);
+        mist_enc_dispatch(MTLSizeMake(n_tg, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    mist_mtl_concurrent_barrier();
+
+    // Stage 6: find_lo
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        if (base_pos + ti + 1u <= K) continue;
+        mist_enc_begin(g_eng->pso_dsa_topk_find_lo);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride, 0);
+        mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    mist_mtl_concurrent_barrier();
+
+    // Stage 7: count_tg
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        uint32_t N = base_pos + ti + 1u;
+        if (N <= K) continue;
+        uint32_t n_tg = (N + 1023u) / 1024u;
+        if (n_tg < 1u) n_tg = 1u;
+        if (n_tg > 256u) n_tg = 256u;
+        mist_enc_begin(g_eng->pso_dsa_topk_count_tg);
+        mist_enc_buf(scores,  (size_t)ti * (size_t)stride * 4u, 0);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride,      1);
+        mist_enc_bytes(&N, 4, 2);
+        mist_enc_dispatch(MTLSizeMake(n_tg, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    mist_mtl_concurrent_barrier();
+
+    // Stage 8: scan_tg
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        uint32_t N = base_pos + ti + 1u;
+        if (N <= K) continue;
+        uint32_t n_tg = (N + 1023u) / 1024u;
+        if (n_tg < 1u) n_tg = 1u;
+        if (n_tg > 256u) n_tg = 256u;
+        mist_enc_begin(g_eng->pso_dsa_topk_scan_tg);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride, 0);
+        mist_enc_bytes(&n_tg, 4, 1);
+        mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+    mist_mtl_concurrent_barrier();
+
+    // Stage 9: gather
+    for (uint32_t ti = 0u; ti < T; ti++) {
+        uint32_t N = base_pos + ti + 1u;
+        if (N <= K) continue;
+        uint32_t n_tg = (N + 1023u) / 1024u;
+        if (n_tg < 1u) n_tg = 1u;
+        if (n_tg > 256u) n_tg = 256u;
+        mist_enc_begin(g_eng->pso_dsa_topk_gather);
+        mist_enc_buf(scores,  (size_t)ti * (size_t)stride * 4u, 0);
+        mist_enc_buf(scratch, (size_t)ti * scratch_stride,      1);
+        mist_enc_buf(sel_idx, sel_off + (size_t)ti * (size_t)K * 4u, 2);
+        mist_enc_bytes(&N, 4, 3);
+        mist_enc_bytes(&K, 4, 4);
+        mist_enc_dispatch(MTLSizeMake(n_tg, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+
+    mist_mtl_end_concurrent();
 }
 
 void mist_mtl_enc_dsa_topk(void *scores, size_t scores_off, void *scratch,
@@ -1426,7 +1690,7 @@ void mist_mtl_enc_mxfp4_gather_gemv(
     mist_enc_bytes(&M,          4, 3);
     mist_enc_bytes(&K,          4, 4);
     mist_enc_bytes(&relu_limit, 4, 5);
-    mist_enc_dispatch(MTLSizeMake((M + 7) / 8, n, 1), MTLSizeMake(128, 1, 1));
+    mist_enc_dispatch(MTLSizeMake((M + 15) / 16, n, 1), MTLSizeMake(128, 1, 1));
 }
 
 typedef struct {
@@ -1472,7 +1736,7 @@ void mist_mtl_enc_mxfp4_gather_gemm_batch(
     mist_enc_bytes(&M,          4, 3);
     mist_enc_bytes(&K,          4, 4);
     mist_enc_bytes(&relu_limit, 4, 5);
-    mist_enc_dispatch(MTLSizeMake((M + 3) / 4, n, 1), MTLSizeMake(128, 1, 1));
+    mist_enc_dispatch(MTLSizeMake((M + 7) / 8, n, 1), MTLSizeMake(128, 1, 1));
 }
 
 void mist_mtl_enc_moe_router_topk(
@@ -1488,7 +1752,7 @@ void mist_mtl_enc_moe_router_topk(
     mist_enc_bytes(&topk,  4, 5);
     mist_enc_bytes(&scale, 4, 6);
     mist_enc_bytes(&flags, 4, 7);
-    mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
 }
 
 void mist_mtl_enc_moe_router_topk_batch(
@@ -1504,22 +1768,60 @@ void mist_mtl_enc_moe_router_topk_batch(
     mist_enc_bytes(&topk,  4, 5);
     mist_enc_bytes(&scale, 4, 6);
     mist_enc_bytes(&flags, 4, 7);
-    mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(128, 1, 1));
 }
 
 void mist_mtl_enc_mxfp4_gather_indexed_gemv(
-    void *table, void *top_ids, void *x, void *out,
+    void *table, size_t table_off, void *top_ids, void *x, void *out,
     uint32_t M, uint32_t K, uint32_t topk, uint32_t is_w1, float relu_limit
 ) {
     mist_enc_begin(g_eng->pso_mxfp4_gather_indexed[is_w1 != 0 ? 1 : 0][relu_limit > 0.0f ? 1 : 0]);
-    mist_enc_buf(table,   0, 0);
-    mist_enc_buf(top_ids, 0, 1);
-    mist_enc_buf(x,       0, 2);
-    mist_enc_buf(out,     0, 3);
+    mist_enc_buf(table,   table_off, 0);
+    mist_enc_buf(top_ids, 0,         1);
+    mist_enc_buf(x,       0,         2);
+    mist_enc_buf(out,     0,         3);
     mist_enc_bytes(&M,          4, 4);
     mist_enc_bytes(&K,          4, 5);
     mist_enc_bytes(&relu_limit, 4, 6);
-    mist_enc_dispatch(MTLSizeMake((M + 7) / 8, topk, 1), MTLSizeMake(128, 1, 1));
+    mist_enc_dispatch(MTLSizeMake((M + 15) / 16, topk, 1), MTLSizeMake(128, 1, 1));
+}
+
+void mist_mtl_enc_moe_verify_bucket(
+    void *top_ids, void *top_wts,
+    void *slot_tok, void *tok_slots, void *tok_wts,
+    void *entries, void *meta,
+    uint32_t T, uint32_t topk, uint32_t ne
+) {
+    mist_enc_begin(g_eng->pso_moe_verify_bucket);
+    mist_enc_buf(top_ids,   0, 0);
+    mist_enc_buf(top_wts,   0, 1);
+    mist_enc_buf(slot_tok,  0, 2);
+    mist_enc_buf(tok_slots, 0, 3);
+    mist_enc_buf(tok_wts,   0, 4);
+    mist_enc_buf(entries,   0, 5);
+    mist_enc_buf(meta,      0, 6);
+    mist_enc_bytes(&T,    4, 7);
+    mist_enc_bytes(&topk, 4, 8);
+    mist_enc_bytes(&ne,   4, 9);
+    mist_enc_dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_mxfp4_gather_indexed_verify(
+    void *table, size_t table_off, void *entries, void *meta,
+    void *X, void *out,
+    uint32_t M, uint32_t K, uint32_t max_entries, uint32_t is_w1, float relu_limit
+) {
+    if (max_entries == 0u) return;
+    mist_enc_begin(g_eng->pso_mxfp4_gather_indexed_verify[is_w1 != 0 ? 1 : 0][relu_limit > 0.0f ? 1 : 0]);
+    mist_enc_buf(table,   table_off, 0);
+    mist_enc_buf(entries, 0,         1);
+    mist_enc_buf(meta,    0,         2);
+    mist_enc_buf(X,       0,         3);
+    mist_enc_buf(out,     0,         4);
+    mist_enc_bytes(&M,          4, 5);
+    mist_enc_bytes(&K,          4, 6);
+    mist_enc_bytes(&relu_limit, 4, 7);
+    mist_enc_dispatch(MTLSizeMake((M + 7) / 8, max_entries, 1), MTLSizeMake(128, 1, 1));
 }
 
 void mist_mtl_enc_mxfp4_gemv(void *W, uint32_t w_off, void *S, uint32_t s_off,
@@ -1595,6 +1897,130 @@ void mist_mtl_enc_mxfp4_gemm_batch(void *W, uint32_t w_off, void *S, uint32_t s_
         mist_enc_bytes(&relu_limit, 4, 9);
         mist_enc_dispatch(MTLSizeMake((M + 3) / 4, (B + 3) / 4, 1), MTLSizeMake(128, 1, 1));
     }
+}
+
+typedef struct {
+    uint64_t w;
+    uint64_t s;
+    uint32_t t_start;
+    uint32_t cnt;
+} MistMoePrefillTileHost;
+
+static void dispatch_grouped_tier(id<MTLComputePipelineState> pso, uint32_t tgs,
+                                  const MistMoePrefillTileHost *tiles, uint32_t n_tiles,
+                                  void *X, void *out, uint32_t M, uint32_t K, float relu_limit) {
+    if (n_tiles == 0) return;
+    const uint32_t MAX_PER_CHUNK = 170u; // 170 * 24 = 4080 <= 4096 bytes for setBytes:
+    mist_enc_begin(pso);
+    mist_enc_buf(X,   0, 1);
+    mist_enc_buf(out, 0, 2);
+    mist_enc_bytes(&M,          4, 3);
+    mist_enc_bytes(&K,          4, 4);
+    mist_enc_bytes(&relu_limit, 4, 5);
+    for (uint32_t off = 0; off < n_tiles; off += MAX_PER_CHUNK) {
+        uint32_t chunk = (n_tiles - off > MAX_PER_CHUNK) ? MAX_PER_CHUNK : (n_tiles - off);
+        mist_enc_bytes(tiles + off, chunk * sizeof(MistMoePrefillTileHost), 0);
+        mist_enc_dispatch(MTLSizeMake((M + 63u) / 64u, chunk, 1), MTLSizeMake(tgs, 1, 1));
+    }
+}
+
+void mist_mtl_enc_mxfp4_grouped_prefill(
+    void *const *w_bufs, const uint32_t *w_offs,
+    void *const *s_bufs, const uint32_t *s_offs,
+    const uint32_t *start_toks, const uint32_t *cnts,
+    uint32_t n_experts,
+    void *X, void *out,
+    uint32_t M, uint32_t K, float relu_limit
+) {
+    if (n_experts == 0) return;
+    // On Apple10 / M5 Metal 4 NAX, route through the hardware NAX GEMM kernel.
+    if (g_eng->pso_mxfp4_gemm_nax[0] != nil) {
+        for (uint32_t i = 0; i < n_experts; i++) {
+            uint32_t cnt = cnts[i];
+            if (cnt == 0) continue;
+            size_t x_off = (size_t)start_toks[i] * K * 4u;
+            size_t o_off = (size_t)start_toks[i] * M * 4u;
+            if (cnt == 1u) {
+                mist_mtl_enc_mxfp4_gemv(w_bufs[i], w_offs[i], s_bufs[i], s_offs[i],
+                                        X, x_off, out, o_off, M, K, relu_limit);
+            } else {
+                mist_mtl_enc_mxfp4_gemm_batch(w_bufs[i], w_offs[i], s_bufs[i], s_offs[i],
+                                              X, x_off, out, o_off, M, K, cnt, relu_limit);
+            }
+        }
+        return;
+    }
+
+    uint32_t n64 = 0, n32 = 0, n16 = 0, n8 = 0;
+    for (uint32_t i = 0; i < n_experts; i++) {
+        uint32_t rem = cnts[i];
+        while (rem > 0u) {
+            if (rem > 48u)      { n64++; rem = (rem > 64u) ? (rem - 64u) : 0u; }
+            else if (rem > 16u) { n32++; rem = (rem > 32u) ? (rem - 32u) : 0u; }
+            else if (rem > 8u)  { n16++; rem = 0u; }
+            else                { n8++;  rem = 0u; }
+        }
+    }
+    uint32_t total = n64 + n32 + n16 + n8;
+    if (total == 0u) return;
+
+    MistMoePrefillTileHost stack_tiles[512];
+    MistMoePrefillTileHost *buf = (total <= 512u)
+        ? stack_tiles
+        : (MistMoePrefillTileHost *)malloc((size_t)total * sizeof(MistMoePrefillTileHost));
+    if (!buf) return;
+
+    MistMoePrefillTileHost *t64 = buf;
+    MistMoePrefillTileHost *t32 = t64 + n64;
+    MistMoePrefillTileHost *t16 = t32 + n32;
+    MistMoePrefillTileHost *t8  = t16 + n16;
+    uint32_t i64 = 0, i32 = 0, i16 = 0, i8 = 0;
+
+#if MIST_HAS_RESIDENCY_SET_SDK
+    BOOL need_use = (!g_eng->use_metal4 && !g_eng->residency_set);
+#else
+    BOOL need_use = !g_eng->use_metal4;
+#endif
+    for (uint32_t i = 0; i < n_experts; i++) {
+        uint32_t rem = cnts[i];
+        if (rem == 0u) continue;
+        id<MTLBuffer> wb = (__bridge id<MTLBuffer>)w_bufs[i];
+        id<MTLBuffer> sb = (__bridge id<MTLBuffer>)s_bufs[i];
+        uint64_t wa = [wb gpuAddress] + (uint64_t)w_offs[i];
+        uint64_t sa = [sb gpuAddress] + (uint64_t)s_offs[i];
+        if (need_use) {
+            [g_eng->cur_enc useResource:wb usage:MTLResourceUsageRead];
+            if (sb != wb) {
+                [g_eng->cur_enc useResource:sb usage:MTLResourceUsageRead];
+            }
+        }
+        uint32_t cur = start_toks[i];
+        while (rem > 0u) {
+            if (rem > 48u) {
+                uint32_t tc = (rem > 64u) ? 64u : rem;
+                t64[i64++] = (MistMoePrefillTileHost){ wa, sa, cur, tc };
+                cur += tc; rem -= tc;
+            } else if (rem > 16u) {
+                uint32_t tc = (rem > 32u) ? 32u : rem;
+                t32[i32++] = (MistMoePrefillTileHost){ wa, sa, cur, tc };
+                cur += tc; rem -= tc;
+            } else if (rem > 8u) {
+                t16[i16++] = (MistMoePrefillTileHost){ wa, sa, cur, rem };
+                cur += rem; rem = 0u;
+            } else {
+                t8[i8++]   = (MistMoePrefillTileHost){ wa, sa, cur, rem };
+                cur += rem; rem = 0u;
+            }
+        }
+    }
+
+    int hr = (relu_limit > 0.0f) ? 1 : 0;
+    dispatch_grouped_tier(g_eng->pso_mxfp4_grouped_sg64[hr], 256u, t64, n64, X, out, M, K, relu_limit);
+    dispatch_grouped_tier(g_eng->pso_mxfp4_grouped_sg32[hr], 256u, t32, n32, X, out, M, K, relu_limit);
+    dispatch_grouped_tier(g_eng->pso_mxfp4_grouped_sg16[hr], 128u, t16, n16, X, out, M, K, relu_limit);
+    dispatch_grouped_tier(g_eng->pso_mxfp4_grouped_sg8[hr],  128u, t8,  n8,  X, out, M, K, relu_limit);
+
+    if (buf != stack_tiles) free(buf);
 }
 
 void mist_mtl_enc_pezzulli_mxfp4_gemm_batch(void *W, uint32_t w_off, void *S3, void *row_off, void *esc,
@@ -1678,9 +2104,12 @@ void mist_mtl_enc_flash_lm(void *W, void *x, void *blk_max, void *blk_idx,
 
 void mist_mtl_enc_bf16_gemm_off(void *W, void *X, size_t x_off, void *out, size_t out_off,
                                 uint32_t M, uint32_t K, uint32_t T) {
+    BOOL nax_ok_dim = ((uint64_t)M * (uint64_t)T <= (1ULL << 29)) &&
+                      ((uint64_t)M * (uint64_t)K <= (1ULL << 30)) &&
+                      ((uint64_t)T * (uint64_t)K <= (1ULL << 29));
     if (T == 1) {
         mist_mtl_enc_bf16_gemv(W, 0, X, x_off, out, out_off, M, K);
-    } else if (T >= 32 && M >= 64 && g_eng->pso_bf16_gemm_nax) {
+    } else if (T >= 32 && M >= 64 && nax_ok_dim && g_eng->pso_bf16_gemm_nax) {
         mist_enc_begin(g_eng->pso_bf16_gemm_nax);
         mist_enc_buf(W,   0,       0);
         mist_enc_buf(X,   x_off,   1);
@@ -1689,7 +2118,7 @@ void mist_mtl_enc_bf16_gemm_off(void *W, void *X, size_t x_off, void *out, size_
         mist_enc_bytes(&K, 4, 4);
         mist_enc_bytes(&T, 4, 5);
         mist_enc_dispatch(MTLSizeMake((M + 63) / 64, (T + 63) / 64, 1), MTLSizeMake(128, 1, 1));
-    } else if (T >= 16 && g_eng->pso_bf16_gemm_nax32) {
+    } else if (T >= 16 && nax_ok_dim && g_eng->pso_bf16_gemm_nax32) {
         mist_enc_begin(g_eng->pso_bf16_gemm_nax32);
         mist_enc_buf(W,   0,       0);
         mist_enc_buf(X,   x_off,   1);
@@ -1725,7 +2154,7 @@ void mist_mtl_enc_bf16_gemm_off(void *W, void *X, size_t x_off, void *out, size_
         mist_enc_bytes(&M, 4, 3);
         mist_enc_bytes(&K, 4, 4);
         mist_enc_bytes(&T, 4, 5);
-        mist_enc_dispatch(MTLSizeMake((M + 3) / 4, (T + 3) / 4, 1), MTLSizeMake(128, 1, 1));
+        mist_enc_dispatch(MTLSizeMake((M + 7) / 8, (T + 3) / 4, 1), MTLSizeMake(128, 1, 1));
     }
 }
 
@@ -1742,7 +2171,7 @@ void mist_mtl_enc_bf16_gemm_decode_off(void *W, void *X, size_t x_off, void *out
         mist_enc_bytes(&M, 4, 3);
         mist_enc_bytes(&K, 4, 4);
         mist_enc_bytes(&T, 4, 5);
-        mist_enc_dispatch(MTLSizeMake((M + 3) / 4, (T + 3) / 4, 1), MTLSizeMake(128, 1, 1));
+        mist_enc_dispatch(MTLSizeMake((M + 7) / 8, (T + 3) / 4, 1), MTLSizeMake(128, 1, 1));
     }
 }
 
@@ -1899,6 +2328,44 @@ void mist_mtl_enc_gdp_out_norm_batch(void *out_all, void *o_norm, uint32_t T, fl
     mist_enc_bytes(&T,   4, 2);
     mist_enc_bytes(&eps, 4, 3);
     mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_gdp_recurrent_batch_nobarrier(
+    void *ssm, void *q_conv, void *k_conv, void *v_conv,
+    void *fused_all, void *neg_exp_a, void *dt_bias,
+    void *gb_scratch, void *out_all,
+    uint32_t T, uint32_t fused_stride,
+    uint32_t beta_off, uint32_t decay_off, uint32_t gate_off,
+    float lower_bnd
+) {
+    // Pass 1: Precompute L2-normalized q & k in-place and decay/beta once per token
+    mist_enc_begin(g_eng->pso_gdp_prep_batch);
+    mist_enc_buf(q_conv,     0, 0);
+    mist_enc_buf(k_conv,     0, 1);
+    mist_enc_buf(fused_all,  0, 2);
+    mist_enc_buf(neg_exp_a,  0, 3);
+    mist_enc_buf(dt_bias,    0, 4);
+    mist_enc_buf(gb_scratch, 0, 5);
+    mist_enc_bytes(&T,            4, 6);
+    mist_enc_bytes(&fused_stride, 4, 7);
+    mist_enc_bytes(&beta_off,     4, 8);
+    mist_enc_bytes(&decay_off,    4, 9);
+    mist_enc_bytes(&lower_bnd,    4, 10);
+    mist_enc_dispatch(MTLSizeMake(g_eng->gdp_heads, T, 1), MTLSizeMake(128, 1, 1));
+
+    // Pass 2: Zero-barrier recurrence (8 TGs/head x 4 SGs/TG x 2 rows/SG = 64 v-rows)
+    mist_enc_begin(g_eng->pso_gdp_recurrent_batch_nobarrier);
+    mist_enc_buf(ssm,        0, 0);
+    mist_enc_buf(q_conv,     0, 1);
+    mist_enc_buf(k_conv,     0, 2);
+    mist_enc_buf(v_conv,     0, 3);
+    mist_enc_buf(gb_scratch, 0, 4);
+    mist_enc_buf(fused_all,  0, 5);
+    mist_enc_buf(out_all,    0, 6);
+    mist_enc_bytes(&T,            4, 7);
+    mist_enc_bytes(&fused_stride, 4, 8);
+    mist_enc_bytes(&gate_off,     4, 9);
+    mist_enc_dispatch(MTLSizeMake(8u, g_eng->gdp_heads, 1), MTLSizeMake(128, 1, 1));
 }
 
 void mist_mtl_enc_copy_f32(void *src, size_t src_off, void *dst, size_t dst_off, uint32_t n) {

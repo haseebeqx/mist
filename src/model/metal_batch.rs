@@ -12,6 +12,93 @@ use crate::weights::ExpertStore;
 use super::helpers::*;
 use super::{EmbeddingOverrides, FfnWeights, MixerWeights, NemoChonkModel};
 
+#[cfg(target_os = "macos")]
+struct MoeGroupedScratch {
+    w_bufs: Vec<*mut std::ffi::c_void>,
+    w_offs: Vec<u32>,
+    s_bufs: Vec<*mut std::ffi::c_void>,
+    s_offs: Vec<u32>,
+    starts: Vec<u32>,
+    cnts: Vec<u32>,
+}
+
+#[cfg(target_os = "macos")]
+impl MoeGroupedScratch {
+    fn new(cap: usize) -> Self {
+        Self {
+            w_bufs: Vec::with_capacity(cap),
+            w_offs: Vec::with_capacity(cap),
+            s_bufs: Vec::with_capacity(cap),
+            s_offs: Vec::with_capacity(cap),
+            starts: Vec::with_capacity(cap),
+            cnts: Vec::with_capacity(cap),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_pass<'b, I>(
+        &mut self,
+        items: I,
+        is_w1: bool,
+        x_buf: &crate::metal::MtlBuf,
+        out_buf: &crate::metal::MtlBuf,
+        m: usize,
+        k: usize,
+        relu_limit: f32,
+    ) where
+        I: IntoIterator<Item = (&'b crate::weights::ExpertBlob, usize, usize)>,
+    {
+        self.w_bufs.clear();
+        self.w_offs.clear();
+        self.s_bufs.clear();
+        self.s_offs.clear();
+        self.starts.clear();
+        self.cnts.clear();
+        for (blob, start_tok, cnt) in items {
+            if cnt == 0 {
+                continue;
+            }
+            if let Some((wb, wo, sb, so)) = blob.metal_raw_ptrs(is_w1) {
+                self.w_bufs.push(wb);
+                self.w_offs.push(wo);
+                self.s_bufs.push(sb);
+                self.s_offs.push(so);
+                self.starts.push(start_tok as u32);
+                self.cnts.push(cnt as u32);
+            } else {
+                let ok = blob.encode_metal_gemm_batch(
+                    is_w1,
+                    x_buf,
+                    start_tok * k * 4,
+                    out_buf,
+                    start_tok * m * 4,
+                    m as u32,
+                    k as u32,
+                    cnt as u32,
+                    relu_limit,
+                );
+                debug_assert!(ok);
+            }
+        }
+        if !self.w_bufs.is_empty() {
+            crate::metal::mist_mtl_enc_mxfp4_grouped_prefill(
+                self.w_bufs.as_ptr(),
+                self.w_offs.as_ptr(),
+                self.s_bufs.as_ptr(),
+                self.s_offs.as_ptr(),
+                self.starts.as_ptr(),
+                self.cnts.as_ptr(),
+                self.w_bufs.len() as u32,
+                x_buf.raw(),
+                out_buf.raw(),
+                m as u32,
+                k as u32,
+                relu_limit,
+            );
+        }
+    }
+}
+
 impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
     // =========================================================================
     // Metal 3/4 GPU Batched Prefill Engine!
@@ -166,6 +253,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
         let mut tok_wts_m = MtlBuf::alloc_cached(total_routed * 4).context("MTL batch tok_wts")?;
         let mut buckets: Vec<Vec<(usize, usize, f32)>> =
             memory::try_vec(ne, Vec::new(), "Metal prefill MoE buckets")?;
+        let mut grp_scratch = MoeGroupedScratch::new(ne);
 
         let prof_pf = self.prof_prefill;
         let (
@@ -499,6 +587,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         {
                             let mg = &mut state.metal.as_mut().unwrap().gdp[*gdp_idx];
                             unsafe {
+                                mist_mtl_begin_concurrent();
                                 mist_mtl_enc_gdp_conv1d_batch(
                                     gdp_fused_m.raw(),
                                     mg.q_conv.raw(),
@@ -538,13 +627,14 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                     v_off,
                                     0,
                                 );
+                                mist_mtl_end_concurrent();
                                 mg.q_head = 0;
                                 mg.k_head = 0;
                                 mg.v_head = 0;
                                 if t_len >= 64 {
-                                    // 4-way row-split recurrence -> 96 TGs
-                                    // (3 full 32-core waves) + exact-order output RMSNorm.
-                                    mist_mtl_enc_gdp_recurrent_batch_split(
+                                    // Zero-barrier 2-pass recurrence (8 TGs/head, bit-exact with
+                                    // 4-way split) reusing idle `lat_in_m` for [T, 4*H] decay/beta!
+                                    mist_mtl_enc_gdp_recurrent_batch_nobarrier(
                                         mg.ssm.raw(),
                                         gdp_q_conv_m.raw(),
                                         gdp_k_conv_m.raw(),
@@ -552,15 +642,13 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                         gdp_fused_m.raw(),
                                         w.m_neg_exp_a.as_ref().unwrap().raw(),
                                         w.m_dt_bias.as_ref().unwrap().raw(),
-                                        w.m_o_norm.as_ref().unwrap().raw(),
+                                        lat_in_m.raw(),
                                         gdp_out_m.raw(),
-                                        std::ptr::null_mut(),
                                         t_u32,
                                         gdp_fused_rows as u32,
                                         b_off,
                                         dec_off,
                                         gate_off,
-                                        eps,
                                         lower_bnd,
                                     );
                                     mist_mtl_enc_gdp_out_norm_batch(
@@ -655,6 +743,9 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                         let base_pos = md.len;
                         md.ensure_cap_for_write(base_pos + t_len, base_pos)?;
                         unsafe {
+                            if lora.is_none() {
+                                mist_mtl_begin_concurrent();
+                            }
                             mist_mtl_enc_bf16_gemm(
                                 w.wq.mtl().unwrap().raw(),
                                 cur_m.raw(),
@@ -699,6 +790,9 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 id,
                                 0,
                             );
+                            if lora.is_none() {
+                                mist_mtl_end_concurrent();
+                            }
                             let mut done = 0usize;
                             while done < t_len {
                                 let pos = base_pos + done;
@@ -1089,137 +1183,215 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                     } => {
                         let mut pr = pre_routed.take().unwrap();
 
-                        // PHASE A (TRUE GPU + NVMe OVERLAP): Encode FFN wide_read + down_proj + GPU
-                        // moe_gather + shared_expert + ALL cached hit experts right onto the active
-                        // Mixer command buffer, then flush async while background Wave 0 finishes!
+                        // PHASE A (TRUE GPU + NVMe OVERLAP): Overlap independent FFN setup kernels
+                        // (wide_read || down_proj -> moe_gather || shared_w1 -> shared_relu2 || hit W1
+                        // -> shared_w2 || hit W2) on the active Mixer command buffer, then flush async!
                         unsafe {
                             if !batch_open {
                                 mist_mtl_begin_batch();
                             }
-                            mist_mtl_enc_wide_read_batch(
-                                streams_m.raw(),
-                                m_norm.as_ref().unwrap().raw(),
-                                cur_m.raw(),
-                                std::ptr::null_mut(),
-                                conn.read[0],
-                                conn.read[1],
-                                conn.read[2],
-                                eps,
-                                dim_u32,
-                                0,
-                                t_u32,
-                            );
-                            mist_mtl_enc_bf16_gemm(
-                                w.down_proj.mtl().unwrap().raw(),
-                                shortcut_m.raw(),
-                                lat_in_m.raw(),
-                                lat as u32,
-                                dim_u32,
-                                t_u32,
-                            );
-                            encode_lora_block_slot(
-                                lora,
-                                bi,
-                                LoraBlockSlot::MoeDownProj,
-                                shortcut_m.raw(),
-                                0,
-                                lora_h.as_ref(),
-                                lat_in_m.raw(),
-                                0,
-                                t_len,
-                                dim,
-                                lat,
-                                0,
-                            );
-                            mist_mtl_enc_moe_gather(
-                                lat_in_m.raw(),
-                                slot_tok_m.raw(),
-                                x_pack_m.raw(),
-                                lat as u32,
-                                pr.total_slots as u32,
-                            );
-                            mist_mtl_enc_bf16_gemm(
-                                w.shared_w1.mtl().unwrap().raw(),
-                                cur_m.raw(),
-                                sh_h_m.raw(),
-                                eh as u32,
-                                dim as u32,
-                                t_len as u32,
-                            );
-                            encode_lora_block_slot(
-                                lora,
-                                bi,
-                                LoraBlockSlot::MoeSharedW1,
-                                cur_m.raw(),
-                                0,
-                                lora_h.as_ref(),
-                                sh_h_m.raw(),
-                                0,
-                                t_len,
-                                dim,
-                                eh,
-                                0,
-                            );
-                            mist_mtl_enc_clamped_sq_relu(
-                                sh_h_m.raw(),
-                                0,
-                                (t_len * eh) as u32,
-                                clamp,
-                            );
-                            mist_mtl_enc_bf16_gemm(
-                                w.shared_w2.mtl().unwrap().raw(),
-                                sh_h_m.raw(),
-                                sh_out_m.raw(),
-                                dim as u32,
-                                eh as u32,
-                                t_len as u32,
-                            );
-                            encode_lora_block_slot(
-                                lora,
-                                bi,
-                                LoraBlockSlot::MoeSharedW2,
-                                sh_h_m.raw(),
-                                0,
-                                lora_h.as_ref(),
-                                sh_out_m.raw(),
-                                0,
-                                t_len,
-                                eh,
-                                dim,
-                                0,
-                            );
-                            if !pr.hit_blobs.is_empty() {
+                            if lora.is_none() {
                                 mist_mtl_begin_concurrent();
-                                for (blob, start_tok, cnt) in &pr.hit_blobs {
-                                    let ok1 = blob.encode_metal_gemm_batch(
+                                mist_mtl_enc_wide_read_batch(
+                                    streams_m.raw(),
+                                    m_norm.as_ref().unwrap().raw(),
+                                    cur_m.raw(),
+                                    std::ptr::null_mut(),
+                                    conn.read[0],
+                                    conn.read[1],
+                                    conn.read[2],
+                                    eps,
+                                    dim_u32,
+                                    0,
+                                    t_u32,
+                                );
+                                mist_mtl_enc_bf16_gemm(
+                                    w.down_proj.mtl().unwrap().raw(),
+                                    shortcut_m.raw(),
+                                    lat_in_m.raw(),
+                                    lat as u32,
+                                    dim_u32,
+                                    t_u32,
+                                );
+                                mist_mtl_concurrent_barrier();
+                                mist_mtl_enc_moe_gather(
+                                    lat_in_m.raw(),
+                                    slot_tok_m.raw(),
+                                    x_pack_m.raw(),
+                                    lat as u32,
+                                    pr.total_slots as u32,
+                                );
+                                mist_mtl_enc_bf16_gemm(
+                                    w.shared_w1.mtl().unwrap().raw(),
+                                    cur_m.raw(),
+                                    sh_h_m.raw(),
+                                    eh as u32,
+                                    dim as u32,
+                                    t_len as u32,
+                                );
+                                mist_mtl_concurrent_barrier();
+                                mist_mtl_enc_clamped_sq_relu(
+                                    sh_h_m.raw(),
+                                    0,
+                                    (t_len * eh) as u32,
+                                    clamp,
+                                );
+                                if !pr.hit_blobs.is_empty() {
+                                    grp_scratch.encode_pass(
+                                        pr.hit_blobs
+                                            .iter()
+                                            .map(|(b, st, cnt)| (b.as_ref(), *st, *cnt)),
                                         true,
                                         &x_pack_m,
-                                        *start_tok * lat * 4,
                                         &hid_pack_m,
-                                        *start_tok * eh * 4,
-                                        eh as u32,
-                                        lat as u32,
-                                        *cnt as u32,
+                                        eh,
+                                        lat,
                                         clamp,
                                     );
-                                    debug_assert!(ok1);
                                 }
                                 mist_mtl_concurrent_barrier();
-                                for (blob, start_tok, cnt) in &pr.hit_blobs {
-                                    let ok2 = blob.encode_metal_gemm_batch(
+                                mist_mtl_enc_bf16_gemm(
+                                    w.shared_w2.mtl().unwrap().raw(),
+                                    sh_h_m.raw(),
+                                    sh_out_m.raw(),
+                                    dim as u32,
+                                    eh as u32,
+                                    t_len as u32,
+                                );
+                                if !pr.hit_blobs.is_empty() {
+                                    grp_scratch.encode_pass(
+                                        pr.hit_blobs
+                                            .iter()
+                                            .map(|(b, st, cnt)| (b.as_ref(), *st, *cnt)),
                                         false,
                                         &hid_pack_m,
-                                        *start_tok * eh * 4,
                                         &out_pack_m,
-                                        *start_tok * lat * 4,
-                                        lat as u32,
-                                        eh as u32,
-                                        *cnt as u32,
+                                        lat,
+                                        eh,
                                         0.0,
                                     );
-                                    debug_assert!(ok2);
                                 }
                                 mist_mtl_end_concurrent();
+                            } else {
+                                mist_mtl_enc_wide_read_batch(
+                                    streams_m.raw(),
+                                    m_norm.as_ref().unwrap().raw(),
+                                    cur_m.raw(),
+                                    std::ptr::null_mut(),
+                                    conn.read[0],
+                                    conn.read[1],
+                                    conn.read[2],
+                                    eps,
+                                    dim_u32,
+                                    0,
+                                    t_u32,
+                                );
+                                mist_mtl_enc_bf16_gemm(
+                                    w.down_proj.mtl().unwrap().raw(),
+                                    shortcut_m.raw(),
+                                    lat_in_m.raw(),
+                                    lat as u32,
+                                    dim_u32,
+                                    t_u32,
+                                );
+                                encode_lora_block_slot(
+                                    lora,
+                                    bi,
+                                    LoraBlockSlot::MoeDownProj,
+                                    shortcut_m.raw(),
+                                    0,
+                                    lora_h.as_ref(),
+                                    lat_in_m.raw(),
+                                    0,
+                                    t_len,
+                                    dim,
+                                    lat,
+                                    0,
+                                );
+                                mist_mtl_enc_moe_gather(
+                                    lat_in_m.raw(),
+                                    slot_tok_m.raw(),
+                                    x_pack_m.raw(),
+                                    lat as u32,
+                                    pr.total_slots as u32,
+                                );
+                                mist_mtl_enc_bf16_gemm(
+                                    w.shared_w1.mtl().unwrap().raw(),
+                                    cur_m.raw(),
+                                    sh_h_m.raw(),
+                                    eh as u32,
+                                    dim as u32,
+                                    t_len as u32,
+                                );
+                                encode_lora_block_slot(
+                                    lora,
+                                    bi,
+                                    LoraBlockSlot::MoeSharedW1,
+                                    cur_m.raw(),
+                                    0,
+                                    lora_h.as_ref(),
+                                    sh_h_m.raw(),
+                                    0,
+                                    t_len,
+                                    dim,
+                                    eh,
+                                    0,
+                                );
+                                mist_mtl_enc_clamped_sq_relu(
+                                    sh_h_m.raw(),
+                                    0,
+                                    (t_len * eh) as u32,
+                                    clamp,
+                                );
+                                mist_mtl_enc_bf16_gemm(
+                                    w.shared_w2.mtl().unwrap().raw(),
+                                    sh_h_m.raw(),
+                                    sh_out_m.raw(),
+                                    dim as u32,
+                                    eh as u32,
+                                    t_len as u32,
+                                );
+                                encode_lora_block_slot(
+                                    lora,
+                                    bi,
+                                    LoraBlockSlot::MoeSharedW2,
+                                    sh_h_m.raw(),
+                                    0,
+                                    lora_h.as_ref(),
+                                    sh_out_m.raw(),
+                                    0,
+                                    t_len,
+                                    eh,
+                                    dim,
+                                    0,
+                                );
+                                if !pr.hit_blobs.is_empty() {
+                                    mist_mtl_begin_concurrent();
+                                    grp_scratch.encode_pass(
+                                        pr.hit_blobs
+                                            .iter()
+                                            .map(|(b, st, cnt)| (b.as_ref(), *st, *cnt)),
+                                        true,
+                                        &x_pack_m,
+                                        &hid_pack_m,
+                                        eh,
+                                        lat,
+                                        clamp,
+                                    );
+                                    mist_mtl_concurrent_barrier();
+                                    grp_scratch.encode_pass(
+                                        pr.hit_blobs
+                                            .iter()
+                                            .map(|(b, st, cnt)| (b.as_ref(), *st, *cnt)),
+                                        false,
+                                        &hid_pack_m,
+                                        &out_pack_m,
+                                        lat,
+                                        eh,
+                                        0.0,
+                                    );
+                                    mist_mtl_end_concurrent();
+                                }
                             }
                         }
 
@@ -1291,39 +1463,31 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                             mist_mtl_begin_batch();
                                         }
                                         mist_mtl_begin_concurrent();
-                                        for (blob, &(_, start_tok, cnt)) in
-                                            wave_blobs.iter().zip(wave_vec.iter())
-                                        {
-                                            let ok1 = blob.encode_metal_gemm_batch(
-                                                true,
-                                                &x_pack_m,
-                                                start_tok * lat * 4,
-                                                &hid_pack_m,
-                                                start_tok * eh * 4,
-                                                eh as u32,
-                                                lat as u32,
-                                                cnt as u32,
-                                                clamp,
-                                            );
-                                            debug_assert!(ok1);
-                                        }
+                                        grp_scratch.encode_pass(
+                                            wave_blobs
+                                                .iter()
+                                                .zip(wave_vec.iter())
+                                                .map(|(b, &(_, st, cnt))| (b.as_ref(), st, cnt)),
+                                            true,
+                                            &x_pack_m,
+                                            &hid_pack_m,
+                                            eh,
+                                            lat,
+                                            clamp,
+                                        );
                                         mist_mtl_concurrent_barrier();
-                                        for (blob, &(_, start_tok, cnt)) in
-                                            wave_blobs.iter().zip(wave_vec.iter())
-                                        {
-                                            let ok2 = blob.encode_metal_gemm_batch(
-                                                false,
-                                                &hid_pack_m,
-                                                start_tok * eh * 4,
-                                                &out_pack_m,
-                                                start_tok * lat * 4,
-                                                lat as u32,
-                                                eh as u32,
-                                                cnt as u32,
-                                                0.0,
-                                            );
-                                            debug_assert!(ok2);
-                                        }
+                                        grp_scratch.encode_pass(
+                                            wave_blobs
+                                                .iter()
+                                                .zip(wave_vec.iter())
+                                                .map(|(b, &(_, st, cnt))| (b.as_ref(), st, cnt)),
+                                            false,
+                                            &hid_pack_m,
+                                            &out_pack_m,
+                                            lat,
+                                            eh,
+                                            0.0,
+                                        );
                                         mist_mtl_end_concurrent();
                                         if wi + 2 == n_waves {
                                             if let (Some(nw), Some(ref lc), Some(ref lr)) =
@@ -1465,35 +1629,29 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
                                 }
                                 unsafe {
                                     mist_mtl_begin_concurrent();
-                                    for (blob, start_tok, cnt) in &miss_blobs {
-                                        let ok1 = blob.encode_metal_gemm_batch(
-                                            true,
-                                            &x_pack_m,
-                                            *start_tok * lat * 4,
-                                            &hid_pack_m,
-                                            *start_tok * eh * 4,
-                                            eh as u32,
-                                            lat as u32,
-                                            *cnt as u32,
-                                            clamp,
-                                        );
-                                        debug_assert!(ok1);
-                                    }
+                                    grp_scratch.encode_pass(
+                                        miss_blobs
+                                            .iter()
+                                            .map(|(b, st, cnt)| (b.as_ref(), *st, *cnt)),
+                                        true,
+                                        &x_pack_m,
+                                        &hid_pack_m,
+                                        eh,
+                                        lat,
+                                        clamp,
+                                    );
                                     mist_mtl_concurrent_barrier();
-                                    for (blob, start_tok, cnt) in &miss_blobs {
-                                        let ok2 = blob.encode_metal_gemm_batch(
-                                            false,
-                                            &hid_pack_m,
-                                            *start_tok * eh * 4,
-                                            &out_pack_m,
-                                            *start_tok * lat * 4,
-                                            lat as u32,
-                                            eh as u32,
-                                            *cnt as u32,
-                                            0.0,
-                                        );
-                                        debug_assert!(ok2);
-                                    }
+                                    grp_scratch.encode_pass(
+                                        miss_blobs
+                                            .iter()
+                                            .map(|(b, st, cnt)| (b.as_ref(), *st, *cnt)),
+                                        false,
+                                        &hid_pack_m,
+                                        &out_pack_m,
+                                        lat,
+                                        eh,
+                                        0.0,
+                                    );
                                     mist_mtl_end_concurrent();
                                     mist_mtl_commit_and_wait();
                                 }

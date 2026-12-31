@@ -62,10 +62,10 @@ Other entry points:
 ## Capabilities in depth
 
 - **Lossless, zero-conversion execution.** Loads official `params.json`, `tekken.json`, and BF16 + MXFP4 `safetensors` directly, using strict IEEE-754 GPU math (`MTLMathModeSafe` and `MTLMathFloatingPointFunctionsPrecise` on macOS 15+, `fastMathEnabled = NO` on macOS 13–14), lossless F32 Metal KV caches, deterministic zero-atomic GPU radix Top-K, and bit-exact parity across single-session decode, MTP-3 verification, and continuous multi-session batching. One caveat: prefill uses F32 hardware `simdgroup_float8x8` MMA / Apple AMX, which can differ by a few ULPs from serial dot-product reduction order because of floating-point associativity.
-- **Metal 3 GPU stack (experimental Metal 4 + M5 NAX).** `MTLResidencySet`; compile-time `MTLFunctionConstantValues` head specialization (`FC_GDP_HEADS`, `FC_DSA_Q_HEADS`, `FC_DSA_IDX_HEADS`, with zero runtime overhead across Nano-95B `24/16/4` and Flash-422B `40/32/8`); Steel-style `64×64` BF16 and `32×64` MXFP4 GEMM tiling (with `mpp::tensor_ops::matmul2d` Neural Accelerator `NAX` prefill kernels on Apple M5 / Apple10, lossless F32 accumulation, and in-register `FC_HAS_RELU` fusion); single-launch pointer-table indirect MoE gather; on-GPU Metal Gated DeltaProduct (GDP) prefill; fully on-GPU MoE gather and deterministic $O(K)$ gather-accumulate; register-shared multi-token Lightning Indexer; single-dispatch batched GPU exact radix Top-K; Split-Tiered Super-Slab PagedAttention KV (`256`-token pages) with Split-K batched FlashDecoding for MTP verify; fused FlashSampling LM-head; and experimental `MTL4` dispatch on Apple M5 / macOS 26+.
+- **Metal 3 GPU stack (experimental Metal 4 + M5 NAX).** `MTLResidencySet`; compile-time `MTLFunctionConstantValues` head specialization (`FC_GDP_HEADS`, `FC_DSA_Q_HEADS`, `FC_DSA_IDX_HEADS`, with zero runtime overhead across Nano-95B `24/16/4` and Flash-422B `40/32/8`); `64×64×16` (`8 KiB`, 4× occupancy) BF16 GEMM and 4-tier adaptive single-launch grouped MXFP4 prefill GEMMs (`64`/`32`/`16`/`8`-row tiles with branchless E2M1 bit-decode, plus Apple M5 / Apple10 `mpp::tensor_ops::matmul2d` Neural Accelerator `NAX` prefill kernels with lossless F32 accumulation and in-register `FC_HAS_RELU` fusion); 4-lane/block branchless MXFP4 decode/verify gather GEMVs; 128-thread parallel SIMD MoE router Top-K; full Mixer ‖ Shortcut-MoE concurrent overlap; Metal 3 UMA atomic sentinel spin-wait (`MIST_NO_SPIN=1` opt-out); zero-barrier 2-pass on-GPU Metal Gated DeltaProduct (GDP) prefill with concurrent `Q ‖ K ‖ V` Conv1D; strict-F32 `simdgroup_float8x8` Flash-MQA prefill attention; fully on-GPU MoE gather and deterministic $O(K)$ gather-accumulate; register-shared multi-token Lightning Indexer; single-dispatch batched GPU exact radix Top-K; Split-Tiered Super-Slab PagedAttention KV (`256`-token pages) with Split-K batched FlashDecoding for MTP verify; fused FlashSampling LM-head; and experimental `MTL4` dispatch on Apple M5 / macOS 26+.
 - **Automatic RAM and NVMe MoE streaming.** Live 16 KiB compressor-aware auto-headroom calibrated to `MTLDevice.recommendedMaxWorkingSetSize`; regime-driven expert I/O (a 1-blob APFS-aligned expert cache at `~/.cache/mist/experts_<fp>.blob` for experts under 8 MiB like Nano-95B, or direct 4-pread-shards for 8 MiB+ experts like Flash-422B so it doesn't duplicate 200+ GiB on disk); exact shortcut routing before the mixer; adaptive Wave-256 mixer/NVMe overlap; lossless speculative next-layer router lookahead prefetching (`MIST_NO_LOOKAHEAD=1` disables it); fair per-layer hot-expert retention; zero-allocation UMA slab recycling; `F_NOCACHE` pread; and a live macOS memory-pressure watchdog.
 - **1M context window (`NoPE`).** All $O(1)$-state GDP layers (`30.2 MiB` on Nano-95B, `62.9 MiB` on Flash-422B) and compact Lightning Indexer keys (`idx_k`, F32) stay in unified memory, while cold DSA `K+V` pages are tiered to APFS NVMe (`MIST_KV_RAM_BUDGET` controls the RAM cap).
-- **Native MTP-3 speculative decoding.** Supports both shortcut-MoE MTP-3 (Nano-95B) and post-attention MTP-3 (Flash-422B), with an `FR-Spec` Top-32K draft head and per-step confidence-gated `Bayes-SVIP` (`L-Exact` for deterministic greedy and `L-Dist` for exact residual rejection sampling). An optional bounded MTP expert LRU is available via `MIST_MTP_EXPERT_BUDGET`. Deep-NVMe streaming is disabled automatically when expert residency is below 15%, since RAM is better spent on the main expert cache (`MIST_FORCE_MTP=1` overrides).
+- **Native MTP-3 + SAM speculative decoding.** Supports both shortcut-MoE MTP-3 (Nano-95B) and post-attention MTP-3 (Flash-422B), with an `FR-Spec` Top-32K draft head, per-step confidence-gated `Bayes-SVIP` (`L-Exact` for deterministic greedy and `L-Dist` for exact residual rejection sampling), and a bounded-window (`8,192`-token) output-neutral `SAM` exact suffix drafter (`MIST_NO_SAM=1` opt-out) ahead of MTP-3 on greedy decoding. An optional bounded MTP expert LRU is available via `MIST_MTP_EXPERT_BUDGET`. Deep-NVMe streaming is disabled automatically when expert residency is below 15%, since RAM is better spent on the main expert cache (`MIST_FORCE_MTP=1` overrides).
 - **BLAKE3 paged radix prefix cache (`HiState v3`).** Automatic model-fingerprinted exact and branching partial-prefix reuse across turns and HTTP requests, with bit-exact `SplitZip` F32 KV compression, optional **`XChaCha20-Poly1305` AEAD SSD encryption** (`--prefix-cache-encrypt` / `--prefix-cache-key` supporting ephemeral OS-CSPRNG keys with automatic shutdown cleanup, macOS Keychain, `file:<PATH>`, `env:<VAR>`, `hex:<64-HEX>`, and hardened passphrases, key-isolated filenames, `0600` permissions, and AAD file-swap protection), RAM-first `write-back` / `selective` SSD write policies, a rolling 24-hour SSD write budget (`--max-cache-disk-writes`), free-space-aware LRU disk quota (`--max-cache-disk`), 14-day TTL expiry, and live SSD write telemetry in `/health` and `--stats`.
 - **Multimodal vision and structured I/O.** The Pixtral ViT vision tower (`3.11 GiB`) loads on demand and is freed right after image encoding, so it doesn't take RAM from MoE experts. Also supports native tool calling (`tools`/`tool_calls`), `reasoning_content` and `reasoning_effort`, token-level constrained decoding via pure-Rust `llguidance` (layered on top of `[MODEL_SETTINGS]` for `response_format`/`text.format`/`output_config.format` JSON Schema and Mistral 5 native `[TOOL_CALLS]`/`[ARGS]` schemas with bit-exact MTP-3 speculative rollback and zero overhead when inactive or during prose in `tool_choice: auto`), and Fill-In-The-Middle (FIM).
 - **Runtime LoRA / multi-LoRA adapters (zero base-weight duplication).** Load PEFT/Mistral `safetensors` (`adapter_config.json` + `*.safetensors`, including `use_rslora`, `alpha_pattern`, `fan_in_fan_out`, and F32/BF16/F16) or GGUF LoRA (`*.gguf`) adapters on top of shared immutable 60–240 GiB base weights via `--lora [NAME=]PATH[@SCALE]` or hot-load/unload over HTTP (`/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, `/v1/loras`). Supports all BF16 trunk projections (GDP, DSA, Dense FFN, MoE gate/latent/shared), embeddings, and LM head, with single-launch heterogeneous multi-LoRA continuous batching (`B >= 2`) bit-exact to single-session decode and adapter-scoped `HiState v3` prefix caching.
@@ -423,14 +423,14 @@ On 64 GiB Macs, MTP-3 is disabled automatically to maximize expert cache (overri
 
 ## Performance & Community Benchmarks
 
-All owner-measured M1 Max figures below were recorded with the production `mist 0.2.0` release binary (`5.3 MiB`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP enabled). These remain the reference M1 Max figures for v0.5.0.
+All owner-measured M1 Max `0 → 32K` sweep figures below were recorded with `mist bench` (`v0.5.0` on `main`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, strict IEEE-754 F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP + SAM enabled).
 
-See **[BENCHMARKS.md](BENCHMARKS.md)** for the full community hardware ledger and hardware gaps wanted. First external high-RAM result (Nano-95B, official unmodified weights, 100% experts in RAM, all-RAM F32 KV, `0 → 32K`, `pp=1024`, `tg=64`, `reps=3`):
+See **[BENCHMARKS.md](BENCHMARKS.md)** for the full community hardware ledger and hardware gaps wanted (`0 → 32K`, `pp=1024`, `tg=64`, `warmup=512`, `reps=3`, official unmodified Nano-95B):
 
 | Machine / SoC | Backend | Prefill (med / max) | Decode (med / max) | Provenance & Credit |
 | :--- | :--- | :---: | :---: | :--- |
-| **Apple M5 Max** (128 GiB, `Mac17,7`) | `metal4` (experimental) | **694.5** / 746.8 tok/s | **60.9** / 63.4 tok/s | `community-submitted` · [@hokreb](https://github.com/hokreb) ([#2](https://github.com/haseebeqx/mist/issues/2)) |
-| **Apple M1 Max** (64 GiB, `MacBookPro18,2`) | `metal3` | 325.7–354.2 tok/s | **24.8–26.3 tok/s** | `owner-measured` · [@haseebeqx](https://github.com/haseebeqx) |
+| **Apple M5 Max** (128 GiB, `Mac17,7`) | `metal4` (experimental, `v0.4.2`) | **694.5** / 746.8 tok/s | **60.9** / 63.4 tok/s | `community-submitted` · [@hokreb](https://github.com/hokreb) ([#2](https://github.com/haseebeqx/mist/issues/2)) |
+| **Apple M1 Max** (64 GiB, `MacBookPro18,2`) | `metal3` (`v0.5.0`, `main`) | **373.5** / 396.7 tok/s | **34.2** / 38.1 tok/s | `owner-measured` · [@haseebeqx](https://github.com/haseebeqx) |
 
 ### Like-for-like comparisons & weight classes
 
@@ -438,11 +438,11 @@ Raw decode speed is only meaningful when the weights match. `mist` runs the **of
 
 | Engine / setup (M1 Max 64 GB, Nano-95B) | Weights | Decode | Output fidelity |
 | :--- | :--- | :---: | :--- |
-| **mist** | **BF16 dense + MXFP4 experts, unmodified** | **24.8–26.3 tok/s** | **Bit-exact deterministic incl. MTP-3** |
+| **mist (`v0.5.0`, `main`)** | **BF16 dense + MXFP4 experts, unmodified** | **29.7–38.1 tok/s** *(med 34.2)* | **Bit-exact deterministic incl. MTP-3 & SAM** |
 | oMLX 0.8.9 | MLX `oQ4e` — 4.667 bpw mixed quant | 33.5–34.2 tok/s | ~89.0% multilingual / 99.8% code next-token match; MTP on/off changed greedy outputs on 2/4 prompts |
 | llama.cpp | GGUF Q8_0 dense + MXFP4 experts | ~23.5 tok/s | Quantized dense trunk |
 
-The 30–35% gap vs `oQ4e` is mostly the price of quantization, not engine efficiency: on an M5 Max, stock BF16 safetensors under MLX ran 49.3 tok/s vs 81.4 tok/s for a 4-bit-trunk build (~1.65×). No same-machine, same-precision comparison of `mist` has been published yet. Full-precision reference points on newer hardware: mlx-asm-nano 105.4 tok/s on M5 Max 128 GB (BF16 dense); nemochonk-metal 149.7 tok/s on M5 Ultra 512 GB (bit-exact official Nano). For Flash-422B, `mist` gets 2.3–3.3 tok/s on 64 GB via NVMe streaming, vs 28–30 tok/s for a 93.4 GiB compact (dead-channel-stripped) build on 128 GB M5 Max and 53–74 tok/s for custom ~167–226 GiB quantized builds on 256 GB M5 Ultra.
+With the strict-F32 Metal 3 decode stack (4-lane/block branchless MXFP4 GEMV, parallel SIMD router Top-K, full Mixer ‖ Shortcut-MoE overlap, UMA sentinel spin-wait, and output-neutral SAM + MTP-3), `mist` now matches quantized `oMLX oQ4e` (`33.5–34.2 tok/s`) on the same 64 GiB M1 Max while keeping the official BF16 dense trunk and bit-exact determinism intact. Full-precision reference points on newer hardware: mlx-asm-nano 105.4 tok/s on M5 Max 128 GB (BF16 dense); nemochonk-metal 149.7 tok/s on M5 Ultra 512 GB (bit-exact official Nano). For Flash-422B, `mist` gets 2.3–3.3 tok/s on 64 GB via NVMe streaming, vs 28–30 tok/s for a 93.4 GiB compact (dead-channel-stripped) build on 128 GB M5 Max and 53–74 tok/s for custom ~167–226 GiB quantized builds on 256 GB M5 Ultra.
 
 Have a Mac with the checkpoint? Run `mist bench --format markdown --reps 3` and share the output via the [benchmark issue template](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md).
 
@@ -454,10 +454,27 @@ Have a Mac with the checkpoint? Run `mist bench --format markdown --reps 3` and 
 | **SoC** | Apple M1 Max — 10-core CPU (8P + 2E), 32-core GPU |
 | **Memory** | 64 GiB Unified Memory (~400 GB/s peak DRAM bandwidth) |
 | **Storage** | Internal Apple APFS NVMe SSD |
-| **OS / Metal** | macOS 27.3 · Direct Metal 3 engine (`fastMathEnabled = NO`) |
+| **OS / Metal** | macOS 27.3 (`26C62`) · Direct Metal 3 (`MTLMathModeSafe` + `Precise`) |
 | **Startup & Placement** | **`0.66 s`** load · `8.07 GiB` trunk · `36.88 GiB` MoE experts (**`11,847 / 14,336` = `82.6%` in RAM**) · `17.2 GiB` auto-headroom · **`1,048,576` max context** |
 
-### Short-Context Throughput & Backends
+### Context-Length Scaling (`0 → 32K`, `mist bench --reps 3`)
+
+Of the 40 layers, 32 are $O(1)$-state Gated DeltaProduct linear mixers (`30.2 MiB` total at any context length) and only 8 use DeepSeek Sparse Attention (`topk = 2,048`) with strict-F32 Flash-MQA prefill, Split-K batched FlashDecoding, and a register-shared Lightning Indexer. Measured with `mist bench --format markdown --reps 3` (`pp=1024`, `tg=64`, `temp=0.0`, `warmup=512`, `digest=3166074dbf09f184`):
+
+| Context | Instant Prefill | Instant Decode | ms/tok | MTP Acc | PF Hit | DC Hit | SSD (PF / DC) | State | Footprint |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0` | **384.3 tok/s** | **38.1 tok/s** | 26.2 | 67.3% | 93.0% | 100.0% | 2.52 / 0.01 GiB | 80 MiB | 46.1 GiB |
+| `2K` | **396.7 tok/s** | **32.8 tok/s** | 30.5 | 56.4% | 89.1% | 100.0% | 3.82 / 0.01 GiB | 125 MiB | 45.7 GiB |
+| `4K` | **362.8 tok/s** | **33.6 tok/s** | 29.7 | 61.4% | 67.2% | 100.0% | 11.43 / 0.00 GiB | 215 MiB | 45.5 GiB |
+| `8K` | **305.1 tok/s** | **34.8 tok/s** | 28.7 | 67.3% | 59.4% | 100.0% | 13.88 / 0.00 GiB | 395 MiB | 44.5 GiB |
+| `16K` | **348.5 tok/s** | **29.7 tok/s** | 33.7 | 55.9% | 93.9% | 100.0% | 2.02 / 0.00 GiB | 755 MiB | 44.5 GiB |
+| `32K` | **388.2 tok/s** | **35.1 tok/s** | 28.5 | 66.7% | 95.0% | 100.0% | 1.59 / 0.01 GiB | 1.09 GiB | 44.6 GiB |
+
+*Summary: Prefill min/med/max **305.1 / 373.5 / 396.7 tok/s** (up to **461.6 tok/s** during `16K → 32K` chunk fill, and **390.1 / 419.2 tok/s** on standalone cold / warm `pp=4096` probes) · Decode min/med/max **29.7 / 34.2 / 38.1 tok/s** · 100.0% decode expert RAM hit across every frontier.*
+
+### Workload Breakdown & Feature Reference (`v0.2.0` M1 Max Baseline)
+
+Additional workload-specific reference numbers from the original `v0.2.0` M1 Max 64 GiB suite (vision tower, needle recall, and `HiState v3` prefix-cache speedup):
 
 | Workload | Backend / Sampling | Prompt → Output | TTFT | Decode Speed | MTP-3 Accept | Expert RAM Hit |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -466,17 +483,6 @@ Have a Mac with the checkpoint? Run `mist bench --format markdown --reps 3` and 
 | **Cold Coding (First Request)** | Metal 3 · `temp=0.0` (cold expert cache) | 29–35 → 256 tok | 2.21–2.41 s | **22.6–25.0 tok/s** | 62–87% | 95.1–95.3% |
 | **Warm Technical Prose** | Metal 3 · `temp=0.0` (`L-Exact`) | 36 → 256 tok | **0.57 s** | **23.8 tok/s** | 54% | 99.6% |
 | **Multimodal Vision (`384×384` PNG)** | Metal 3 · Pixtral ViT (`196` img tok, freed post-encode) | 224 → 96 tok | 3.37 s *(+0.46 s tower load, 1.76 s ViT)* | **22.1 tok/s** | 69% | 83.2% |
-
-### Context-Length Scaling & KV Precision
-
-Of the 40 layers, 32 are $O(1)$-state Gated DeltaProduct linear mixers (`30.2 MiB` total at any context length) and only 8 use DeepSeek Sparse Attention (`topk = 2,048`) with Split-K batched FlashDecoding and a register-shared Lightning Indexer. Decode throughput therefore stays nearly flat across long contexts, while still keeping 100% exact retrieval and cold prefill above 325–354 tok/s:
-
-| Prompt Length | KV Mode | Prefill Speed | TTFT | Decode Speed | MTP-3 Accept | Expert RAM Hit | Needle Recall |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **35 tok** *(warm server)* | F32 (`L-Exact`) | 75.7 tok/s | 0.51 s | **25.4 tok/s** | 62% | 99.9% | — |
-| **3,539 tok** (~3.5K, cold code) | F32 (`L-Exact`) | **325.7 tok/s** | **10.9 s** | **23.5 tok/s** | 56% | 87.2% | Exact |
-| **13,740 tok** (~14K, cold code) | F32 (`L-Exact`) | **354.2 tok/s** | **38.8 s** | **22.6–23.1 tok/s** | 52–56% | 80.3–85.9% | Exact |
-| **29,566 tok** (~30K) | F32 (`L-Exact`) | **342.6 tok/s** | 86.3 s | **23.4 tok/s** | 79% | 87.1% | Exact |
 
 ### `HiState v3` Radix Prefix Cache Impact
 
@@ -559,6 +565,8 @@ On a 64 GiB M1 Max, `mist` runs the full unmodified `240.5 GiB` 422B-A24B checkp
 | `MIST_MTP_EXPERT_BUDGET` | Unset (all 512) | Cap resident MTP routed experts with an LRU budget (e.g. `1G`, `2G`), useful when forcing MTP-3 on 64 GiB Flash-422B |
 | `MIST_FORCE_BLOB` | Unset | Force building the 1-blob APFS expert cache even for `>= 8 MiB` experts (such as Flash-422B) |
 | `MIST_NO_LOOKAHEAD` | Unset | Disable speculative next-layer router lookahead prefetching during prefill (`100%` lossless cache warming) |
+| `MIST_NO_SPIN` | Unset | Set to `1` to disable the Metal 3 UMA atomic sentinel spin-wait and fall back to `[cb waitUntilCompleted]` |
+| `MIST_NO_SAM` | Unset | Set to `1` to disable the output-neutral `SAM` exact suffix drafter ahead of MTP-3 on greedy decoding |
 | `MIST_NO_METAL4` | Unset | Set to `1` on Apple M5 / macOS 26+ to bypass experimental Metal 4 (`MTL4`) and run Direct Metal 3 (useful for A/B benchmarking) |
 | `MIST_NO_NAX` | Unset | Set to `1` on Apple M5 / Apple10 to disable Metal 4 `mpp::tensor_ops` NAX prefill kernels while keeping `MTL4` active (useful for A/B benchmarking) |
 | `MIST_MEM_LOG` | Unset | Print detailed memory reservation & pressure watchdog logs to stderr when set |

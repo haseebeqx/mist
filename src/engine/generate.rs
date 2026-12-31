@@ -736,6 +736,77 @@ pub(super) struct DecodeCoreOutcome {
     pub mtp_accepted: u64,
 }
 
+/// Bounded-memory exact suffix / N-gram drafter (`SAM`, `min_match >= 3`).
+///
+/// Proposes up to `MAX_MTP_DEPTH` continuation tokens at ~0 ms CPU cost when the trailing
+/// 3..=12 token suffix has an exact prior match in the recent prompt+output window, falling
+/// back seamlessly to GPU MTP-3 on misses. Strictly output-neutral (`L-Exact`): only invoked
+/// on greedy decoding and always verified by the exact target model (`verify_draft_batch`).
+pub(super) struct SamDrafter {
+    enabled: bool,
+    hist: Vec<u32>,
+}
+
+impl SamDrafter {
+    const MAX_WINDOW: usize = 8192;
+    const MIN_MATCH: usize = 3;
+    const MAX_MATCH: usize = 12;
+
+    pub(super) fn new(prompt_ids: &[u32]) -> Self {
+        let enabled = std::env::var("MIST_NO_SAM")
+            .map(|v| v != "1")
+            .unwrap_or(true);
+        let mut hist = Vec::new();
+        if enabled {
+            let start = prompt_ids.len().saturating_sub(Self::MAX_WINDOW);
+            let slice = &prompt_ids[start..];
+            hist.reserve(slice.len().min(Self::MAX_WINDOW));
+            hist.extend_from_slice(slice);
+        }
+        Self { enabled, hist }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, token: u32) {
+        if !self.enabled {
+            return;
+        }
+        if self.hist.len() >= Self::MAX_WINDOW {
+            let drop_n = Self::MAX_WINDOW / 4;
+            self.hist.drain(..drop_n);
+        }
+        self.hist.push(token);
+    }
+
+    /// Find the most recent exact match of the longest trailing suffix (`3..=12` tokens) and
+    /// return up to `max_k` continuation tokens.
+    pub(super) fn draft(&self, max_k: usize) -> Vec<u32> {
+        if !self.enabled || max_k == 0 {
+            return Vec::new();
+        }
+        let n = self.hist.len();
+        if n < Self::MIN_MATCH + 1 {
+            return Vec::new();
+        }
+        let max_len = Self::MAX_MATCH.min(n - 1);
+        for mlen in (Self::MIN_MATCH..=max_len).rev() {
+            let needle = &self.hist[n - mlen..n];
+            let mut pos = n - mlen;
+            while pos > 0 {
+                pos -= 1;
+                if &self.hist[pos..pos + mlen] == needle {
+                    let cont = pos + mlen;
+                    let avail = (n - cont).min(max_k);
+                    if avail > 0 {
+                        return self.hist[cont..cont + avail].to_vec();
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
 /// Core decode loop shared by production generation (`ignore_eos = false`) and `mist bench`
 /// (`ignore_eos = true`) so benchmarks execute the exact same Metal + MTP-3 path.
 #[allow(clippy::too_many_arguments)]
@@ -744,6 +815,7 @@ pub(super) fn run_decode_core<'a, E: ExpertStore, FEmit, FCancel>(
     lora: Option<&LoraAdapter>,
     state: &mut ModelState,
     sampler: &mut Sampler,
+    prompt_ids: &[u32],
     mut next_token: u32,
     mut next_logprob: Option<RawTokenLogprob>,
     max_tokens: usize,
@@ -763,6 +835,7 @@ where
     let mut mtp_steps = 0u64;
     let mut mtp_drafted = 0u64;
     let mut mtp_accepted = 0u64;
+    let mut sam = SamDrafter::new(prompt_ids);
 
     let mut ema_verify_ms = [52.0f32, 74.0f32, 96.0f32, 118.0f32];
     let mut ema_draft_ms = 3.2f32;
@@ -813,6 +886,7 @@ where
             break;
         }
         sampler.record_generated_token(next_token);
+        sam.push(next_token);
 
         let mut mtp_kv_already_synced = false;
         if sampler.mtp_allowed() {
@@ -846,17 +920,45 @@ where
                         &state.scratch.last_hidden_pre_norm,
                         "MTP draft hidden snapshot",
                     )?;
-                    let (proposals, drafts_run) = mtp.draft_chain(
-                        &model.params,
-                        &h_init,
-                        next_token,
-                        req_depth,
-                        Some(&gate),
-                        &model.tok_embeddings,
-                        &model.output,
-                        state,
-                        sampler,
-                    )?;
+                    let mut used_sam = false;
+                    let (proposals, drafts_run) = if sampler.can_use_fast_greedy_argmax() {
+                        let sam_toks = sam.draft(req_depth);
+                        if !sam_toks.is_empty() {
+                            used_sam = true;
+                            let mut props = memory::try_vec_with_capacity(
+                                sam_toks.len(),
+                                "SAM draft proposals",
+                            )?;
+                            for t in sam_toks {
+                                props.push(crate::sampler::DraftProposal::greedy(t));
+                            }
+                            (props, 0usize)
+                        } else {
+                            mtp.draft_chain(
+                                &model.params,
+                                &h_init,
+                                next_token,
+                                req_depth,
+                                Some(&gate),
+                                &model.tok_embeddings,
+                                &model.output,
+                                state,
+                                sampler,
+                            )?
+                        }
+                    } else {
+                        mtp.draft_chain(
+                            &model.params,
+                            &h_init,
+                            next_token,
+                            req_depth,
+                            Some(&gate),
+                            &model.tok_embeddings,
+                            &model.output,
+                            state,
+                            sampler,
+                        )?
+                    };
                     if drafts_run > 0 {
                         let ms_per_d = t_dr.elapsed().as_secs_f32() * 1000.0 / drafts_run as f32;
                         ema_draft_ms = 0.85 * ema_draft_ms + 0.15 * ms_per_d;
@@ -977,15 +1079,43 @@ where
                         let step_rb = t_rb.elapsed();
 
                         let t_kv = Instant::now();
-                        state.truncate_mtp_dsa(base_mtp_len + 1);
-                        if accepted > 0 {
+                        if used_sam {
+                            state.truncate_mtp_dsa(base_mtp_len);
+                            let mut sync_h = memory::try_vec_with_capacity(
+                                accepted + 1,
+                                "SAM MTP KV sync hidden",
+                            )?;
+                            let mut sync_t = memory::try_vec_with_capacity(
+                                accepted + 1,
+                                "SAM MTP KV sync tokens",
+                            )?;
+                            sync_h.push(h_init);
+                            sync_t.push(next_token);
+                            for j in 0..accepted {
+                                sync_h.push(memory::try_clone_slice(
+                                    &verify_h[j],
+                                    "SAM MTP KV sync step hidden",
+                                )?);
+                                sync_t.push(drafts[j]);
+                            }
                             mtp.prefill_batch_kv(
                                 &model.params,
-                                &verify_h[..accepted],
-                                &drafts[..accepted],
+                                &sync_h,
+                                &sync_t,
                                 &model.tok_embeddings,
                                 state,
                             )?;
+                        } else {
+                            state.truncate_mtp_dsa(base_mtp_len + 1);
+                            if accepted > 0 {
+                                mtp.prefill_batch_kv(
+                                    &model.params,
+                                    &verify_h[..accepted],
+                                    &drafts[..accepted],
+                                    &model.tok_embeddings,
+                                    state,
+                                )?;
+                            }
                         }
                         let step_kv = t_kv.elapsed();
 
@@ -1014,12 +1144,14 @@ where
                             }
                         }
 
-                        let tested = (accepted + 1).min(draft_k).min(3);
-                        for d in 0..tested {
-                            let obs = if d < accepted { 1.0 } else { 0.0 };
-                            ema_pred_conf[d] =
-                                0.88 * ema_pred_conf[d] + 0.12 * proposals[d].confidence;
-                            ema_obs_acc[d] = 0.88 * ema_obs_acc[d] + 0.12 * obs;
+                        if !used_sam {
+                            let tested = (accepted + 1).min(draft_k).min(3);
+                            for d in 0..tested {
+                                let obs = if d < accepted { 1.0 } else { 0.0 };
+                                ema_pred_conf[d] =
+                                    0.88 * ema_pred_conf[d] + 0.12 * proposals[d].confidence;
+                                ema_obs_acc[d] = 0.88 * ema_obs_acc[d] + 0.12 * obs;
+                            }
                         }
 
                         let mut stop_now = false;
@@ -1030,6 +1162,7 @@ where
                                 break;
                             }
                             generated += 1;
+                            sam.push(acc_tok);
                             let lp = draft_logprobs.get_mut(i).and_then(Option::take);
                             let (ok, stop_hit) = on_token(acc_tok, lp);
                             if !ok {
@@ -1136,6 +1269,7 @@ fn run_decode<'a, E: ExpertStore>(
         lora,
         state,
         sampler,
+        prompt_ids,
         next_token,
         next_logprob,
         sampling.max_tokens,
@@ -1317,4 +1451,23 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
         .saturating_sub(kv_spill_writes_start);
     stats.ssd_write_bytes = prefix_delta.saturating_add(spill_delta);
     Ok(stats)
+}
+
+#[cfg(test)]
+mod sam_tests {
+    use super::SamDrafter;
+
+    #[test]
+    fn sam_drafter_requires_min_match_3_and_picks_most_recent() {
+        let mut sam = SamDrafter {
+            enabled: true,
+            hist: vec![10, 20, 30, 40, 50, 99, 10, 20, 30, 60, 70, 80, 10, 20],
+        };
+        // Only a 2-token suffix match [10, 20] -> must return empty (min_match = 3)!
+        assert!(sam.draft(3).is_empty());
+        // Push 30 -> trailing [10, 20, 30] matches most recent occurrence -> [60, 70, 80]!
+        sam.push(30);
+        assert_eq!(sam.draft(3), vec![60, 70, 80]);
+        assert_eq!(sam.draft(2), vec![60, 70]);
+    }
 }

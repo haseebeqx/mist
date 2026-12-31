@@ -164,6 +164,7 @@ struct MtpAdaptiveState {
     depth_obs: [u32; 4],
     steps_since_k1: usize,
     verify_h: Vec<Vec<f32>>,
+    sam: super::generate::SamDrafter,
     /// True only while this session's `mtp_dsa` KV cache is strictly synchronized with `state.pos`.
     synced: bool,
     steps: u64,
@@ -172,7 +173,7 @@ struct MtpAdaptiveState {
 }
 
 impl MtpAdaptiveState {
-    fn new(synced: bool) -> Self {
+    fn new(synced: bool, prompt_ids: &[u32]) -> Self {
         Self {
             ema_verify_ms: [52.0, 74.0, 96.0, 118.0],
             ema_draft_ms: 3.2,
@@ -182,6 +183,7 @@ impl MtpAdaptiveState {
             depth_obs: [0; 4],
             steps_since_k1: 0,
             verify_h: Vec::with_capacity(4),
+            sam: super::generate::SamDrafter::new(prompt_ids),
             synced,
             steps: 0,
             drafted: 0,
@@ -809,12 +811,13 @@ impl ConcurrentScheduler {
             }
         });
 
+        let mtp_state = MtpAdaptiveState::new(want_mtp, &formatted.token_ids);
         Ok(Some((
             req,
             tx,
             fpk,
             sampler,
-            MtpAdaptiveState::new(want_mtp),
+            mtp_state,
             SessionPhase::Prefilling(Box::new(PrefillProgress {
                 formatted,
                 img_table,
@@ -1199,6 +1202,7 @@ impl ConcurrentScheduler {
             return Ok(Some(FinishReason::Cancelled));
         }
         sess.sampler.record_generated_token(dec.next_token);
+        sess.mtp.sam.push(dec.next_token);
 
         let mut mtp_kv_already_synced = false;
         if sess.mtp.synced && sess.sampler.mtp_allowed() {
@@ -1236,17 +1240,45 @@ impl ConcurrentScheduler {
                         &sess.state.scratch.last_hidden_pre_norm,
                         "MTP draft hidden snapshot",
                     )?;
-                    let (proposals, drafts_run) = mtp.draft_chain(
-                        &model.params,
-                        &h_init,
-                        dec.next_token,
-                        req_depth,
-                        Some(&gate),
-                        &model.tok_embeddings,
-                        &model.output,
-                        &mut sess.state,
-                        &mut sess.sampler,
-                    )?;
+                    let mut used_sam = false;
+                    let (proposals, drafts_run) = if sess.sampler.can_use_fast_greedy_argmax() {
+                        let sam_toks = sess.mtp.sam.draft(req_depth);
+                        if !sam_toks.is_empty() {
+                            used_sam = true;
+                            let mut props = memory::try_vec_with_capacity(
+                                sam_toks.len(),
+                                "SAM draft proposals",
+                            )?;
+                            for t in sam_toks {
+                                props.push(crate::sampler::DraftProposal::greedy(t));
+                            }
+                            (props, 0usize)
+                        } else {
+                            mtp.draft_chain(
+                                &model.params,
+                                &h_init,
+                                dec.next_token,
+                                req_depth,
+                                Some(&gate),
+                                &model.tok_embeddings,
+                                &model.output,
+                                &mut sess.state,
+                                &mut sess.sampler,
+                            )?
+                        }
+                    } else {
+                        mtp.draft_chain(
+                            &model.params,
+                            &h_init,
+                            dec.next_token,
+                            req_depth,
+                            Some(&gate),
+                            &model.tok_embeddings,
+                            &model.output,
+                            &mut sess.state,
+                            &mut sess.sampler,
+                        )?
+                    };
                     if drafts_run > 0 {
                         let ms_per_d = t_dr.elapsed().as_secs_f32() * 1000.0 / drafts_run as f32;
                         sess.mtp.ema_draft_ms = 0.85 * sess.mtp.ema_draft_ms + 0.15 * ms_per_d;
@@ -1367,15 +1399,43 @@ impl ConcurrentScheduler {
                         let step_rb = t_rb.elapsed();
 
                         let t_kv = Instant::now();
-                        sess.state.truncate_mtp_dsa(base_mtp_len + 1);
-                        if accepted > 0 {
+                        if used_sam {
+                            sess.state.truncate_mtp_dsa(base_mtp_len);
+                            let mut sync_h = memory::try_vec_with_capacity(
+                                accepted + 1,
+                                "SAM MTP KV sync hidden",
+                            )?;
+                            let mut sync_t = memory::try_vec_with_capacity(
+                                accepted + 1,
+                                "SAM MTP KV sync tokens",
+                            )?;
+                            sync_h.push(h_init);
+                            sync_t.push(dec.next_token);
+                            for j in 0..accepted {
+                                sync_h.push(memory::try_clone_slice(
+                                    &sess.mtp.verify_h[j],
+                                    "SAM MTP KV sync step hidden",
+                                )?);
+                                sync_t.push(drafts[j]);
+                            }
                             mtp.prefill_batch_kv(
                                 &model.params,
-                                &sess.mtp.verify_h[..accepted],
-                                &drafts[..accepted],
+                                &sync_h,
+                                &sync_t,
                                 &model.tok_embeddings,
                                 &mut sess.state,
                             )?;
+                        } else {
+                            sess.state.truncate_mtp_dsa(base_mtp_len + 1);
+                            if accepted > 0 {
+                                mtp.prefill_batch_kv(
+                                    &model.params,
+                                    &sess.mtp.verify_h[..accepted],
+                                    &drafts[..accepted],
+                                    &model.tok_embeddings,
+                                    &mut sess.state,
+                                )?;
+                            }
                         }
                         let step_kv = t_kv.elapsed();
 
@@ -1409,12 +1469,15 @@ impl ConcurrentScheduler {
                                 sess.mtp.ema_verify_ms[k] = min_k;
                             }
                         }
-                        let tested = (accepted + 1).min(draft_k).min(3);
-                        for d in 0..tested {
-                            let obs = if d < accepted { 1.0 } else { 0.0 };
-                            sess.mtp.ema_pred_conf[d] =
-                                0.88 * sess.mtp.ema_pred_conf[d] + 0.12 * proposals[d].confidence;
-                            sess.mtp.ema_obs_acc[d] = 0.88 * sess.mtp.ema_obs_acc[d] + 0.12 * obs;
+                        if !used_sam {
+                            let tested = (accepted + 1).min(draft_k).min(3);
+                            for d in 0..tested {
+                                let obs = if d < accepted { 1.0 } else { 0.0 };
+                                sess.mtp.ema_pred_conf[d] = 0.88 * sess.mtp.ema_pred_conf[d]
+                                    + 0.12 * proposals[d].confidence;
+                                sess.mtp.ema_obs_acc[d] =
+                                    0.88 * sess.mtp.ema_obs_acc[d] + 0.12 * obs;
+                            }
                         }
 
                         for (i, &acc_tok) in drafts[..accepted].iter().enumerate() {
@@ -1423,6 +1486,7 @@ impl ConcurrentScheduler {
                                 return Ok(Some(FinishReason::Stop));
                             }
                             dec.generated += 1;
+                            sess.mtp.sam.push(acc_tok);
                             let lp = draft_logprobs.get_mut(i).and_then(Option::take);
                             for delta in
                                 dec.parser
