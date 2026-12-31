@@ -16,6 +16,7 @@ extern "C" {
         dsa_idx_heads: u32,
     ) -> i32;
     pub(super) fn mist_metal_is_metal4() -> i32;
+    pub(super) fn mist_metal_uses_nax() -> i32;
     pub(super) fn mist_metal_supports_metal4() -> i32;
     pub(super) fn mist_metal_device_name(buf: *mut std::os::raw::c_char, max_len: usize);
     pub(super) fn mist_mtl_buf_alloc(bytes: usize) -> *mut c_void;

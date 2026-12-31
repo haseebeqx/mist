@@ -57,6 +57,8 @@
     id<MTLComputePipelineState> pso_bf16_gemm_b[5]; // [1..4] specialized FC_BATCH_B
     id<MTLComputePipelineState> pso_bf16_gemm_sg;
     id<MTLComputePipelineState> pso_bf16_gemm_sg64;
+    id<MTLComputePipelineState> pso_bf16_gemm_nax;
+    id<MTLComputePipelineState> pso_bf16_gemm_nax32;
     id<MTLComputePipelineState> pso_clamped_sq_relu;
     id<MTLComputePipelineState> pso_vec_add;
     id<MTLComputePipelineState> pso_gdp_conv1d;
@@ -91,6 +93,7 @@
     id<MTLComputePipelineState> pso_pezzulli_mxfp4_gemm_batch;
     id<MTLComputePipelineState> pso_mxfp4_gemm_sg;
     id<MTLComputePipelineState> pso_mxfp4_gemm_sg64[2]; // [has_relu]
+    id<MTLComputePipelineState> pso_mxfp4_gemm_nax[2];  // [has_relu] (Apple10 / M5 MPP NAX)
     id<MTLComputePipelineState> pso_pezzulli_mxfp4_gemm_sg;
     id<MTLComputePipelineState> pso_moe_accum;
     id<MTLComputePipelineState> pso_flash_lm;
@@ -133,6 +136,7 @@
     // ------------------------------------------------------------------------
     BOOL use_metal4;
     BOOL has_apple10_nax;
+    BOOL use_nax;
     BOOL is_experimental_m5;
     BOOL in_concurrent4;
     BOOL has_dispatched4;
@@ -446,6 +450,10 @@ int mist_metal_is_metal4(void) {
     return (g_eng && g_eng->use_metal4) ? 1 : 0;
 }
 
+int mist_metal_uses_nax(void) {
+    return (g_eng && g_eng->use_nax) ? 1 : 0;
+}
+
 static BOOL mist_device_is_apple10_or_m5(id<MTLDevice> dev) {
     if (!dev) return NO;
 #if MIST_HAS_METAL4_SDK
@@ -665,6 +673,35 @@ int mist_metal_init_ex(int prefer_metal4) {
         e->pso_lora_b_add          = make_pso(dev, lib, @"lora_b_add_k", &all_ok);
         e->pso_lora_a_proj_multi   = make_pso(dev, lib, @"lora_a_proj_multi_k", &all_ok);
         e->pso_lora_b_add_multi    = make_pso(dev, lib, @"lora_b_add_multi_k", &all_ok);
+
+        // Apple10 / M5 Metal 4 MPP Neural Accelerator (NAX) prefill GEMM kernels.
+        // Non-fatal: if unavailable on the host OS/driver, falls back cleanly to sg64.
+        e->use_nax = NO;
+        if (active_m4) {
+            const char *no_nax = getenv("MIST_NO_NAX");
+            const char *force_nax = getenv("MIST_FORCE_NAX");
+            BOOL disable_nax = (no_nax && no_nax[0] != '\0' && strcmp(no_nax, "0") != 0);
+            BOOL want_force_nax = (force_nax && force_nax[0] != '\0' && strcmp(force_nax, "0") != 0);
+            if (!disable_nax && (has_apple10 || want_force_nax)) {
+                BOOL nax_ok = YES;
+                e->pso_bf16_gemm_nax      = make_pso(dev, lib, @"bf16_gemm_nax_k", &nax_ok);
+                e->pso_bf16_gemm_nax32    = make_pso(dev, lib, @"bf16_gemm_nax32_k", &nax_ok);
+                e->pso_mxfp4_gemm_nax[0]  = make_pso_fc(dev, lib, @"mxfp4_gemm_nax_k", NO, 0, NO, NO, &nax_ok);
+                e->pso_mxfp4_gemm_nax[1]  = make_pso_fc(dev, lib, @"mxfp4_gemm_nax_k", NO, 0, YES, NO, &nax_ok);
+                if (nax_ok && e->pso_bf16_gemm_nax && e->pso_bf16_gemm_nax32 &&
+                    e->pso_mxfp4_gemm_nax[0] && e->pso_mxfp4_gemm_nax[1]) {
+                    e->use_nax = YES;
+                } else {
+                    fprintf(stderr,
+                            "[mist-metal4] NAX mpp::tensor_ops PSO init unavailable, falling back to sg64\n");
+                    e->pso_bf16_gemm_nax = nil;
+                    e->pso_bf16_gemm_nax32 = nil;
+                    e->pso_mxfp4_gemm_nax[0] = nil;
+                    e->pso_mxfp4_gemm_nax[1] = nil;
+                }
+            }
+        }
+
         if (!all_ok) {
 #if MIST_HAS_RESIDENCY_SET_SDK
             if (@available(macOS 15.0, *)) {
@@ -696,8 +733,9 @@ int mist_metal_init(void) {
                         int rc = mist_metal_init_ex(1);
                         if (rc == 0) {
                             fprintf(stderr,
-                                    "[mist] %s: experimental unverified M5 support active (Metal 4)\n",
-                                    [[dev name] UTF8String]);
+                                    "[mist] %s: experimental unverified M5 support active (Metal 4%s)\n",
+                                    [[dev name] UTF8String],
+                                    g_eng->use_nax ? " + NAX" : "");
                             return 0;
                         }
                         fprintf(stderr,
@@ -728,9 +766,10 @@ int mist_metal_init(void) {
 void mist_metal_device_name(char *buf, size_t max_len) {
     if (!g_eng) { snprintf(buf, max_len, "none"); return; }
     if (g_eng->use_metal4) {
-        snprintf(buf, max_len, "%s [MTL4-experimental/unverified%s]",
+        snprintf(buf, max_len, "%s [MTL4-experimental/unverified%s%s]",
                  [[g_eng->device name] UTF8String],
-                 g_eng->has_apple10_nax ? "+Apple10" : "");
+                 g_eng->has_apple10_nax ? "+Apple10" : "",
+                 g_eng->use_nax ? "+NAX" : "");
     } else if (g_eng->is_experimental_m5) {
         snprintf(buf, max_len, "%s [experimental/unverified]",
                  [[g_eng->device name] UTF8String]);
@@ -1055,7 +1094,25 @@ void mist_mtl_enc_bf16_gemv(void *W, size_t w_off, void *x, size_t x_off, void *
 }
 
 void mist_mtl_enc_bf16_gemm(void *W, void *X, void *out, uint32_t M, uint32_t K, uint32_t T) {
-    if (T >= 32 && M >= 64 && g_eng->pso_bf16_gemm_sg64) {
+    if (T >= 32 && M >= 64 && g_eng->pso_bf16_gemm_nax) {
+        mist_enc_begin(g_eng->pso_bf16_gemm_nax);
+        mist_enc_buf(W,   0, 0);
+        mist_enc_buf(X,   0, 1);
+        mist_enc_buf(out, 0, 2);
+        mist_enc_bytes(&M, 4, 3);
+        mist_enc_bytes(&K, 4, 4);
+        mist_enc_bytes(&T, 4, 5);
+        mist_enc_dispatch(MTLSizeMake((M + 63) / 64, (T + 63) / 64, 1), MTLSizeMake(128, 1, 1));
+    } else if (T >= 16 && g_eng->pso_bf16_gemm_nax32) {
+        mist_enc_begin(g_eng->pso_bf16_gemm_nax32);
+        mist_enc_buf(W,   0, 0);
+        mist_enc_buf(X,   0, 1);
+        mist_enc_buf(out, 0, 2);
+        mist_enc_bytes(&M, 4, 3);
+        mist_enc_bytes(&K, 4, 4);
+        mist_enc_bytes(&T, 4, 5);
+        mist_enc_dispatch(MTLSizeMake((M + 31) / 32, (T + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+    } else if (T >= 32 && M >= 64 && g_eng->pso_bf16_gemm_sg64) {
         mist_enc_begin(g_eng->pso_bf16_gemm_sg64);
         mist_enc_buf(W,   0, 0);
         mist_enc_buf(X,   0, 1);
@@ -1484,7 +1541,20 @@ void mist_mtl_enc_mxfp4_gemv(void *W, uint32_t w_off, void *S, uint32_t s_off,
 void mist_mtl_enc_mxfp4_gemm_batch(void *W, uint32_t w_off, void *S, uint32_t s_off,
                                    void *X, size_t x_off, void *out, size_t out_off,
                                    uint32_t M, uint32_t K, uint32_t B, float relu_limit) {
-    if (B >= 5 && M >= 64 && g_eng->pso_mxfp4_gemm_sg64[0]) {
+    if (B >= 5 && g_eng->pso_mxfp4_gemm_nax[0]) {
+        mist_enc_begin(g_eng->pso_mxfp4_gemm_nax[relu_limit > 0.0f ? 1 : 0]);
+        mist_enc_buf(W,   0,       0);
+        mist_enc_buf(S,   0,       1);
+        mist_enc_buf(X,   x_off,   2);
+        mist_enc_buf(out, out_off, 3);
+        mist_enc_bytes(&M,          4, 4);
+        mist_enc_bytes(&K,          4, 5);
+        mist_enc_bytes(&B,          4, 6);
+        mist_enc_bytes(&w_off,      4, 7);
+        mist_enc_bytes(&s_off,      4, 8);
+        mist_enc_bytes(&relu_limit, 4, 9);
+        mist_enc_dispatch(MTLSizeMake((M + 63) / 64, (B + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+    } else if (B >= 5 && M >= 64 && g_eng->pso_mxfp4_gemm_sg64[0]) {
         mist_enc_begin(g_eng->pso_mxfp4_gemm_sg64[relu_limit > 0.0f ? 1 : 0]);
         mist_enc_buf(W,   0,       0);
         mist_enc_buf(S,   0,       1);
@@ -1610,6 +1680,24 @@ void mist_mtl_enc_bf16_gemm_off(void *W, void *X, size_t x_off, void *out, size_
                                 uint32_t M, uint32_t K, uint32_t T) {
     if (T == 1) {
         mist_mtl_enc_bf16_gemv(W, 0, X, x_off, out, out_off, M, K);
+    } else if (T >= 32 && M >= 64 && g_eng->pso_bf16_gemm_nax) {
+        mist_enc_begin(g_eng->pso_bf16_gemm_nax);
+        mist_enc_buf(W,   0,       0);
+        mist_enc_buf(X,   x_off,   1);
+        mist_enc_buf(out, out_off, 2);
+        mist_enc_bytes(&M, 4, 3);
+        mist_enc_bytes(&K, 4, 4);
+        mist_enc_bytes(&T, 4, 5);
+        mist_enc_dispatch(MTLSizeMake((M + 63) / 64, (T + 63) / 64, 1), MTLSizeMake(128, 1, 1));
+    } else if (T >= 16 && g_eng->pso_bf16_gemm_nax32) {
+        mist_enc_begin(g_eng->pso_bf16_gemm_nax32);
+        mist_enc_buf(W,   0,       0);
+        mist_enc_buf(X,   x_off,   1);
+        mist_enc_buf(out, out_off, 2);
+        mist_enc_bytes(&M, 4, 3);
+        mist_enc_bytes(&K, 4, 4);
+        mist_enc_bytes(&T, 4, 5);
+        mist_enc_dispatch(MTLSizeMake((M + 31) / 32, (T + 31) / 32, 1), MTLSizeMake(128, 1, 1));
     } else if (T >= 32 && M >= 64 && g_eng->pso_bf16_gemm_sg64) {
         mist_enc_begin(g_eng->pso_bf16_gemm_sg64);
         mist_enc_buf(W,   0,       0);

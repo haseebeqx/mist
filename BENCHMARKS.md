@@ -80,4 +80,4 @@ If you own any of the tiers below, a 5–10 minute `mist bench` run fills a real
    mist bench --format markdown --reps 3 --json-out mymac.json
    ```
 3. **Open a [benchmark issue](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md)** and paste the Markdown output (and drag/attach `mymac.json` if you can).
-4. **M5 Metal 4 vs Metal 3 A/B (optional):** On M5 Macs, you can also compare Direct Metal 3 against Metal 4 by running `MIST_NO_METAL4=1 mist bench --format markdown --reps 3 --json-out mymac-m3.json`.
+4. **M5 Metal 4 / NAX vs Metal 3 A/B (optional):** On M5 Macs, you can compare Metal 4 + NAX (default) against Metal 4 without NAX (`MIST_NO_NAX=1 mist bench --format markdown --reps 3 --json-out mymac-m4-nonax.json`) or Direct Metal 3 (`MIST_NO_METAL4=1 mist bench --format markdown --reps 3 --json-out mymac-m3.json`).

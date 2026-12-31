@@ -1,4 +1,8 @@
 #include <metal_stdlib>
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 inline float bf16_to_f32(ushort b) {
@@ -2486,6 +2490,127 @@ kernel void mxfp4_gemm_sg64_k(
     }
 }
 
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+// 13d-nax. Apple10 / M5 Metal 4 MPP Neural Accelerator (NAX) 32(B) x 64(M) x 32(K) MXFP4 GEMM.
+// Dequantizes each 32-element OCP MXFP4 block (E2M1 * exact E8M0 power-of-two scale) into
+// row-major threadgroup float[64][32] (8 KiB, zero bank conflicts), executes lossless F32
+// `mpp::tensor_ops::matmul2d` (`relaxed_precision = false`) into a cooperative register tensor,
+// fuses `FC_HAS_RELU` clamped squared ReLU in-register, and stores directly to device memory.
+// Grid: ((M+63)/64, (B+31)/32, 1), Threads: (128, 1, 1) (4 simdgroups).
+kernel void mxfp4_gemm_nax_k(
+    device const uchar *W          [[buffer(0)]],
+    device const uchar *S          [[buffer(1)]],
+    device float       *X          [[buffer(2)]], // [B, K]
+    device float       *out        [[buffer(3)]], // [B, M]
+    constant uint      &M          [[buffer(4)]],
+    constant uint      &K          [[buffer(5)]],
+    constant uint      &B          [[buffer(6)]],
+    constant uint      &w_off      [[buffer(7)]],
+    constant uint      &s_off      [[buffer(8)]],
+    constant float     &relu_limit [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    int m0 = (int)(tgid.x * 64u);
+    int t0 = (int)(tgid.y * 32u);
+    if (m0 >= (int)M || t0 >= (int)B) return;
+
+    uint n_blocks = K >> 5;
+    uint row_wb = K >> 1;
+    threadgroup float sh_w[64 * 32]; // [m_loc][k_loc], contiguous along K
+
+    auto tX = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        X, dextents<int32_t, 2>((int)K, (int)B));
+    auto tW = tensor<threadgroup float, extents<int32_t, 32, 64>, tensor_inline>(
+        sh_w, extents<int32_t, 32, 64>());
+    auto tOut = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        out, dextents<int32_t, 2>((int)M, (int)B));
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 64, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto cT = op.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    // 128 threads cooperatively unpack 64 rows x 32 nibbles (16 nibbles / 2 uint32 words per thread).
+    uint wm_loc = tid >> 1;          // 0..63
+    uint ww_half = (tid & 1u) << 1;  // 0 or 2
+    uint mg_load = (uint)m0 + wm_loc;
+    bool valid_m = (mg_load < M);
+    device const uchar *w_row_ptr = valid_m ? (W + w_off + (ulong)mg_load * row_wb) : W;
+    device const uchar *s_row_ptr = valid_m ? (S + s_off + (ulong)mg_load * n_blocks) : S;
+    bool full_t = (t0 + 32 <= (int)B);
+
+    for (uint blk = 0; blk < n_blocks; blk++) {
+        uint k_base = ww_half << 3; // 0 or 16
+        threadgroup float *dst_w = sh_w + wm_loc * 32u + k_base;
+        if (valid_m) {
+            float sc = e8m0_to_f32(s_row_ptr[blk]);
+            uint2 words = *(device const uint2 *)(w_row_ptr + blk * 16u + ww_half * 4u);
+            uint w0 = words.x;
+            uint w1 = words.y;
+            dst_w[0]  = E2M1_LUT[w0 & 0xFu]         * sc;
+            dst_w[1]  = E2M1_LUT[(w0 >> 4) & 0xFu]  * sc;
+            dst_w[2]  = E2M1_LUT[(w0 >> 8) & 0xFu]  * sc;
+            dst_w[3]  = E2M1_LUT[(w0 >> 12) & 0xFu] * sc;
+            dst_w[4]  = E2M1_LUT[(w0 >> 16) & 0xFu] * sc;
+            dst_w[5]  = E2M1_LUT[(w0 >> 20) & 0xFu] * sc;
+            dst_w[6]  = E2M1_LUT[(w0 >> 24) & 0xFu] * sc;
+            dst_w[7]  = E2M1_LUT[(w0 >> 28) & 0xFu] * sc;
+            dst_w[8]  = E2M1_LUT[w1 & 0xFu]         * sc;
+            dst_w[9]  = E2M1_LUT[(w1 >> 4) & 0xFu]  * sc;
+            dst_w[10] = E2M1_LUT[(w1 >> 8) & 0xFu]  * sc;
+            dst_w[11] = E2M1_LUT[(w1 >> 12) & 0xFu] * sc;
+            dst_w[12] = E2M1_LUT[(w1 >> 16) & 0xFu] * sc;
+            dst_w[13] = E2M1_LUT[(w1 >> 20) & 0xFu] * sc;
+            dst_w[14] = E2M1_LUT[(w1 >> 24) & 0xFu] * sc;
+            dst_w[15] = E2M1_LUT[(w1 >> 28) & 0xFu] * sc;
+        } else {
+            for (uint j = 0; j < 16u; j++) dst_w[j] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int k0 = (int)(blk << 5);
+        if (full_t) {
+            auto sX = tX.slice<32, 32>(k0, t0);
+            op.run(sX, tW, cT);
+        } else {
+            auto sX = tX.slice(k0, t0);
+            op.run(sX, tW, cT);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (FC_HAS_RELU) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                float v = cT[i];
+                if (v <= 0.0f) {
+                    cT[i] = 0.0f;
+                } else {
+                    float cl = relu_limit * tanh(v / relu_limit);
+                    cT[i] = cl * cl;
+                }
+            }
+        }
+    }
+
+    if (full_t && m0 + 64 <= (int)M) {
+        auto sOut = tOut.slice<64, 32>(m0, t0);
+        cT.store(sOut);
+    } else {
+        auto sOut = tOut.slice(m0, t0);
+        cT.store(sOut);
+    }
+}
+#endif
+
 // 13e. Hardware simdgroup_float8x8 Pezzulli-3bit MXFP4 GEMM
 kernel void pezzulli_mxfp4_gemm_sg_k(
     device const uchar *W           [[buffer(0)]],
@@ -2984,6 +3109,91 @@ kernel void bf16_gemm_sg64_k(
         }
     }
 }
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+// 17c. Apple10 / M5 Metal 4 MPP Neural Accelerator (NAX) 64(T) x 64(M) BF16 GEMM.
+// Executes native F32 (X) x BF16 (W^T) -> F32 (out) with `relaxed_precision = false`,
+// eliminating manual BF16 unpacking and threadgroup staging.
+// Grid: ((M+63)/64, (T+63)/64, 1), Threads: (128, 1, 1) (4 simdgroups).
+kernel void bf16_gemm_nax_k(
+    device bfloat *W   [[buffer(0)]],
+    device float  *X   [[buffer(1)]],
+    device float  *out [[buffer(2)]],
+    constant uint &M   [[buffer(3)]],
+    constant uint &K   [[buffer(4)]],
+    constant uint &T   [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    int m0 = (int)(tgid.x * 64u);
+    int t0 = (int)(tgid.y * 64u);
+    if (m0 >= (int)M || t0 >= (int)T) return;
+
+    auto tX = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        X, dextents<int32_t, 2>((int)K, (int)T));
+    auto tW = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        W, dextents<int32_t, 2>((int)K, (int)M));
+    auto tOut = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        out, dextents<int32_t, 2>((int)M, (int)T));
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        64, 64, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    if (t0 + 64 <= (int)T && m0 + 64 <= (int)M) {
+        auto sX = tX.slice<dynamic_extent, 64>(0, t0);
+        auto sW = tW.slice<dynamic_extent, 64>(0, m0);
+        auto sOut = tOut.slice<64, 64>(m0, t0);
+        op.run(sX, sW, sOut);
+    } else {
+        auto sX = tX.slice(0, t0);
+        auto sW = tW.slice(0, m0);
+        auto sOut = tOut.slice(m0, t0);
+        op.run(sX, sW, sOut);
+    }
+}
+
+// 17d. Apple10 / M5 Metal 4 MPP Neural Accelerator (NAX) 32(T) x 32(M) BF16 GEMM
+// for medium prefill batches (16 <= T < 32 or M < 64).
+// Grid: ((M+31)/32, (T+31)/32, 1), Threads: (128, 1, 1) (4 simdgroups).
+kernel void bf16_gemm_nax32_k(
+    device bfloat *W   [[buffer(0)]],
+    device float  *X   [[buffer(1)]],
+    device float  *out [[buffer(2)]],
+    constant uint &M   [[buffer(3)]],
+    constant uint &K   [[buffer(4)]],
+    constant uint &T   [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    int m0 = (int)(tgid.x * 32u);
+    int t0 = (int)(tgid.y * 32u);
+    if (m0 >= (int)M || t0 >= (int)T) return;
+
+    auto tX = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        X, dextents<int32_t, 2>((int)K, (int)T));
+    auto tW = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        W, dextents<int32_t, 2>((int)K, (int)M));
+    auto tOut = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        out, dextents<int32_t, 2>((int)M, (int)T));
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 32, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    if (t0 + 32 <= (int)T && m0 + 32 <= (int)M) {
+        auto sX = tX.slice<dynamic_extent, 32>(0, t0);
+        auto sW = tW.slice<dynamic_extent, 32>(0, m0);
+        auto sOut = tOut.slice<32, 32>(m0, t0);
+        op.run(sX, sW, sOut);
+    } else {
+        auto sX = tX.slice(0, t0);
+        auto sW = tW.slice(0, m0);
+        auto sOut = tOut.slice(m0, t0);
+        op.run(sX, sW, sOut);
+    }
+}
+#endif
 
 // 18. Fused MTP RMSNorm + Concat: out[ti, 2*dim] = [rms_norm(e[ti]), rms_norm(h[ti])] (or swapped)
 kernel void rms_norm_concat_k(
