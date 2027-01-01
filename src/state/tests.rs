@@ -1444,3 +1444,134 @@ fn metal_kv_spill_encrypts_cold_pages_bit_exactly() {
     assert!(gathered.is_some());
     assert!(sel_idx.iter().all(|&x| (x & 0x8000_0000) != 0));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cow_shared_prefix_kv_shares_gpu_pages_and_isolates_writes() {
+    if !crate::metal::init_metal() {
+        return;
+    }
+    let mut params = tiny_test_params();
+    params.head_dim = 256;
+    params.dsa.head_dim = 128;
+
+    // 2 full pages + 17 tail tokens = 529 tokens
+    let prefix_len = 2 * MetalDsaState::PAGE_TOKENS + 17;
+    let mut leader = ModelState::new(&params, 1, 1, 256, true).unwrap();
+    leader.pos = prefix_len;
+    let k_in: Vec<f32> = (0..prefix_len * 256)
+        .map(|i| ((i % 733) as f32 - 300.0) * 0.01)
+        .collect();
+    let v_in: Vec<f32> = (0..prefix_len * 256)
+        .map(|i| ((i % 617) as f32 - 250.0) * -0.02)
+        .collect();
+    let ik_in: Vec<f32> = (0..prefix_len * 128)
+        .map(|i| ((i % 199) as f32) * 0.03)
+        .collect();
+    {
+        let md = &mut leader.metal.as_mut().unwrap().dsa[0];
+        md.copy_range_from_cpu(0, prefix_len, &k_in, &v_in, &ik_in)
+            .unwrap();
+        md.len = prefix_len;
+    }
+
+    let mut cache = HiStatePrefixCache::with_max_ram_bytes(None, 64 * 1024 * 1024);
+    let prefix_ids: Vec<u32> = (1..=prefix_len as u32).collect();
+    cache.save_prefix(&prefix_ids, &mut leader).unwrap();
+    assert_eq!(
+        leader.cow_shared_kv_bytes(),
+        2 * MetalDsaState::PAGE_BYTES,
+        "leader should re-bind its 2 full pages onto the shared CoW slab"
+    );
+
+    // Restore two concurrent followers from the same prefix: zero-copy GPU page sharing!
+    let mut prompt_a = prefix_ids.clone();
+    prompt_a.push(9991);
+    let mut prompt_b = prefix_ids.clone();
+    prompt_b.push(9992);
+    let mut follower_a = ModelState::new(&params, 1, 1, 256, true).unwrap();
+    let mut follower_b = ModelState::new(&params, 1, 1, 256, true).unwrap();
+    assert_eq!(
+        cache
+            .try_restore_longest(&prompt_a, &mut follower_a)
+            .unwrap(),
+        prefix_len
+    );
+    assert_eq!(
+        cache
+            .try_restore_longest(&prompt_b, &mut follower_b)
+            .unwrap(),
+        prefix_len
+    );
+    assert_eq!(
+        follower_a.cow_shared_kv_bytes(),
+        2 * MetalDsaState::PAGE_BYTES
+    );
+    assert_eq!(
+        follower_b.cow_shared_kv_bytes(),
+        2 * MetalDsaState::PAGE_BYTES
+    );
+
+    // Verify both followers point at the EXACT same GPU page addresses for pages 0..2
+    {
+        let pt_a = follower_a.metal.as_mut().unwrap().dsa[0]
+            .kv_page_table
+            .as_u64_mut();
+        let addrs_a = [pt_a[0], pt_a[1]];
+        let pt_b = follower_b.metal.as_mut().unwrap().dsa[0]
+            .kv_page_table
+            .as_u64_mut();
+        assert_eq!([pt_b[0], pt_b[1]], addrs_a);
+    }
+
+    // Appending past the prefix (pos = 529, inside page 2) must NOT trigger CoW on pages 0..2
+    {
+        let md_a = &mut follower_a.metal.as_mut().unwrap().dsa[0];
+        let extra_k = vec![7.5f32; 256];
+        let extra_v = vec![-3.25f32; 256];
+        let extra_ik = vec![1.5f32; 128];
+        md_a.copy_range_from_cpu(prefix_len, 1, &extra_k, &extra_v, &extra_ik)
+            .unwrap();
+        md_a.len = prefix_len + 1;
+    }
+    assert_eq!(
+        follower_a.cow_shared_kv_bytes(),
+        2 * MetalDsaState::PAGE_BYTES,
+        "appending in tail page must keep pages 0..2 shared"
+    );
+
+    // Overwriting token 10 inside shared page 0 of follower_a must CoW ONLY page 0 and leave
+    // follower_b bit-exact!
+    {
+        let md_a = &mut follower_a.metal.as_mut().unwrap().dsa[0];
+        let mut_k = vec![42.0f32; 256];
+        let mut_v = vec![-42.0f32; 256];
+        let mut_ik = vec![99.0f32; 128];
+        md_a.copy_range_from_cpu(10, 1, &mut_k, &mut_v, &mut_ik)
+            .unwrap();
+    }
+    assert_eq!(
+        follower_a.cow_shared_kv_bytes(),
+        MetalDsaState::PAGE_BYTES,
+        "CoW materialization should detach only page 0 while page 1 stays shared"
+    );
+    assert_eq!(
+        follower_b.cow_shared_kv_bytes(),
+        2 * MetalDsaState::PAGE_BYTES
+    );
+
+    // Confirm follower_b readback is still 100% bit-exact to original prefix!
+    let mut k_out = vec![0.0f32; prefix_len * 256];
+    let mut v_out = vec![0.0f32; prefix_len * 256];
+    let mut ik_out = vec![0.0f32; prefix_len * 128];
+    follower_b.metal.as_ref().unwrap().dsa[0].copy_range_to_cpu(
+        0,
+        prefix_len,
+        &mut k_out,
+        &mut v_out,
+        &mut ik_out,
+    );
+    assert_eq!(k_out, k_in);
+    assert_eq!(v_out, v_in);
+    assert_eq!(ik_out, ik_in);
+}

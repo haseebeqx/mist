@@ -138,6 +138,7 @@
 
     id<MTLCommandBuffer> cur_cb;
     id<MTLComputeCommandEncoder> cur_enc;
+    id<MTLFence> enc_fence;
     NSMutableArray<id<MTLCommandBuffer>> *pending_cbs;
     uint32_t gdp_heads;
     uint32_t dsa_q_heads;
@@ -615,6 +616,7 @@ int mist_metal_init_ex(int prefer_metal4) {
 #endif
         } else {
             e->queue = [dev newCommandQueue];
+            e->enc_fence = [dev newFence];
 #if MIST_HAS_RESIDENCY_SET_SDK
             // Experiment 6: Attach MTLResidencySet to Metal 3 CommandQueue (macOS 15+)
             if (@available(macOS 15.0, *)) {
@@ -1051,6 +1053,35 @@ void mist_mtl_end_concurrent(void) {
             g_eng->cur_enc = nil;
         }
         g_eng->cur_enc = [g_eng->cur_cb computeCommandEncoder];
+        g_eng->in_concurrent3 = NO;
+    }
+}
+
+void mist_mtl_end_concurrent_fenced(void) {
+    if (!g_eng) return;
+    @autoreleasepool {
+#if MIST_HAS_METAL4_SDK
+        if (g_eng->use_metal4) {
+            if (@available(macOS 26.0, *)) {
+                if (g_eng->enc4) {
+                    [g_eng->enc4 barrierAfterEncoderStages:MTLStageDispatch
+                                       beforeEncoderStages:MTLStageDispatch
+                                         visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                g_eng->in_concurrent4 = NO;
+                g_eng->has_dispatched4 = NO;
+            }
+            return;
+        }
+#endif
+        if (!g_eng->cur_cb) return;
+        if (g_eng->cur_enc) {
+            if (g_eng->enc_fence) [g_eng->cur_enc updateFence:g_eng->enc_fence];
+            [g_eng->cur_enc endEncoding];
+            g_eng->cur_enc = nil;
+        }
+        g_eng->cur_enc = [g_eng->cur_cb computeCommandEncoder];
+        if (g_eng->enc_fence) [g_eng->cur_enc waitForFence:g_eng->enc_fence];
         g_eng->in_concurrent3 = NO;
     }
 }
@@ -2586,6 +2617,88 @@ void mist_mtl_enc_dsa_indexer_off(void *idx_q, size_t iq_off, void *idx_w, size_
     mist_enc_buf(scores,   scores_off, 3);
     mist_enc_bytes(&N_kv, 4, 4);
     mist_enc_dispatch(MTLSizeMake((N_kv + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
+}
+
+void mist_mtl_enc_gdp_conv1d_batch_off(void *fused, size_t fused_off, void *ring, void *w_t,
+                                       void *out, size_t out_off, void *snap_ring,
+                                       uint32_t ch, uint32_t head, uint32_t T,
+                                       uint32_t fused_stride, uint32_t src_off, uint32_t save_snaps) {
+    mist_enc_begin(g_eng->pso_gdp_conv1d_batch);
+    mist_enc_buf(fused, fused_off, 0);
+    mist_enc_buf(ring,  0,         1);
+    mist_enc_buf(w_t,   0,         2);
+    mist_enc_buf(out,   out_off,   3);
+    mist_enc_buf(snap_ring ? snap_ring : ring, 0, 4);
+    mist_enc_bytes(&ch,           4, 5);
+    mist_enc_bytes(&head,         4, 6);
+    mist_enc_bytes(&T,            4, 7);
+    mist_enc_bytes(&fused_stride, 4, 8);
+    mist_enc_bytes(&src_off,      4, 9);
+    mist_enc_bytes(&save_snaps,   4, 10);
+    uint32_t n_chunks = (T >= 256u) ? 8u : 1u;
+    mist_enc_bytes(&n_chunks,     4, 11);
+    mist_enc_dispatch(MTLSizeMake((ch + 255) / 256, n_chunks, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_gdp_recurrent_batch_off(void *ssm, void *q_conv, size_t q_off,
+                                          void *k_conv, size_t k_off, void *v_conv, size_t v_off,
+                                          void *fused_all, size_t fused_off,
+                                          void *neg_exp_a, void *dt_bias, void *o_norm,
+                                          void *out_all, size_t out_off, void *snap_ssm,
+                                          uint32_t T, uint32_t fused_stride,
+                                          uint32_t beta_off, uint32_t decay_off, uint32_t gate_off,
+                                          float eps, float lower_bnd, uint32_t save_snaps) {
+    mist_enc_begin(g_eng->pso_gdp_recurrent_batch);
+    mist_enc_buf(ssm,       0,         0);
+    mist_enc_buf(q_conv,    q_off,     1);
+    mist_enc_buf(k_conv,    k_off,     2);
+    mist_enc_buf(v_conv,    v_off,     3);
+    mist_enc_buf(fused_all, fused_off, 4);
+    mist_enc_buf(neg_exp_a, 0,         5);
+    mist_enc_buf(dt_bias,   0,         6);
+    mist_enc_buf(o_norm,    0,         7);
+    mist_enc_buf(out_all,   out_off,   8);
+    mist_enc_buf(snap_ssm ? snap_ssm : ssm, 0, 9);
+    mist_enc_bytes(&T,            4, 10);
+    mist_enc_bytes(&fused_stride, 4, 11);
+    mist_enc_bytes(&beta_off,     4, 12);
+    mist_enc_bytes(&decay_off,    4, 13);
+    mist_enc_bytes(&gate_off,     4, 14);
+    mist_enc_bytes(&eps,          4, 15);
+    mist_enc_bytes(&lower_bnd,    4, 16);
+    mist_enc_bytes(&save_snaps,   4, 17);
+    mist_enc_dispatch(MTLSizeMake(g_eng->gdp_heads, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_dsa_mqa_split_batch_off(void *Q, size_t q_off, void *kv_pages,
+                                          void *sel_idx, size_t sel_off, void *cold_kv,
+                                          void *part_o, size_t part_o_off,
+                                          void *part_m, size_t part_m_off,
+                                          void *part_l, size_t part_l_off,
+                                          void *out, size_t out_off,
+                                          uint32_t T, uint32_t base_pos, uint32_t topk,
+                                          uint32_t n_splits) {
+    id<MTLComputePipelineState> pso = g_eng->pso_dsa_mqa_split_batch[cold_kv != NULL ? 1 : 0];
+    mist_enc_begin(pso);
+    mist_enc_buf(Q,        q_off,      0);
+    mist_enc_buf(kv_pages, 0,          1);
+    mist_enc_buf(sel_idx ? sel_idx : Q, sel_idx ? sel_off : 0, 2);
+    mist_enc_buf(part_o,   part_o_off, 3);
+    mist_enc_buf(part_m,   part_m_off, 4);
+    mist_enc_buf(part_l,   part_l_off, 5);
+    mist_enc_bytes(&base_pos, 4, 6);
+    mist_enc_bytes(&topk,     4, 7);
+    mist_enc_bytes(&n_splits, 4, 8);
+    mist_enc_buf(cold_kv ? cold_kv : Q, 0, 9);
+    mist_enc_dispatch(MTLSizeMake(n_splits, g_eng->mqa_q_groups, T), MTLSizeMake(512, 1, 1));
+
+    mist_enc_begin(g_eng->pso_dsa_mqa_merge_batch);
+    mist_enc_buf(part_o, part_o_off, 0);
+    mist_enc_buf(part_m, part_m_off, 1);
+    mist_enc_buf(part_l, part_l_off, 2);
+    mist_enc_buf(out,    out_off,    3);
+    mist_enc_bytes(&n_splits, 4, 4);
+    mist_enc_dispatch(MTLSizeMake(1, g_eng->mqa_q_groups, T), MTLSizeMake(512, 1, 1));
 }
 
 void mist_mtl_enc_flash_lm_batch_off(void *W, void *X, size_t x_off,

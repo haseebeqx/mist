@@ -33,6 +33,7 @@ extern "C" {
     pub fn mist_mtl_begin_concurrent();
     pub fn mist_mtl_concurrent_barrier();
     pub fn mist_mtl_end_concurrent();
+    pub fn mist_mtl_end_concurrent_fenced();
     pub fn mist_mtl_commit_and_wait();
 
     pub fn mist_mtl_enc_wide_read(
@@ -691,6 +692,69 @@ extern "C" {
         scores: *mut c_void,
         scores_off: usize,
         n_kv: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_gdp_conv1d_batch_off(
+        fused: *mut c_void,
+        fused_off: usize,
+        ring: *mut c_void,
+        w_t: *mut c_void,
+        out: *mut c_void,
+        out_off: usize,
+        snap_ring: *mut c_void,
+        ch: u32,
+        head: u32,
+        t: u32,
+        fused_stride: u32,
+        src_off: u32,
+        save_snaps: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_gdp_recurrent_batch_off(
+        ssm: *mut c_void,
+        q_conv: *mut c_void,
+        q_off: usize,
+        k_conv: *mut c_void,
+        k_off: usize,
+        v_conv: *mut c_void,
+        v_off: usize,
+        fused_all: *mut c_void,
+        fused_off: usize,
+        neg_exp_a: *mut c_void,
+        dt_bias: *mut c_void,
+        o_norm: *mut c_void,
+        out_all: *mut c_void,
+        out_off: usize,
+        snap_ssm: *mut c_void,
+        t: u32,
+        fused_stride: u32,
+        beta_off: u32,
+        decay_off: u32,
+        gate_off: u32,
+        eps: f32,
+        lower_bnd: f32,
+        save_snaps: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_dsa_mqa_split_batch_off(
+        q: *mut c_void,
+        q_off: usize,
+        kv_pages: *mut c_void,
+        sel_idx: *mut c_void,
+        sel_off: usize,
+        cold_kv: *mut c_void,
+        part_o: *mut c_void,
+        part_o_off: usize,
+        part_m: *mut c_void,
+        part_m_off: usize,
+        part_l: *mut c_void,
+        part_l_off: usize,
+        out: *mut c_void,
+        out_off: usize,
+        t: u32,
+        base_pos: u32,
+        topk: u32,
+        n_splits: u32,
     );
     pub fn mist_mtl_enc_flash_lm_batch_off(
         w: *mut c_void,

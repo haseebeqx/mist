@@ -20,7 +20,10 @@ pub use metal::{
     kv_spill_encryption_enabled, resolve_kv_ram_pages_per_layer, set_kv_spill_encryption,
     total_kv_spill_write_bytes, MetalBatchDecodeScratch, MetalDsaState, MetalGdpSnap,
     MetalGdpState, MetalModelState, MetalMtpScratch, MetalScratch, MetalVerifyScratch,
+    SharedMetalDsaPages,
 };
+
+use std::sync::Arc;
 
 use anyhow::Result;
 
@@ -49,6 +52,120 @@ pub struct StateSnapshot {
     pub dsa: Vec<DsaLayerState>,
     pub mtp_dsa: DsaLayerState,
     pub last_hidden_pre_norm: Vec<f32>,
+}
+
+/// Zero-copy Copy-on-Write (CoW) shared prefix state for concurrent Metal sessions.
+///
+/// Full `256`-token DSA and MTP-DSA prefix pages live once in immutable `Arc<SharedMetalDsaPages>`
+/// GPU slabs shared directly via each session's `ik_page_table` / `kv_page_table`. Only the small
+/// O(1) GDP recurrent state and the `< 256`-token partial tail are copied per restoring session.
+pub struct SharedPrefixMetalKv {
+    pub pos: usize,
+    pub gdp: Vec<GdpLayerState>,
+    pub dsa_pages: Vec<Option<Arc<SharedMetalDsaPages>>>,
+    pub dsa_tail: Vec<DsaLayerState>,
+    pub mtp_dsa_pages: Option<Arc<SharedMetalDsaPages>>,
+    pub mtp_dsa_tail: DsaLayerState,
+    pub last_hidden_pre_norm: Vec<f32>,
+}
+
+impl SharedPrefixMetalKv {
+    /// Bytes held on CPU (GDP recurrent states + `< 256`-token partial KV tails + hidden vector).
+    pub fn cpu_bytes(&self) -> usize {
+        let gdp_b: usize = self.gdp.iter().map(|g| g.memory_bytes()).sum();
+        let tail_b: usize = self.dsa_tail.iter().map(|d| d.memory_bytes()).sum();
+        gdp_b + tail_b + self.mtp_dsa_tail.memory_bytes() + self.last_hidden_pre_norm.len() * 4
+    }
+
+    /// Bytes held once in immutable GPU slabs (shared across all concurrent sessions).
+    pub fn gpu_pages_bytes(&self) -> usize {
+        let dsa_b: usize = self
+            .dsa_pages
+            .iter()
+            .filter_map(|p| p.as_ref().map(|s| s.total_bytes()))
+            .sum();
+        let mtp_b = self.mtp_dsa_pages.as_ref().map_or(0, |s| s.total_bytes());
+        dsa_b + mtp_b
+    }
+
+    /// Logical total size (CPU metadata/tails + shared GPU pages) for RAM-LRU budget checks.
+    pub fn approx_total_bytes(&self) -> usize {
+        self.cpu_bytes().saturating_add(self.gpu_pages_bytes())
+    }
+
+    /// Reconstruct a full serializable `StateSnapshot` on demand (used only when flushing a reused
+    /// CoW prefix entry to SSD under `WriteBack` / `WriteThrough`).
+    pub fn to_state_snapshot(&self) -> Result<StateSnapshot> {
+        let merge_layer = |shared: Option<&Arc<SharedMetalDsaPages>>,
+                           tail: &DsaLayerState|
+         -> Result<DsaLayerState> {
+            let full_toks = shared.map_or(0, |s| s.n_pages * MetalDsaState::PAGE_TOKENS);
+            let total_toks = full_toks + tail.len;
+            let hd = tail.head_dim;
+            let id = tail.idx_head_dim;
+            let mut k = memory::try_vec(total_toks * hd, 0.0f32, "CoW snapshot K")?;
+            let mut v = memory::try_vec(total_toks * hd, 0.0f32, "CoW snapshot V")?;
+            let mut ik = memory::try_vec(total_toks * id, 0.0f32, "CoW snapshot idx K")?;
+            if let Some(sh) = shared {
+                for pg in 0..sh.n_pages {
+                    let dst_tok = pg * MetalDsaState::PAGE_TOKENS;
+                    let k_base = pg * MetalDsaState::KV_FLOATS_PER_PAGE;
+                    let kdata =
+                        &sh.kv_slab.as_f32()[k_base..k_base + MetalDsaState::KV_FLOATS_PER_PAGE];
+                    k[dst_tok * hd..(dst_tok + MetalDsaState::PAGE_TOKENS) * hd]
+                        .copy_from_slice(&kdata[..MetalDsaState::K_FLOATS_PER_PAGE]);
+                    v[dst_tok * hd..(dst_tok + MetalDsaState::PAGE_TOKENS) * hd].copy_from_slice(
+                        &kdata[MetalDsaState::V_FLOAT_OFF
+                            ..MetalDsaState::V_FLOAT_OFF + MetalDsaState::V_FLOATS_PER_PAGE],
+                    );
+                    let i_base = pg * MetalDsaState::IK_FLOATS_PER_PAGE;
+                    let idata =
+                        &sh.ik_slab.as_f32()[i_base..i_base + MetalDsaState::IK_FLOATS_PER_PAGE];
+                    ik[dst_tok * id..(dst_tok + MetalDsaState::PAGE_TOKENS) * id]
+                        .copy_from_slice(idata);
+                }
+            }
+            if tail.len > 0 {
+                k[full_toks * hd..total_toks * hd].copy_from_slice(&tail.k_cache[..tail.len * hd]);
+                v[full_toks * hd..total_toks * hd].copy_from_slice(&tail.v_cache[..tail.len * hd]);
+                ik[full_toks * id..total_toks * id]
+                    .copy_from_slice(&tail.idx_k_cache[..tail.len * id]);
+            }
+            Ok(DsaLayerState {
+                len: total_toks,
+                head_dim: hd,
+                idx_head_dim: id,
+                k_cache: k,
+                v_cache: v,
+                idx_k_cache: ik,
+                charged_bytes: 0,
+            })
+        };
+
+        let mut dsa = memory::try_vec_with_capacity(self.dsa_tail.len(), "CoW snapshot DSA")?;
+        for (sh, tail) in self.dsa_pages.iter().zip(self.dsa_tail.iter()) {
+            dsa.push(merge_layer(sh.as_ref(), tail)?);
+        }
+        let mtp_dsa = merge_layer(self.mtp_dsa_pages.as_ref(), &self.mtp_dsa_tail)?;
+        let gdp = self
+            .gdp
+            .iter()
+            .map(clone_gdp_fallible)
+            .collect::<Result<Vec<_>>>()?;
+        let mut last_hidden_pre_norm = memory::try_vec(
+            self.last_hidden_pre_norm.len(),
+            0.0f32,
+            "CoW snapshot hidden",
+        )?;
+        last_hidden_pre_norm.copy_from_slice(&self.last_hidden_pre_norm);
+        Ok(StateSnapshot {
+            pos: self.pos,
+            gdp,
+            dsa,
+            mtp_dsa,
+            last_hidden_pre_norm,
+        })
+    }
 }
 
 impl ModelState {
@@ -383,6 +500,164 @@ impl ModelState {
         self.mtp_dsa = mtp_dsa;
         self.scratch.last_hidden_pre_norm = last_hidden_pre_norm;
         Ok(())
+    }
+
+    /// Capture an immutable zero-copy CoW prefix snapshot directly from Metal GPU state when at
+    /// least one full `256`-token page is present (`None` on CPU or `< 256`-token prefixes).
+    pub fn snapshot_cow(&self) -> Result<Option<Arc<SharedPrefixMetalKv>>> {
+        let Some(ref m) = self.metal else {
+            return Ok(None);
+        };
+        let has_full = m.dsa.iter().any(|d| d.len >= MetalDsaState::PAGE_TOKENS)
+            || m.mtp_dsa.len >= MetalDsaState::PAGE_TOKENS;
+        if !has_full {
+            return Ok(None);
+        }
+        let gdp = self.snapshot_gdp_only()?;
+        let copy_tail = |md: &MetalDsaState| -> Result<DsaLayerState> {
+            let full_toks = (md.len / MetalDsaState::PAGE_TOKENS) * MetalDsaState::PAGE_TOKENS;
+            let tail_len = md.len - full_toks;
+            let mut k = memory::try_vec(tail_len * md.head_dim, 0.0f32, "CoW tail K")?;
+            let mut v = memory::try_vec(tail_len * md.head_dim, 0.0f32, "CoW tail V")?;
+            let mut ik = memory::try_vec(tail_len * md.idx_dim, 0.0f32, "CoW tail idx K")?;
+            if tail_len > 0 {
+                md.copy_range_to_cpu(full_toks, tail_len, &mut k, &mut v, &mut ik);
+            }
+            Ok(DsaLayerState {
+                len: tail_len,
+                head_dim: md.head_dim,
+                idx_head_dim: md.idx_dim,
+                k_cache: k,
+                v_cache: v,
+                idx_k_cache: ik,
+                charged_bytes: 0,
+            })
+        };
+
+        let mut dsa_pages = memory::try_vec_with_capacity(m.dsa.len(), "CoW dsa pages")?;
+        let mut dsa_tail = memory::try_vec_with_capacity(m.dsa.len(), "CoW dsa tails")?;
+        for md in &m.dsa {
+            dsa_pages.push(md.export_shared_full_pages()?);
+            dsa_tail.push(copy_tail(md)?);
+        }
+        let mtp_dsa_pages = m.mtp_dsa.export_shared_full_pages()?;
+        let mtp_dsa_tail = copy_tail(&m.mtp_dsa)?;
+        let mut last_hidden_pre_norm = memory::try_vec(
+            self.scratch.last_hidden_pre_norm.len(),
+            0.0f32,
+            "CoW hidden pre-norm",
+        )?;
+        last_hidden_pre_norm.copy_from_slice(&self.scratch.last_hidden_pre_norm);
+
+        Ok(Some(Arc::new(SharedPrefixMetalKv {
+            pos: self.pos,
+            gdp,
+            dsa_pages,
+            dsa_tail,
+            mtp_dsa_pages,
+            mtp_dsa_tail,
+            last_hidden_pre_norm,
+        })))
+    }
+
+    /// Restore a `ModelState` zero-copy from a `SharedPrefixMetalKv`: attaches immutable full
+    /// `256`-token GPU pages directly into each DSA layer's page table (zero KV memcpy, zero
+    /// duplicate KV RAM) and copies only the O(1) GDP state + `< 256`-token partial tail.
+    pub fn restore_cow(&mut self, cow: &SharedPrefixMetalKv) -> Result<()> {
+        let Some(ref mut m) = self.metal else {
+            let snap = cow.to_state_snapshot()?;
+            return self.restore(&snap);
+        };
+        anyhow::ensure!(
+            m.gdp.len() == cow.gdp.len()
+                && m.dsa.len() == cow.dsa_pages.len()
+                && m.dsa.len() == cow.dsa_tail.len()
+                && self.scratch.last_hidden_pre_norm.len() == cow.last_hidden_pre_norm.len(),
+            "CoW prefix shape does not match model state"
+        );
+        self.pos = cow.pos;
+        for (mg, sg) in m.gdp.iter_mut().zip(cow.gdp.iter()) {
+            mg.q_head = sg.q_head as u32;
+            mg.k_head = sg.k_head as u32;
+            mg.v_head = sg.v_head as u32;
+            mg.q_conv.as_f32_mut().copy_from_slice(&sg.q_conv);
+            mg.k_conv.as_f32_mut().copy_from_slice(&sg.k_conv);
+            mg.v_conv.as_f32_mut().copy_from_slice(&sg.v_conv);
+            mg.ssm.as_f32_mut().copy_from_slice(&sg.ssm);
+        }
+
+        let attach_layer = |md: &mut MetalDsaState,
+                            pages: Option<&Arc<SharedMetalDsaPages>>,
+                            tail: &DsaLayerState|
+         -> Result<()> {
+            if let Some(sh) = pages {
+                md.attach_shared_prefix(Arc::clone(sh))?;
+            } else {
+                md.reset();
+            }
+            let base = md.len;
+            if tail.len > 0 {
+                md.copy_range_from_cpu(
+                    base,
+                    tail.len,
+                    &tail.k_cache[..tail.len * tail.head_dim],
+                    &tail.v_cache[..tail.len * tail.head_dim],
+                    &tail.idx_k_cache[..tail.len * tail.idx_head_dim],
+                )?;
+                md.len = base + tail.len;
+            }
+            Ok(())
+        };
+
+        for ((md, pages), tail) in m
+            .dsa
+            .iter_mut()
+            .zip(cow.dsa_pages.iter())
+            .zip(cow.dsa_tail.iter())
+        {
+            attach_layer(md, pages.as_ref(), tail)?;
+        }
+        attach_layer(
+            &mut m.mtp_dsa,
+            cow.mtp_dsa_pages.as_ref(),
+            &cow.mtp_dsa_tail,
+        )?;
+
+        for (cg, sg) in self.gdp.iter_mut().zip(cow.gdp.iter()) {
+            cg.q_head = sg.q_head;
+            cg.k_head = sg.k_head;
+            cg.v_head = sg.v_head;
+            cg.release_buffers();
+        }
+        for (cd, md) in self.dsa.iter_mut().zip(m.dsa.iter()) {
+            cd.len = md.len;
+            cd.release_buffers();
+        }
+        self.mtp_dsa.len = m.mtp_dsa.len;
+        self.mtp_dsa.release_buffers();
+        self.scratch
+            .last_hidden_pre_norm
+            .copy_from_slice(&cow.last_hidden_pre_norm);
+        Ok(())
+    }
+
+    /// Re-bind this leader session's full `256`-token KV pages onto `cow`'s immutable GPU slabs,
+    /// releasing duplicate private slabs so leader and concurrent followers share the exact same
+    /// physical pages zero-copy.
+    pub fn attach_cow_kv(&mut self, cow: &SharedPrefixMetalKv) -> Result<()> {
+        if self.metal.is_none() {
+            return Ok(());
+        }
+        self.restore_cow(cow)
+    }
+
+    /// Bytes of immutable prefix KV currently shared zero-copy (CoW) by this session.
+    pub fn cow_shared_kv_bytes(&self) -> usize {
+        let Some(ref m) = self.metal else {
+            return 0;
+        };
+        let dsa_b: usize = m.dsa.iter().map(|d| d.shared_cow_bytes()).sum();
+        dsa_b + m.mtp_dsa.shared_cow_bytes()
     }
 
     pub fn dsa_lens(&self) -> Vec<usize> {

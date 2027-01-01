@@ -52,6 +52,10 @@ use super::{
 const CONCURRENT_PREFILL_CHUNK: usize = 1024;
 /// Number of batched decode steps interleaved after each concurrent prefill chunk.
 const DECODE_STEPS_PER_PREFILL_CHUNK: usize = 2;
+/// Default maximum concurrent sessions eligible for batched speculative decoding (`mtp_batch`).
+/// Capped at `2` so `T_total = 2 * (1 + 1) = 4` stays inside a single 4-token `bf16_gemm_batch_k`
+/// / `flash_sampling_lm_k` tile (`grid.y == 1`) without doubling BF16 trunk DRAM reads.
+const DEFAULT_BATCH_MTP_MAX_SESSIONS: usize = 2;
 
 /// Queued stateless request waiting for an active session slot (or single-flight prefix leader).
 pub(super) struct PendingRequest {
@@ -250,6 +254,8 @@ struct ActiveSession {
 /// and `MemoryManager`-gated admission across concurrent production sessions.
 pub(super) struct ConcurrentScheduler {
     max_sessions: usize,
+    batch_mtp_max_sessions: usize,
+    batch_mtp_max_depth: usize,
     concurrent_prefill_chunk: usize,
     primary_state: Option<ModelState>,
     batch_scratch: Option<MetalBatchDecodeScratch>,
@@ -273,8 +279,28 @@ impl ConcurrentScheduler {
             .and_then(|v| v.parse::<usize>().ok())
             .map(|v| v.clamp(256, 4096))
             .unwrap_or(CONCURRENT_PREFILL_CHUNK);
+        let batch_mtp_disabled = std::env::var("MIST_NO_BATCH_MTP")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let batch_mtp_max_sessions = if batch_mtp_disabled {
+            0
+        } else {
+            std::env::var("MIST_BATCH_MTP_MAX_SESSIONS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|v| v.clamp(0, 8))
+                .unwrap_or(DEFAULT_BATCH_MTP_MAX_SESSIONS)
+                .min(max_sessions.max(1))
+        };
+        let batch_mtp_max_depth = std::env::var("MIST_BATCH_MTP_MAX_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.clamp(1, MAX_MTP_DEPTH))
+            .unwrap_or(1);
         Self {
             max_sessions: max_sessions.max(1),
+            batch_mtp_max_sessions,
+            batch_mtp_max_depth,
             concurrent_prefill_chunk,
             primary_state: Some(primary_state),
             batch_scratch: None,
@@ -397,8 +423,18 @@ impl ConcurrentScheduler {
     }
 
     fn has_prefilling_prefix_leader(&self, key: [u8; 32]) -> bool {
+        let pt = HiStatePrefixCache::RADIX_PAGE_TOKENS;
         self.active.iter().any(|s| {
-            matches!(s.phase, SessionPhase::Prefilling(_)) && s.first_page_key == Some(key)
+            if s.first_page_key != Some(key) {
+                return false;
+            }
+            match &s.phase {
+                SessionPhase::Prefilling(pf) => {
+                    let max_radix = (pf.formatted.token_ids.len().saturating_sub(1) / pt) * pt;
+                    pf.radix_saved_pos < max_radix
+                }
+                SessionPhase::Decoding(_) => false,
+            }
         })
     }
 
@@ -536,15 +572,17 @@ impl ConcurrentScheduler {
                 }
             };
 
-            let solo_mtp_eligible = is_primary
-                && self.active.is_empty()
-                && self.pending.is_empty()
-                && model.mtp.is_some();
+            let total_known_sessions = self.active.len() + 1 + self.pending.len();
+            let want_mtp = model.mtp.is_some()
+                && (is_primary
+                    || (self.batch_mtp_max_sessions >= 2
+                        && total_known_sessions <= self.batch_mtp_max_sessions
+                        && mem_mgr.snapshot().pressure_level == 0));
 
             let init_res = self.init_active_session(
                 request_id,
                 is_primary,
-                solo_mtp_eligible,
+                want_mtp,
                 pending_req,
                 &mut state,
                 model,
@@ -735,7 +773,12 @@ impl ConcurrentScheduler {
 
         let rem_prefix_len = formatted.token_ids.len().saturating_sub(1 + skipped);
         let chunk_env = std::env::var("MIST_PREFILL_CHUNK").ok();
-        let align_radix = chunk_env.is_none() && use_prefix_cache && prefix_cache.has_disk_cache();
+        let align_radix = chunk_env.is_none()
+            && use_prefix_cache
+            && (prefix_cache.has_disk_cache()
+                || (self.max_sessions > 1
+                    && state.metal.is_some()
+                    && std::env::var("MIST_NO_COW_KV").as_deref() != Ok("1")));
         let mut chunk_max = MAX_METAL_PREFILL_CHUNK;
         if let Some(v) = chunk_env.as_deref().and_then(|v| v.parse::<usize>().ok()) {
             chunk_max = v.clamp(MIN_PREFILL_CHUNK, 16_384);
@@ -906,15 +949,15 @@ impl ConcurrentScheduler {
                 );
                 self.rebalance_kv_caps();
             }
-        } else if decoding_indices.len() == 1 && self.active.len() == 1 && self.pending.is_empty() {
-            // Zero-regression B == 1 solo fast path (supports full MTP-3 + Bayes-SVIP!)
+        } else if decoding_indices.len() == 1 {
+            // Single decoding session (solo OR interleaved while another session prefills):
+            // keep full MTP-3 + SAM active instead of permanently desyncing `mtp_dsa`!
             let idx = decoding_indices[0];
             let outcome = self.step_solo_decode(idx, model, tokenizer, shutdown);
             self.handle_decode_retirement(idx, outcome, model);
         } else if !decoding_indices.is_empty() {
-            // Continuous batched decode across ALL decoding sessions (`B >= 2` on Metal,
-            // or `B == 1` while another session is prefilling)!
-            self.step_batched_decode(&decoding_indices, model, tokenizer);
+            // Continuous batched decode / batched speculative verification across `B >= 2` sessions!
+            self.step_batched_decode(&decoding_indices, model, tokenizer, mem_mgr, shutdown);
         }
 
         if self.active.len() <= 1 && self.pending.is_empty() {
@@ -1018,7 +1061,7 @@ impl ConcurrentScheduler {
                         prompt_ids,
                         &mut pf.radix_saved_pos,
                         &mut pf.radix_prev_key,
-                        &sess.state,
+                        &mut sess.state,
                         pt,
                         is_last_radix,
                         sess.req.lora.as_ref().map(|l| &l.fingerprint),
@@ -1076,7 +1119,7 @@ impl ConcurrentScheduler {
                             prompt_ids,
                             &mut pf.radix_saved_pos,
                             &mut pf.radix_prev_key,
-                            &sess.state,
+                            &mut sess.state,
                             pt,
                             true,
                             sess.req.lora.as_ref().map(|l| &l.fingerprint),
@@ -1241,31 +1284,14 @@ impl ConcurrentScheduler {
                         "MTP draft hidden snapshot",
                     )?;
                     let mut used_sam = false;
-                    let (proposals, drafts_run) = if sess.sampler.can_use_fast_greedy_argmax() {
-                        let sam_toks = sess.mtp.sam.draft(req_depth);
-                        if !sam_toks.is_empty() {
-                            used_sam = true;
-                            let mut props = memory::try_vec_with_capacity(
-                                sam_toks.len(),
-                                "SAM draft proposals",
-                            )?;
-                            for t in sam_toks {
-                                props.push(crate::sampler::DraftProposal::greedy(t));
-                            }
-                            (props, 0usize)
-                        } else {
-                            mtp.draft_chain(
-                                &model.params,
-                                &h_init,
-                                dec.next_token,
-                                req_depth,
-                                Some(&gate),
-                                &model.tok_embeddings,
-                                &model.output,
-                                &mut sess.state,
-                                &mut sess.sampler,
-                            )?
-                        }
+                    let sam_props = sess.mtp.sam.draft_proposals(
+                        &mut sess.sampler,
+                        req_depth,
+                        sess.mtp.ema_obs_acc[0],
+                    )?;
+                    let (proposals, drafts_run) = if !sam_props.is_empty() {
+                        used_sam = true;
+                        (sam_props, 0usize)
                     } else {
                         mtp.draft_chain(
                             &model.params,
@@ -1469,7 +1495,13 @@ impl ConcurrentScheduler {
                                 sess.mtp.ema_verify_ms[k] = min_k;
                             }
                         }
-                        if !used_sam {
+                        if used_sam {
+                            sess.mtp.sam.record_outcome(
+                                sess.sampler.cfg.temperature > 0.0,
+                                draft_k,
+                                accepted,
+                            );
+                        } else {
                             let tested = (accepted + 1).min(draft_k).min(3);
                             for d in 0..tested {
                                 let obs = if d < accepted { 1.0 } else { 0.0 };
@@ -1559,13 +1591,16 @@ impl ConcurrentScheduler {
         Ok(None)
     }
 
-    /// Continuous batched decode across all `Decoding` sessions (`B >= 2` on Metal, or `B == 1`
-    /// while another session is prefilling).
+    /// Continuous batched decode across all `Decoding` sessions (`B >= 2`), upgrading
+    /// automatically to unified batched speculative verification (`mtp_batch`: `MTP-3 + SAM`)
+    /// whenever `B <= batch_mtp_max_sessions`, `model.mtp.is_some()`, and memory pressure is 0.
     fn step_batched_decode<E: ExpertStore>(
         &mut self,
         decoding_indices: &[usize],
         model: &NemoChonkModel<'_, E>,
         tokenizer: &TekkenTokenizer,
+        mem_mgr: &Arc<MemoryManager>,
+        shutdown: &AtomicBool,
     ) {
         // 1. Emit each decoding session's current `next_token` and filter out finished/cancelled ones.
         let mut to_retire: Vec<(usize, FinishReason)> = Vec::new();
@@ -1612,21 +1647,24 @@ impl ConcurrentScheduler {
                 continue;
             }
             sess.sampler.record_generated_token(dec.next_token);
-            // Mark MTP unsynced once a session steps through the batched/interleaved decode path
-            // so `mtp_dsa` never diverges from `state.pos` when concurrent work is active.
-            sess.mtp.synced = false;
+            sess.mtp.sam.push(dec.next_token);
             live_indices.push(idx);
             step_tokens.push(dec.next_token);
         }
 
-        // 2. Run unified batched Metal forward pass for all remaining `live_indices`!
+        // 2. Ensure shared `MetalBatchDecodeScratch` (sized to cover `mtp_batch` verify rows).
         if !live_indices.is_empty() {
+            let target_scratch_rows = self
+                .max_sessions
+                .max(
+                    self.batch_mtp_max_sessions
+                        .saturating_mul(self.batch_mtp_max_depth + 1),
+                )
+                .clamp(2, 32);
             if live_indices.len() >= 2 && self.batch_scratch.is_none() {
-                match MetalBatchDecodeScratch::new(&model.params, self.max_sessions) {
+                match MetalBatchDecodeScratch::new(&model.params, target_scratch_rows) {
                     Ok(sc) => self.batch_scratch = Some(sc),
                     Err(err) => {
-                        // Graceful degradation: if batch scratch cannot be allocated under tight
-                        // RAM, fall back to sequential single-token stepping without failing requests!
                         if std::env::var_os("MIST_MEM_LOG").is_some() {
                             eprintln!(
                                 "[mist-sched] batch scratch alloc skipped ({err:#}); falling back to sequential step"
@@ -1636,61 +1674,120 @@ impl ConcurrentScheduler {
                 }
             }
 
-            // Collect disjoint mutable references to `state`, `sampler`, and per-session `lora`
-            // for `live_indices` (`live_indices` is strictly ascending).
-            let mut states_refs: Vec<&mut ModelState> = Vec::with_capacity(live_indices.len());
-            let mut sampler_refs: Vec<&mut Sampler> = Vec::with_capacity(live_indices.len());
-            let mut lora_refs: Vec<Option<&LoraAdapter>> = Vec::with_capacity(live_indices.len());
-            let mut cursor = 0usize;
-            let mut rest = self.active.as_mut_slice();
-            for &target_idx in &live_indices {
-                let rel = target_idx - cursor;
-                let (_, tail) = rest.split_at_mut(rel);
-                let (head, after) = tail.split_first_mut().unwrap();
-                states_refs.push(&mut head.state);
-                sampler_refs.push(&mut head.sampler);
-                lora_refs.push(head.req.lora.as_deref());
-                rest = after;
-                cursor = target_idx + 1;
-            }
+            // 2a. Batched Speculative Verification (`mtp_batch`: greedy B <= 2 by default so
+            //     `T_total <= 4` stays inside 1 BF16/FlashLM 4-token tile without doubling DRAM).
+            #[cfg(target_os = "macos")]
+            let try_batch_mtp = live_indices.len() >= 2
+                && self.active.len() <= self.batch_mtp_max_sessions
+                && self.pending.is_empty()
+                && model.mtp.is_some()
+                && self.batch_scratch.is_some()
+                && mem_mgr.snapshot().pressure_level == 0
+                && live_indices.iter().all(|&i| {
+                    self.active[i].state.metal.is_some()
+                        && self.active[i].sampler.can_use_fast_greedy_argmax()
+                        && !self.active[i]
+                            .req
+                            .lora
+                            .as_deref()
+                            .is_some_and(LoraAdapter::has_lm_head)
+                })
+                && live_indices
+                    .iter()
+                    .any(|&i| self.active[i].mtp.synced && self.active[i].sampler.mtp_allowed());
+            #[cfg(not(target_os = "macos"))]
+            let try_batch_mtp = false;
 
-            let batch_res = model.forward_decode_batch_and_sample_with_lora(
-                &mut states_refs,
-                &step_tokens,
-                &mut sampler_refs,
-                &lora_refs,
-                self.batch_scratch.as_mut(),
-            );
-            drop(lora_refs);
-            drop(states_refs);
-            drop(sampler_refs);
-
-            match batch_res {
-                Ok(next_toks) => {
-                    for (&idx, nt) in live_indices.iter().zip(next_toks) {
-                        let sess = &mut self.active[idx];
-                        let lp = sess.sampler.take_last_logprob();
-                        if let SessionPhase::Decoding(ref mut dec) = sess.phase {
-                            dec.next_token = nt;
-                            dec.next_logprob = lp;
+            if try_batch_mtp {
+                #[cfg(target_os = "macos")]
+                {
+                    let mtp_res = self.run_batched_mtp_step(
+                        &live_indices,
+                        &step_tokens,
+                        model,
+                        tokenizer,
+                        shutdown,
+                        &mut to_retire,
+                    );
+                    if let Err(err) = mtp_res {
+                        let msg = format!("{err:#}");
+                        let mut all_fail: Vec<(usize, Result<Option<FinishReason>>)> = live_indices
+                            .into_iter()
+                            .map(|i| (i, Err(anyhow::anyhow!(msg.clone()))))
+                            .collect();
+                        for (idx, reason) in to_retire {
+                            all_fail.push((idx, Ok(Some(reason))));
                         }
+                        all_fail.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                        for (idx, outcome) in all_fail {
+                            self.handle_decode_retirement(idx, outcome, model);
+                        }
+                        return;
                     }
                 }
-                Err(err) => {
-                    // Fail only the sessions in this batch cleanly (or retire in descending order)
-                    let msg = format!("{err:#}");
-                    let mut all_fail: Vec<(usize, Result<Option<FinishReason>>)> = live_indices
-                        .into_iter()
-                        .map(|i| (i, Err(anyhow::anyhow!(msg.clone()))))
-                        .collect();
-                    for (idx, reason) in to_retire {
-                        all_fail.push((idx, Ok(Some(reason))));
+            } else {
+                // 2b. Standard upgraded B >= 2 continuous batched decode (zero-sync GpuFullLayer
+                //     + Mixer || MoE overlap + concurrent DSA).
+                for &idx in &live_indices {
+                    self.active[idx].mtp.synced = false;
+                }
+
+                // Collect disjoint mutable references to `state`, `sampler`, and per-session `lora`
+                // for `live_indices` (`live_indices` is strictly ascending).
+                let mut states_refs: Vec<&mut ModelState> = Vec::with_capacity(live_indices.len());
+                let mut sampler_refs: Vec<&mut Sampler> = Vec::with_capacity(live_indices.len());
+                let mut lora_refs: Vec<Option<&LoraAdapter>> =
+                    Vec::with_capacity(live_indices.len());
+                let mut cursor = 0usize;
+                let mut rest = self.active.as_mut_slice();
+                for &target_idx in &live_indices {
+                    let rel = target_idx - cursor;
+                    let (_, tail) = rest.split_at_mut(rel);
+                    let (head, after) = tail.split_first_mut().unwrap();
+                    states_refs.push(&mut head.state);
+                    sampler_refs.push(&mut head.sampler);
+                    lora_refs.push(head.req.lora.as_deref());
+                    rest = after;
+                    cursor = target_idx + 1;
+                }
+
+                let batch_res = model.forward_decode_batch_and_sample_with_lora(
+                    &mut states_refs,
+                    &step_tokens,
+                    &mut sampler_refs,
+                    &lora_refs,
+                    self.batch_scratch.as_mut(),
+                );
+                drop(lora_refs);
+                drop(states_refs);
+                drop(sampler_refs);
+
+                match batch_res {
+                    Ok(next_toks) => {
+                        for (&idx, nt) in live_indices.iter().zip(next_toks) {
+                            let sess = &mut self.active[idx];
+                            let lp = sess.sampler.take_last_logprob();
+                            if let SessionPhase::Decoding(ref mut dec) = sess.phase {
+                                dec.next_token = nt;
+                                dec.next_logprob = lp;
+                            }
+                        }
                     }
-                    all_fail.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-                    for (idx, outcome) in all_fail {
-                        self.handle_decode_retirement(idx, outcome, model);
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        let mut all_fail: Vec<(usize, Result<Option<FinishReason>>)> = live_indices
+                            .into_iter()
+                            .map(|i| (i, Err(anyhow::anyhow!(msg.clone()))))
+                            .collect();
+                        for (idx, reason) in to_retire {
+                            all_fail.push((idx, Ok(Some(reason))));
+                        }
+                        all_fail.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                        for (idx, outcome) in all_fail {
+                            self.handle_decode_retirement(idx, outcome, model);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
@@ -1700,6 +1797,463 @@ impl ConcurrentScheduler {
         for (idx, reason) in to_retire {
             self.handle_decode_retirement(idx, Ok(Some(reason)), model);
         }
+    }
+
+    /// Unified batched speculative decode (`mtp_batch`) across `B >= 2` concurrent sessions:
+    /// 1. Each synced session drafts `0..=MAX_MTP_DEPTH` tokens via `SAM` (~0 ms) or GPU `MTP-3`
+    ///    (confidence-gated via `Bayes-SVIP`).
+    /// 2. All `T_total = sum(1 + k_i)` tokens execute in ONE unified Metal forward pass
+    ///    (`verify_multi_draft_batch_with_lora`), amortizing trunk weights & routed MoE experts
+    ///    across every concurrent session and draft step simultaneously.
+    /// 3. Each session independently verifies (`L-Exact` / `L-Dist`), rolls back GPU GDP snaps
+    ///    + DSA lens if rejected, and syncs its `mtp_dsa` KV cache.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_batched_mtp_step<E: ExpertStore>(
+        &mut self,
+        live_indices: &[usize],
+        step_tokens: &[u32],
+        model: &NemoChonkModel<'_, E>,
+        tokenizer: &TekkenTokenizer,
+        shutdown: &AtomicBool,
+        to_retire: &mut Vec<(usize, FinishReason)>,
+    ) -> Result<()> {
+        let mtp = model
+            .mtp
+            .as_ref()
+            .expect("run_batched_mtp_step requires model.mtp");
+        let max_rows = self.batch_scratch.as_ref().map_or(0, |sc| sc.max_batch);
+        let b = live_indices.len();
+
+        struct SessionDraftPrep {
+            base_pos: usize,
+            base_dsa_lens: Vec<usize>,
+            base_mtp_len: usize,
+            h_init: Vec<f32>,
+            proposals: Vec<crate::sampler::DraftProposal>,
+            used_sam: bool,
+            mtp_kv_already_synced: bool,
+            verify_batch: Vec<u32>,
+        }
+
+        let mut preps: Vec<SessionDraftPrep> = Vec::with_capacity(b);
+        let mut used_rows = 0usize;
+
+        for (bi, &idx) in live_indices.iter().enumerate() {
+            let sess = &mut self.active[idx];
+            let max_tokens = sess.req.sampling.max_tokens;
+            let generated = match &sess.phase {
+                SessionPhase::Decoding(dec) => dec.generated,
+                _ => max_tokens,
+            };
+            let remaining = max_tokens.saturating_sub(generated);
+            let base_pos = sess.state.pos;
+            let base_dsa_lens = sess.state.dsa_lens();
+            let base_mtp_len = sess.state.mtp_dsa_len();
+            let h_init = memory::try_clone_slice(
+                &sess.state.scratch.last_hidden_pre_norm,
+                "mtp_batch draft hidden",
+            )?;
+
+            let sessions_left = b - bi - 1;
+            let row_budget = max_rows.min(b.saturating_mul(self.batch_mtp_max_depth + 1));
+            let max_rows_for_me = row_budget.saturating_sub(used_rows + sessions_left).max(1);
+            let max_k_for_me = max_rows_for_me
+                .saturating_sub(1)
+                .min(self.batch_mtp_max_depth)
+                .min(MAX_MTP_DEPTH);
+
+            let mut proposals = Vec::new();
+            let mut used_sam = false;
+            let mut mtp_kv_already_synced = false;
+
+            if sess.mtp.synced && sess.sampler.mtp_allowed() && remaining >= 1 && max_k_for_me >= 1
+            {
+                let req_depth = if !sess.mtp.seen_depth[0] {
+                    0
+                } else {
+                    max_k_for_me.min(remaining)
+                };
+                if req_depth >= 1 {
+                    let cal = [
+                        (sess.mtp.ema_obs_acc[0] / sess.mtp.ema_pred_conf[0].max(0.1))
+                            .clamp(0.55, 1.15),
+                        (sess.mtp.ema_obs_acc[1] / sess.mtp.ema_pred_conf[1].max(0.1))
+                            .clamp(0.50, 1.15),
+                        (sess.mtp.ema_obs_acc[2] / sess.mtp.ema_pred_conf[2].max(0.1))
+                            .clamp(0.45, 1.15),
+                    ];
+                    let gate = crate::mtp::ConfidenceGate {
+                        ema_verify_ms: sess.mtp.ema_verify_ms,
+                        ema_draft_ms: sess.mtp.ema_draft_ms,
+                        cal,
+                        force_probe_depth: if sess.mtp.steps_since_k1 >= 10 {
+                            Some(1)
+                        } else {
+                            None
+                        },
+                    };
+                    let t_dr = Instant::now();
+                    let sam_props = sess.mtp.sam.draft_proposals(
+                        &mut sess.sampler,
+                        req_depth,
+                        sess.mtp.ema_obs_acc[0],
+                    )?;
+                    let (props, drafts_run) = if !sam_props.is_empty() {
+                        used_sam = true;
+                        (sam_props, 0usize)
+                    } else {
+                        mtp.draft_chain(
+                            &model.params,
+                            &h_init,
+                            step_tokens[bi],
+                            req_depth,
+                            Some(&gate),
+                            &model.tok_embeddings,
+                            &model.output,
+                            &mut sess.state,
+                            &mut sess.sampler,
+                        )?
+                    };
+                    if drafts_run > 0 {
+                        let ms_per_d = t_dr.elapsed().as_secs_f32() * 1000.0 / drafts_run as f32;
+                        sess.mtp.ema_draft_ms = 0.85 * sess.mtp.ema_draft_ms + 0.15 * ms_per_d;
+                    }
+                    if props.is_empty() {
+                        sess.mtp.steps_since_k1 += 1;
+                        mtp_kv_already_synced = true;
+                    } else {
+                        sess.mtp.steps_since_k1 = 0;
+                        proposals = props;
+                    }
+                }
+            }
+
+            let mut verify_batch = Vec::with_capacity(1 + proposals.len());
+            verify_batch.push(step_tokens[bi]);
+            for pr in &proposals {
+                verify_batch.push(pr.token);
+            }
+            used_rows += verify_batch.len();
+            preps.push(SessionDraftPrep {
+                base_pos,
+                base_dsa_lens,
+                base_mtp_len,
+                h_init,
+                proposals,
+                used_sam,
+                mtp_kv_already_synced,
+                verify_batch,
+            });
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            for &idx in live_indices {
+                to_retire.push((idx, FinishReason::Cancelled));
+            }
+            return Ok(());
+        }
+
+        let all_greedy = live_indices.iter().all(|&i| {
+            self.active[i].sampler.can_use_fast_greedy_argmax()
+                && !self.active[i]
+                    .req
+                    .lora
+                    .as_deref()
+                    .is_some_and(LoraAdapter::has_lm_head)
+        });
+
+        let token_group_slices: Vec<&[u32]> =
+            preps.iter().map(|p| p.verify_batch.as_slice()).collect();
+        let mut verify_h_all: Vec<Vec<Vec<f32>>> = (0..b)
+            .map(|_| Vec::with_capacity(MAX_MTP_DEPTH + 1))
+            .collect();
+
+        // Collect disjoint mutable state refs + LoRA refs for all `live_indices`.
+        let mut states_refs: Vec<&mut ModelState> = Vec::with_capacity(b);
+        let mut lora_refs: Vec<Option<&LoraAdapter>> = Vec::with_capacity(b);
+        let mut cursor = 0usize;
+        let mut rest = self.active.as_mut_slice();
+        for &target_idx in live_indices {
+            let rel = target_idx - cursor;
+            let (_, tail) = rest.split_at_mut(rel);
+            let (head, after) = tail.split_first_mut().unwrap();
+            states_refs.push(&mut head.state);
+            lora_refs.push(head.req.lora.as_deref());
+            rest = after;
+            cursor = target_idx + 1;
+        }
+
+        let t_vf = Instant::now();
+        let verify_out = model.verify_multi_draft_batch_with_lora(
+            &mut states_refs,
+            &token_group_slices,
+            &lora_refs,
+            all_greedy,
+            self.batch_scratch
+                .as_mut()
+                .expect("batch_scratch verified present"),
+            &mut verify_h_all,
+        )?;
+        let step_vf = t_vf.elapsed();
+        drop(lora_refs);
+        drop(states_refs);
+
+        // Per-session independent verification, rollback, MTP KV sync, and token emission!
+        let mut row_cursor = 0usize;
+        for (bi, (&idx, prep)) in live_indices.iter().zip(preps).enumerate() {
+            let t_i = prep.verify_batch.len();
+            let r0 = row_cursor;
+            row_cursor += t_i;
+            let draft_k = prep.proposals.len();
+            let sess = &mut self.active[idx];
+            let SessionPhase::Decoding(ref mut dec) = sess.phase else {
+                continue;
+            };
+            let max_tokens = sess.req.sampling.max_tokens;
+
+            if draft_k == 0 {
+                // Single-token row inside batched step (depth=0 calibration or confidence-gated k=0)
+                let (next_tok, next_lp) = match &verify_out {
+                    VerifyOutput::GreedyTokens(toks) => (toks[r0], None),
+                    VerifyOutput::FullLogits(logits) => {
+                        let tok = sess.sampler.sample(&logits[r0]);
+                        (tok, sess.sampler.take_last_logprob())
+                    }
+                };
+                dec.next_token = next_tok;
+                dec.next_logprob = next_lp;
+
+                let s1_ms = step_vf.as_secs_f32() * 1000.0;
+                if sess.mtp.synced {
+                    sess.mtp.depth_obs[0] += 1;
+                    if !sess.mtp.seen_depth[0] {
+                        sess.mtp.ema_verify_ms[0] = s1_ms;
+                        let ratios = [1.0f32, 1.43, 1.82, 2.20];
+                        for k in 1..=MAX_MTP_DEPTH {
+                            if !sess.mtp.seen_depth[k] {
+                                sess.mtp.ema_verify_ms[k] = s1_ms * ratios[k];
+                            }
+                        }
+                        sess.mtp.seen_depth[0] = true;
+                    } else {
+                        sess.mtp.ema_verify_ms[0] = 0.85 * sess.mtp.ema_verify_ms[0] + 0.15 * s1_ms;
+                    }
+                    if !prep.mtp_kv_already_synced {
+                        mtp.prefill_batch_kv(
+                            &model.params,
+                            &[prep.h_init],
+                            &[step_tokens[bi]],
+                            &model.tok_embeddings,
+                            &mut sess.state,
+                        )?;
+                    }
+                }
+                continue;
+            }
+
+            // Speculative verification for this session (`draft_k >= 1`)
+            let drafts: Vec<u32> = prep.proposals.iter().map(|p| p.token).collect();
+            let mut accepted = 0usize;
+            let mut correction_or_bonus = 0u32;
+            let mut correction_or_bonus_lp: Option<RawTokenLogprob> = None;
+            let mut draft_logprobs: Vec<Option<RawTokenLogprob>> = Vec::with_capacity(draft_k);
+            let mut rejected = false;
+            let mut stopped_at_eos = false;
+
+            match &verify_out {
+                VerifyOutput::GreedyTokens(target_toks) => {
+                    let row_toks = &target_toks[r0..r0 + t_i];
+                    for &d_tok in &drafts {
+                        if row_toks[accepted] == d_tok {
+                            draft_logprobs.push(None);
+                            accepted += 1;
+                            if d_tok == TOK_EOS {
+                                stopped_at_eos = true;
+                                break;
+                            }
+                            sess.sampler.record_generated_token(d_tok);
+                        } else {
+                            correction_or_bonus = row_toks[accepted];
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if !rejected && !stopped_at_eos {
+                        correction_or_bonus = row_toks[draft_k];
+                    }
+                }
+                VerifyOutput::FullLogits(all_logits) => {
+                    let row_logits = &all_logits[r0..r0 + t_i];
+                    for i in 0..draft_k {
+                        match sess
+                            .sampler
+                            .verify_draft_proposal(&prep.proposals[i], &row_logits[i])
+                        {
+                            Ok(_) => {
+                                draft_logprobs.push(sess.sampler.take_last_logprob());
+                                accepted += 1;
+                                if drafts[i] == TOK_EOS {
+                                    stopped_at_eos = true;
+                                    break;
+                                }
+                                sess.sampler.record_generated_token(drafts[i]);
+                            }
+                            Err(corr_tok) => {
+                                correction_or_bonus = corr_tok;
+                                correction_or_bonus_lp = sess.sampler.take_last_logprob();
+                                rejected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !rejected && !stopped_at_eos {
+                        correction_or_bonus = sess.sampler.sample(&row_logits[draft_k]);
+                        correction_or_bonus_lp = sess.sampler.take_last_logprob();
+                    }
+                }
+            }
+
+            let t_rb = Instant::now();
+            if accepted < draft_k {
+                let restored = sess.state.restore_gdp_from_metal_snap(accepted);
+                debug_assert!(restored, "Metal GDP verify snapshots must be present");
+                let mut new_lens =
+                    memory::try_vec_with_capacity(prep.base_dsa_lens.len(), "DSA rollback lens")?;
+                for &l in &prep.base_dsa_lens {
+                    new_lens.push(l + accepted + 1);
+                }
+                sess.state.truncate_dsa(&new_lens);
+                sess.state.pos = prep.base_pos + accepted + 1;
+                sess.state
+                    .scratch
+                    .last_hidden_pre_norm
+                    .copy_from_slice(&verify_h_all[bi][accepted]);
+            }
+            let step_rb = t_rb.elapsed();
+
+            let t_kv = Instant::now();
+            if prep.used_sam {
+                sess.state.truncate_mtp_dsa(prep.base_mtp_len);
+                let mut sync_h =
+                    memory::try_vec_with_capacity(accepted + 1, "SAM MTP KV sync hidden")?;
+                let mut sync_t =
+                    memory::try_vec_with_capacity(accepted + 1, "SAM MTP KV sync tokens")?;
+                sync_h.push(prep.h_init);
+                sync_t.push(step_tokens[bi]);
+                for j in 0..accepted {
+                    sync_h.push(memory::try_clone_slice(
+                        &verify_h_all[bi][j],
+                        "SAM MTP KV sync step hidden",
+                    )?);
+                    sync_t.push(drafts[j]);
+                }
+                mtp.prefill_batch_kv(
+                    &model.params,
+                    &sync_h,
+                    &sync_t,
+                    &model.tok_embeddings,
+                    &mut sess.state,
+                )?;
+            } else {
+                sess.state.truncate_mtp_dsa(prep.base_mtp_len + 1);
+                if accepted > 0 {
+                    mtp.prefill_batch_kv(
+                        &model.params,
+                        &verify_h_all[bi][..accepted],
+                        &drafts[..accepted],
+                        &model.tok_embeddings,
+                        &mut sess.state,
+                    )?;
+                }
+            }
+            let step_kv = t_kv.elapsed();
+
+            sess.mtp.steps += 1;
+            sess.mtp.drafted += draft_k as u64;
+            sess.mtp.accepted += accepted as u64;
+
+            let step_verify_ms = (step_vf + step_rb + step_kv).as_secs_f32() * 1000.0;
+            sess.mtp.depth_obs[draft_k] += 1;
+            if !sess.mtp.seen_depth[draft_k] {
+                sess.mtp.ema_verify_ms[draft_k] =
+                    0.65 * sess.mtp.ema_verify_ms[draft_k] + 0.35 * step_verify_ms;
+                sess.mtp.seen_depth[draft_k] = true;
+            } else {
+                let alpha = if sess.mtp.depth_obs[draft_k] <= 6 {
+                    0.30
+                } else {
+                    0.18
+                };
+                sess.mtp.ema_verify_ms[draft_k] =
+                    (1.0 - alpha) * sess.mtp.ema_verify_ms[draft_k] + alpha * step_verify_ms;
+            }
+            if sess.mtp.depth_obs[0] <= 3 && sess.mtp.depth_obs[1] >= 4 {
+                sess.mtp.ema_verify_ms[0] =
+                    sess.mtp.ema_verify_ms[0].min(sess.mtp.ema_verify_ms[1] / 1.38);
+            }
+            for k in 1..=MAX_MTP_DEPTH {
+                let min_k = sess.mtp.ema_verify_ms[k - 1] * 1.05;
+                if sess.mtp.ema_verify_ms[k] < min_k {
+                    sess.mtp.ema_verify_ms[k] = min_k;
+                }
+            }
+            if prep.used_sam {
+                sess.mtp
+                    .sam
+                    .record_outcome(sess.sampler.cfg.temperature > 0.0, draft_k, accepted);
+            } else {
+                let tested = (accepted + 1).min(draft_k).min(3);
+                for d in 0..tested {
+                    let obs = if d < accepted { 1.0 } else { 0.0 };
+                    sess.mtp.ema_pred_conf[d] =
+                        0.88 * sess.mtp.ema_pred_conf[d] + 0.12 * prep.proposals[d].confidence;
+                    sess.mtp.ema_obs_acc[d] = 0.88 * sess.mtp.ema_obs_acc[d] + 0.12 * obs;
+                }
+            }
+
+            let mut retired_reason: Option<FinishReason> = None;
+            for (i, &acc_tok) in drafts[..accepted].iter().enumerate() {
+                if acc_tok == TOK_EOS {
+                    dec.eos_emitted = true;
+                    retired_reason = Some(FinishReason::Stop);
+                    break;
+                }
+                dec.generated += 1;
+                sess.mtp.sam.push(acc_tok);
+                let lp = draft_logprobs.get_mut(i).and_then(Option::take);
+                let mut disconnected = false;
+                for delta in dec
+                    .parser
+                    .push_token_with_logprob(tokenizer, acc_tok, lp.as_ref())
+                {
+                    if sess.tx.send(GenerateEvent::Delta(delta)).is_err() {
+                        disconnected = true;
+                        break;
+                    }
+                }
+                if disconnected {
+                    retired_reason = Some(FinishReason::Cancelled);
+                    break;
+                }
+                if dec.parser.stop_hit() {
+                    retired_reason = Some(FinishReason::Stop);
+                    break;
+                }
+                if dec.generated >= max_tokens {
+                    retired_reason = Some(FinishReason::Length);
+                    break;
+                }
+            }
+
+            if let Some(reason) = retired_reason {
+                to_retire.push((idx, reason));
+            } else {
+                dec.next_token = correction_or_bonus;
+                dec.next_logprob = correction_or_bonus_lp;
+            }
+        }
+        Ok(())
     }
 
     fn handle_decode_retirement<E: ExpertStore>(
@@ -1776,6 +2330,7 @@ impl ConcurrentScheduler {
                                 .prefix_write_bytes
                                 .saturating_add(sess.state.kv_spill_write_bytes()),
                             state_bytes: sess.state.state_memory_bytes(),
+                            cow_shared_kv_bytes: sess.state.cow_shared_kv_bytes(),
                         };
                         self.retire_session_state(sess, model, Some(GenerateEvent::Done(stats)));
                     } else {

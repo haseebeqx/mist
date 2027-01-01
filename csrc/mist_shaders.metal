@@ -2646,15 +2646,33 @@ kernel void moe_verify_bucket_k(
         for (uint eid = 0u; eid < ne; eid++) {
             uint c = (uint)cnt_e[eid];
             if (c > 0u) {
-                MistVerifyBucketEntry ent;
-                ent.eid = eid;
-                ent.start_slot = slot_cursor;
-                ent.cnt = c;
-                ent._pad = 0u;
-                entries[n_u] = ent;
+                if (c <= 4u) {
+                    MistVerifyBucketEntry ent;
+                    ent.eid = eid;
+                    ent.start_slot = slot_cursor;
+                    ent.cnt = c;
+                    ent._pad = 0u;
+                    entries[n_u] = ent;
+                    n_u++;
+                } else {
+                    // Chunk any expert with `c > 4` into `<= 4`-slot entries so
+                    // `mxfp4_gather_indexed_verify_k` handles arbitrary batch sizes `T`
+                    // while staying strictly bit-exact with single-token `mxfp4_gemv_k`.
+                    uint off = 0u;
+                    while (off < c) {
+                        uint take = min(4u, c - off);
+                        MistVerifyBucketEntry ent;
+                        ent.eid = eid;
+                        ent.start_slot = slot_cursor + off;
+                        ent.cnt = take;
+                        ent._pad = 0u;
+                        entries[n_u] = ent;
+                        n_u++;
+                        off += take;
+                    }
+                }
                 cur_e[eid] = (ushort)slot_cursor;
                 slot_cursor += c;
-                n_u++;
             }
         }
         meta[0] = n_u;

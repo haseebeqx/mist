@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -31,6 +32,41 @@ pub struct MetalGdpState {
 struct KvSlab {
     buf: MtlBuf,
     n_pages: usize,
+}
+
+/// Immutable, `Arc`-shareable GPU KV pages (`n_pages` full `256`-token pages, strictly F32)
+/// enabling zero-copy Copy-on-Write (CoW) prefix sharing across concurrent sessions.
+///
+/// Charged once to `MemoryAccount::State` on creation and released automatically when the last
+/// referencing session and prefix-cache entry drop it.
+pub struct SharedMetalDsaPages {
+    pub n_pages: usize,
+    pub ik_slab: MtlBuf,
+    pub kv_slab: MtlBuf,
+    charged_bytes: u64,
+}
+
+impl SharedMetalDsaPages {
+    pub fn total_bytes(&self) -> usize {
+        self.ik_slab.byte_len() + self.kv_slab.byte_len()
+    }
+}
+
+impl Drop for SharedMetalDsaPages {
+    fn drop(&mut self) {
+        if self.charged_bytes > 0 {
+            memory::release_global(MemoryAccount::State, self.charged_bytes);
+            self.charged_bytes = 0;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageLoc {
+    /// Owned private page at `(slab_index, page_index_in_slab)`.
+    Private(usize, usize),
+    /// Immutable read-only page `page_idx` inside `MetalDsaState::shared_prefix` (CoW on write).
+    Shared(usize),
 }
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -120,11 +156,14 @@ pub struct MetalDsaState {
     pub head_dim: usize,
     pub idx_dim: usize,
     ik_slabs: Vec<KvSlab>,
-    ik_page_map: Vec<(usize, usize)>,
+    ik_page_map: Vec<PageLoc>,
+    free_ik_slots: Vec<(usize, usize)>,
     pub ik_page_table: MtlBuf,
     kv_slabs: Vec<KvSlab>,
-    kv_page_map: Vec<Option<(usize, usize)>>,
+    kv_page_map: Vec<Option<PageLoc>>,
     free_kv_slots: Vec<(usize, usize)>,
+    shared_prefix: Option<Arc<SharedMetalDsaPages>>,
+    shared_page_count: usize,
     ram_fifo: VecDeque<usize>,
     ram_kv_pages_allocated: usize,
     max_ram_kv_pages: usize,
@@ -216,8 +255,8 @@ impl MetalDsaState {
             for i in 0..init_pages {
                 ik_pt[i] = ik_base + (i * Self::IK_PAGE_BYTES) as u64;
                 kv_pt[i] = kv_base + (i * kv_pg_bytes) as u64;
-                ik_page_map.push((0usize, i));
-                kv_page_map.push(Some((0usize, i)));
+                ik_page_map.push(PageLoc::Private(0usize, i));
+                kv_page_map.push(Some(PageLoc::Private(0usize, i)));
                 if i > 0 {
                     ram_fifo.push_back(i);
                 }
@@ -234,6 +273,7 @@ impl MetalDsaState {
                 n_pages: init_pages,
             }],
             ik_page_map,
+            free_ik_slots: Vec::new(),
             ik_page_table,
             kv_slabs: vec![KvSlab {
                 buf: kv_slab0,
@@ -241,6 +281,8 @@ impl MetalDsaState {
             }],
             kv_page_map,
             free_kv_slots: Vec::new(),
+            shared_prefix: None,
+            shared_page_count: 0,
             ram_fifo,
             ram_kv_pages_allocated: init_pages,
             max_ram_kv_pages,
@@ -290,15 +332,31 @@ impl MetalDsaState {
             bail!("MTL kv page_table alloc failed ({new_pt_bytes} bytes)");
         };
         let kv_pg_bytes = self.kv_page_bytes();
+        let shared_ik_base = self
+            .shared_prefix
+            .as_ref()
+            .map_or(0u64, |s| s.ik_slab.gpu_addr());
+        let shared_kv_base = self
+            .shared_prefix
+            .as_ref()
+            .map_or(0u64, |s| s.kv_slab.gpu_addr());
         {
             let dst_ik = new_ik_pt.as_u64_mut();
-            for (pg, &(si, pi)) in self.ik_page_map.iter().enumerate() {
-                dst_ik[pg] = self.ik_slabs[si].buf.gpu_addr() + (pi * Self::IK_PAGE_BYTES) as u64;
+            for (pg, &loc) in self.ik_page_map.iter().enumerate() {
+                dst_ik[pg] = match loc {
+                    PageLoc::Private(si, pi) => {
+                        self.ik_slabs[si].buf.gpu_addr() + (pi * Self::IK_PAGE_BYTES) as u64
+                    }
+                    PageLoc::Shared(spi) => shared_ik_base + (spi * Self::IK_PAGE_BYTES) as u64,
+                };
             }
             let dst_kv = new_kv_pt.as_u64_mut();
             for (pg, slot) in self.kv_page_map.iter().enumerate() {
                 dst_kv[pg] = match *slot {
-                    Some((si, pi)) => self.kv_slabs[si].buf.gpu_addr() + (pi * kv_pg_bytes) as u64,
+                    Some(PageLoc::Private(si, pi)) => {
+                        self.kv_slabs[si].buf.gpu_addr() + (pi * kv_pg_bytes) as u64
+                    }
+                    Some(PageLoc::Shared(spi)) => shared_kv_base + (spi * kv_pg_bytes) as u64,
                     None => 0,
                 };
             }
@@ -310,9 +368,12 @@ impl MetalDsaState {
     }
 
     fn spill_kv_page_to_ssd(&mut self, vpg: usize) -> Result<(usize, usize)> {
-        let (vsi, vpi) = self.kv_page_map[vpg]
+        let PageLoc::Private(vsi, vpi) = self.kv_page_map[vpg]
             .take()
-            .context("evicted KV page must be in RAM")?;
+            .context("evicted KV page must be in RAM")?
+        else {
+            bail!("shared CoW prefix page must never be evicted to spill file");
+        };
         self.kv_page_table.as_u64_mut()[vpg] = 0;
 
         if self.spill_file.is_none() {
@@ -389,20 +450,44 @@ impl MetalDsaState {
         Ok((si, 0usize))
     }
 
-    /// Ensure logical capacity up to `need` tokens, protecting pages `>= (protect_from >> 8)`
-    /// from eviction while the current write batch is active.
-    pub fn ensure_cap_for_write(&mut self, need: usize, protect_from: usize) -> Result<()> {
-        if need <= self.cap {
-            return Ok(());
+    fn alloc_ik_slot(&mut self, label: &str) -> Result<(usize, usize)> {
+        if let Some(s) = self.free_ik_slots.pop() {
+            return Ok(s);
         }
-        let need_pages = need.div_ceil(Self::PAGE_TOKENS);
-        let protect_start_pg = protect_from >> Self::PAGE_SHIFT;
-        self.grow_page_tables(need_pages + 64)?;
+        let cur: usize = self.ik_slabs.iter().map(|s| s.n_pages).sum();
+        let slab_pages = if cur < 16 {
+            8
+        } else if cur < 32 {
+            16
+        } else if cur < 64 {
+            32
+        } else {
+            64
+        };
+        let bytes = (slab_pages * Self::IK_PAGE_BYTES) as u64;
+        self.charge_state(bytes, label)?;
+        let Some(slab_buf) = MtlBuf::alloc(slab_pages * Self::IK_PAGE_BYTES) else {
+            self.release_state(bytes);
+            bail!("MTL ik super-slab alloc failed ({bytes} bytes)");
+        };
+        let si = self.ik_slabs.len();
+        self.ik_slabs.push(KvSlab {
+            buf: slab_buf,
+            n_pages: slab_pages,
+        });
+        for pi in (1..slab_pages).rev() {
+            self.free_ik_slots.push((si, pi));
+        }
+        Ok((si, 0usize))
+    }
 
-        // 1. Grow Arena A (`idx_k`, always in RAM in progressive Super-Slabs)
-        while self.ik_page_map.len() < need_pages {
-            let cur = self.ik_page_map.len();
-            let slab_pages = if cur < 16 {
+    fn alloc_kv_slot(&mut self, protect_start_pg: usize) -> Result<(usize, usize)> {
+        if let Some(s) = self.free_kv_slots.pop() {
+            Ok(s)
+        } else if self.ram_kv_pages_allocated < self.max_ram_kv_pages {
+            let rem_budget = self.max_ram_kv_pages - self.ram_kv_pages_allocated;
+            let cur = self.ram_kv_pages_allocated;
+            let prog = if cur < 16 {
                 8
             } else if cur < 32 {
                 16
@@ -411,68 +496,274 @@ impl MetalDsaState {
             } else {
                 64
             };
-            let bytes = (slab_pages * Self::IK_PAGE_BYTES) as u64;
-            self.charge_state(bytes, "Metal ik super-slab")?;
-            let Some(slab_buf) = MtlBuf::alloc(slab_pages * Self::IK_PAGE_BYTES) else {
-                self.release_state(bytes);
-                bail!("MTL ik super-slab alloc failed ({bytes} bytes)");
-            };
-            let base_addr = slab_buf.gpu_addr();
-            let si = self.ik_slabs.len();
-            self.ik_slabs.push(KvSlab {
-                buf: slab_buf,
-                n_pages: slab_pages,
-            });
+            let slab_pages = prog.min(rem_budget).max(1);
+            self.alloc_kv_slab(slab_pages, "Metal kv super-slab")
+        } else if let Some(&front) = self.ram_fifo.front() {
+            if front < protect_start_pg && front > 0 && protect_start_pg >= 8 {
+                let vpg = self.ram_fifo.pop_front().unwrap();
+                self.spill_kv_page_to_ssd(vpg)
+            } else {
+                self.alloc_kv_slab(8, "Metal kv temp slab")
+            }
+        } else {
+            self.alloc_kv_slab(8, "Metal kv fallback slab")
+        }
+    }
+
+    /// Copy-on-Write materialize a read-only shared prefix page `pg` into private owned slabs
+    /// before any write touches tokens inside `pg`.
+    fn materialize_cow_page(&mut self, pg: usize, protect_start_pg: usize) -> Result<()> {
+        let is_shared_ik = matches!(self.ik_page_map.get(pg), Some(PageLoc::Shared(_)));
+        let is_shared_kv = matches!(self.kv_page_map.get(pg), Some(Some(PageLoc::Shared(_))));
+        if !is_shared_ik && !is_shared_kv {
+            return Ok(());
+        }
+        let spi = match self.ik_page_map[pg] {
+            PageLoc::Shared(idx) => idx,
+            PageLoc::Private(_, _) => match self.kv_page_map[pg] {
+                Some(PageLoc::Shared(idx)) => idx,
+                _ => return Ok(()),
+            },
+        };
+        let (isi, ipi) = self.alloc_ik_slot("Metal CoW ik page")?;
+        let (ksi, kpi) = self.alloc_kv_slot(protect_start_pg)?;
+        let shared = self
+            .shared_prefix
+            .as_ref()
+            .context("shared CoW prefix missing during materialization")?;
+        let ik_src_off = spi * Self::IK_PAGE_BYTES;
+        let ik_dst_off = ipi * Self::IK_PAGE_BYTES;
+        self.ik_slabs[isi].buf.as_bytes_mut()[ik_dst_off..ik_dst_off + Self::IK_PAGE_BYTES]
+            .copy_from_slice(
+                &shared.ik_slab.as_bytes()[ik_src_off..ik_src_off + Self::IK_PAGE_BYTES],
+            );
+
+        let kv_pg_bytes = self.kv_page_bytes();
+        let kv_src_off = spi * kv_pg_bytes;
+        let kv_dst_off = kpi * kv_pg_bytes;
+        self.kv_slabs[ksi].buf.as_bytes_mut()[kv_dst_off..kv_dst_off + kv_pg_bytes]
+            .copy_from_slice(&shared.kv_slab.as_bytes()[kv_src_off..kv_src_off + kv_pg_bytes]);
+
+        let ik_addr = self.ik_slabs[isi].buf.gpu_addr() + (ipi * Self::IK_PAGE_BYTES) as u64;
+        let kv_addr = self.kv_slabs[ksi].buf.gpu_addr() + (kpi * kv_pg_bytes) as u64;
+        self.ik_page_map[pg] = PageLoc::Private(isi, ipi);
+        self.kv_page_map[pg] = Some(PageLoc::Private(ksi, kpi));
+        self.ik_page_table.as_u64_mut()[pg] = ik_addr;
+        self.kv_page_table.as_u64_mut()[pg] = kv_addr;
+        if pg > 0 {
+            self.ram_fifo.push_back(pg);
+        }
+        self.shared_page_count = self.shared_page_count.saturating_sub(1);
+        if self.shared_page_count == 0 {
+            self.shared_prefix = None;
+        }
+        Ok(())
+    }
+
+    /// Attach `shared` immutable `256`-token prefix pages zero-copy (CoW) as logical pages
+    /// `0..shared.n_pages`. Reclaims private slab slots into `free_*_slots` for immediate reuse
+    /// by tail/generated tokens.
+    pub fn attach_shared_prefix(&mut self, shared: Arc<SharedMetalDsaPages>) -> Result<()> {
+        let n = shared.n_pages;
+        self.reset();
+        if n == 0 {
+            return Ok(());
+        }
+        self.grow_page_tables(n + 64)?;
+
+        // Reclaim all `0..init_pages` private slots from slab 0 so tail/decode tokens reuse them
+        // without allocating an extra private slab.
+        self.free_ik_slots.clear();
+        self.free_kv_slots.clear();
+        for pi in (0..self.init_pages).rev() {
+            self.free_ik_slots.push((0usize, pi));
+            self.free_kv_slots.push((0usize, pi));
+        }
+        self.ram_fifo.clear();
+        self.ik_page_map.clear();
+        self.kv_page_map.clear();
+
+        let ik_base = shared.ik_slab.gpu_addr();
+        let kv_base = shared.kv_slab.gpu_addr();
+        let kv_pg_bytes = self.kv_page_bytes();
+        {
             let ik_pt = self.ik_page_table.as_u64_mut();
-            for pi in 0..slab_pages {
-                let pg = self.ik_page_map.len();
-                if pg >= self.page_table_cap {
-                    break;
-                }
-                ik_pt[pg] = base_addr + (pi * Self::IK_PAGE_BYTES) as u64;
-                self.ik_page_map.push((si, pi));
+            let kv_pt = self.kv_page_table.as_u64_mut();
+            for pg in 0..n {
+                ik_pt[pg] = ik_base + (pg * Self::IK_PAGE_BYTES) as u64;
+                kv_pt[pg] = kv_base + (pg * kv_pg_bytes) as u64;
+                self.ik_page_map.push(PageLoc::Shared(pg));
+                self.kv_page_map.push(Some(PageLoc::Shared(pg)));
+            }
+        }
+        self.shared_prefix = Some(shared);
+        self.shared_page_count = n;
+        self.cap = n * Self::PAGE_TOKENS;
+        self.len = n * Self::PAGE_TOKENS;
+        Ok(())
+    }
+
+    /// Export full `256`-token pages `0..(self.len / 256)` into an immutable `SharedMetalDsaPages`
+    /// slab suitable for zero-copy CoW sharing across concurrent sessions.
+    pub fn export_shared_full_pages(&self) -> Result<Option<Arc<SharedMetalDsaPages>>> {
+        let n_full = self.len / Self::PAGE_TOKENS;
+        if n_full == 0 {
+            return Ok(None);
+        }
+        if let Some(ref existing) = self.shared_prefix {
+            if existing.n_pages == n_full
+                && self.shared_page_count == n_full
+                && (0..n_full).all(|pg| {
+                    matches!(self.ik_page_map.get(pg), Some(PageLoc::Shared(spi)) if *spi == pg)
+                        && matches!(self.kv_page_map.get(pg), Some(Some(PageLoc::Shared(spi))) if *spi == pg)
+                })
+            {
+                return Ok(Some(Arc::clone(existing)));
             }
         }
 
-        // 2. Grow Arena B (`K+V`, Tier-1 RAM Super-Slabs up to `max_ram_kv_pages`, then NVMe spill!)
         let kv_pg_bytes = self.kv_page_bytes();
-        while self.kv_page_map.len() < need_pages {
-            let pg = self.kv_page_map.len();
-            let slot = if let Some(s) = self.free_kv_slots.pop() {
-                s
-            } else if self.ram_kv_pages_allocated < self.max_ram_kv_pages {
-                let rem_budget = self.max_ram_kv_pages - self.ram_kv_pages_allocated;
-                let cur = self.ram_kv_pages_allocated;
-                let prog = if cur < 16 {
-                    8
-                } else if cur < 32 {
-                    16
-                } else if cur < 64 {
-                    32
-                } else {
-                    64
-                };
-                let slab_pages = prog.min(rem_budget).max(1);
-                self.alloc_kv_slab(slab_pages, "Metal kv super-slab")?
-            } else if let Some(&front) = self.ram_fifo.front() {
-                if front < protect_start_pg && front > 0 && protect_start_pg >= 8 {
-                    let vpg = self.ram_fifo.pop_front().unwrap();
-                    self.spill_kv_page_to_ssd(vpg)?
-                } else {
-                    self.alloc_kv_slab(8, "Metal kv temp slab")?
+        let ik_total = n_full * Self::IK_PAGE_BYTES;
+        let kv_total = n_full * kv_pg_bytes;
+        let total_bytes = (ik_total + kv_total) as u64;
+        memory::charge_global(
+            MemoryAccount::State,
+            total_bytes,
+            "CoW shared prefix KV pages",
+        )?;
+        let alloc_both = || -> Option<(MtlBuf, MtlBuf)> {
+            Some((MtlBuf::alloc(ik_total)?, MtlBuf::alloc(kv_total)?))
+        };
+        let Some((mut ik_slab, mut kv_slab)) = alloc_both() else {
+            memory::release_global(MemoryAccount::State, total_bytes);
+            bail!("MTL CoW shared prefix KV alloc failed ({total_bytes} bytes)");
+        };
+
+        let mut spill_k = Vec::new();
+        let mut spill_v = Vec::new();
+        let mut spill_ik = Vec::new();
+        for pg in 0..n_full {
+            let ik_dst_off = pg * Self::IK_PAGE_BYTES;
+            match self.ik_page_map[pg] {
+                PageLoc::Private(si, pi) => {
+                    let src_off = pi * Self::IK_PAGE_BYTES;
+                    ik_slab.as_bytes_mut()[ik_dst_off..ik_dst_off + Self::IK_PAGE_BYTES]
+                        .copy_from_slice(
+                            &self.ik_slabs[si].buf.as_bytes()
+                                [src_off..src_off + Self::IK_PAGE_BYTES],
+                        );
                 }
-            } else {
-                self.alloc_kv_slab(8, "Metal kv fallback slab")?
-            };
-            let (si, pi) = slot;
-            self.kv_page_table.as_u64_mut()[pg] =
-                self.kv_slabs[si].buf.gpu_addr() + (pi * kv_pg_bytes) as u64;
-            self.kv_page_map.push(Some((si, pi)));
-            if pg > 0 {
-                self.ram_fifo.push_back(pg);
+                PageLoc::Shared(spi) => {
+                    let sh = self
+                        .shared_prefix
+                        .as_ref()
+                        .context("shared prefix missing on export")?;
+                    let src_off = spi * Self::IK_PAGE_BYTES;
+                    ik_slab.as_bytes_mut()[ik_dst_off..ik_dst_off + Self::IK_PAGE_BYTES]
+                        .copy_from_slice(
+                            &sh.ik_slab.as_bytes()[src_off..src_off + Self::IK_PAGE_BYTES],
+                        );
+                }
+            }
+
+            let kv_dst_off = pg * kv_pg_bytes;
+            match self.kv_page_map[pg] {
+                Some(PageLoc::Private(si, pi)) => {
+                    let src_off = pi * kv_pg_bytes;
+                    kv_slab.as_bytes_mut()[kv_dst_off..kv_dst_off + kv_pg_bytes].copy_from_slice(
+                        &self.kv_slabs[si].buf.as_bytes()[src_off..src_off + kv_pg_bytes],
+                    );
+                }
+                Some(PageLoc::Shared(spi)) => {
+                    let sh = self
+                        .shared_prefix
+                        .as_ref()
+                        .context("shared prefix missing on export")?;
+                    let src_off = spi * kv_pg_bytes;
+                    kv_slab.as_bytes_mut()[kv_dst_off..kv_dst_off + kv_pg_bytes]
+                        .copy_from_slice(&sh.kv_slab.as_bytes()[src_off..src_off + kv_pg_bytes]);
+                }
+                None => {
+                    if spill_k.is_empty() {
+                        spill_k.resize(Self::K_FLOATS_PER_PAGE, 0.0f32);
+                        spill_v.resize(Self::V_FLOATS_PER_PAGE, 0.0f32);
+                        spill_ik.resize(Self::IK_FLOATS_PER_PAGE, 0.0f32);
+                    }
+                    self.copy_range_to_cpu(
+                        pg * Self::PAGE_TOKENS,
+                        Self::PAGE_TOKENS,
+                        &mut spill_k,
+                        &mut spill_v,
+                        &mut spill_ik,
+                    );
+                    let dst_f = &mut kv_slab.as_f32_mut()
+                        [pg * Self::KV_FLOATS_PER_PAGE..(pg + 1) * Self::KV_FLOATS_PER_PAGE];
+                    dst_f[..Self::K_FLOATS_PER_PAGE].copy_from_slice(&spill_k);
+                    dst_f[Self::V_FLOAT_OFF..Self::V_FLOAT_OFF + Self::V_FLOATS_PER_PAGE]
+                        .copy_from_slice(&spill_v);
+                }
             }
         }
-        self.cap = self.kv_page_map.len() * Self::PAGE_TOKENS;
+
+        Ok(Some(Arc::new(SharedMetalDsaPages {
+            n_pages: n_full,
+            ik_slab,
+            kv_slab,
+            charged_bytes: total_bytes,
+        })))
+    }
+
+    /// Bytes of immutable prefix KV currently shared zero-copy (CoW) by this layer.
+    #[inline]
+    pub fn shared_cow_bytes(&self) -> usize {
+        self.shared_page_count * Self::PAGE_BYTES
+    }
+
+    /// Ensure logical capacity up to `need` tokens, protecting pages `>= (protect_from >> 8)`
+    /// from eviction while the current write batch is active and Copy-on-Write materializing
+    /// any shared prefix page overlapped by `[protect_from, need)`.
+    pub fn ensure_cap_for_write(&mut self, need: usize, protect_from: usize) -> Result<()> {
+        let need_pages = need.max(1).div_ceil(Self::PAGE_TOKENS);
+        let protect_start_pg = protect_from >> Self::PAGE_SHIFT;
+
+        if need > self.cap {
+            self.grow_page_tables(need_pages + 64)?;
+
+            // 1. Grow Arena A (`idx_k`, always in RAM in progressive Super-Slabs)
+            while self.ik_page_map.len() < need_pages {
+                let (si, pi) = self.alloc_ik_slot("Metal ik super-slab")?;
+                let pg = self.ik_page_map.len();
+                self.ik_page_table.as_u64_mut()[pg] =
+                    self.ik_slabs[si].buf.gpu_addr() + (pi * Self::IK_PAGE_BYTES) as u64;
+                self.ik_page_map.push(PageLoc::Private(si, pi));
+            }
+
+            // 2. Grow Arena B (`K+V`, Tier-1 RAM Super-Slabs up to `max_ram_kv_pages`, then NVMe spill!)
+            let kv_pg_bytes = self.kv_page_bytes();
+            while self.kv_page_map.len() < need_pages {
+                let pg = self.kv_page_map.len();
+                let (si, pi) = self.alloc_kv_slot(protect_start_pg)?;
+                self.kv_page_table.as_u64_mut()[pg] =
+                    self.kv_slabs[si].buf.gpu_addr() + (pi * kv_pg_bytes) as u64;
+                self.kv_page_map.push(Some(PageLoc::Private(si, pi)));
+                if pg > 0 {
+                    self.ram_fifo.push_back(pg);
+                }
+            }
+            self.cap = self.kv_page_map.len() * Self::PAGE_TOKENS;
+        }
+
+        // 3. Copy-on-Write materialize any shared prefix page touched by `[protect_from, need)`.
+        if self.shared_page_count > 0 && protect_from < need {
+            let end_pg = need_pages.min(self.ik_page_map.len());
+            for pg in protect_start_pg..end_pg {
+                if matches!(self.ik_page_map[pg], PageLoc::Shared(_))
+                    || matches!(self.kv_page_map[pg], Some(PageLoc::Shared(_)))
+                {
+                    self.materialize_cow_page(pg, protect_start_pg)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -508,10 +799,15 @@ impl MetalDsaState {
         let pg = pos >> Self::PAGE_SHIFT;
         let off = pos & Self::PAGE_MASK;
         let kv_pg_bytes = self.kv_page_bytes();
-        let (ksi, kpi) =
-            self.kv_page_map[pg].expect("write target KV page must be resident in RAM");
+        let PageLoc::Private(ksi, kpi) =
+            self.kv_page_map[pg].expect("write target KV page must be resident in RAM")
+        else {
+            panic!("write_targets called on shared CoW page {pg} without ensure_cap_for_write");
+        };
         let k_base = kpi * kv_pg_bytes;
-        let (isi, ipi) = self.ik_page_map[pg];
+        let PageLoc::Private(isi, ipi) = self.ik_page_map[pg] else {
+            panic!("write_targets called on shared CoW ik page {pg} without ensure_cap_for_write");
+        };
         let i_base = ipi * Self::IK_PAGE_BYTES;
         (
             self.kv_slabs[ksi].buf.raw(),
@@ -544,7 +840,7 @@ impl MetalDsaState {
         let mut seen_missing = HashMap::<usize, ()>::new();
 
         let visit_slice = |slice: &[u32],
-                           kv_map: &[Option<(usize, usize)>],
+                           kv_map: &[Option<PageLoc>],
                            apfs_cache: &HashMap<usize, Box<[u8; 16384]>>,
                            tok_to_slot: &mut HashMap<u32, u32>,
                            unique_toks: &mut Vec<u32>,
@@ -706,45 +1002,76 @@ impl MetalDsaState {
             let off = pos & Self::PAGE_MASK;
             let take = (count - done).min(Self::PAGE_TOKENS - off);
 
-            let (isi, ipi) = self.ik_page_map[pg];
-            let ibase = ipi * Self::IK_FLOATS_PER_PAGE;
-            let idata = &self.ik_slabs[isi].buf.as_f32()[ibase..ibase + Self::IK_FLOATS_PER_PAGE];
-            ik_out[done * self.idx_dim..(done + take) * self.idx_dim]
-                .copy_from_slice(&idata[off * self.idx_dim..(off + take) * self.idx_dim]);
+            match self.ik_page_map[pg] {
+                PageLoc::Private(isi, ipi) => {
+                    let ibase = ipi * Self::IK_FLOATS_PER_PAGE;
+                    let idata =
+                        &self.ik_slabs[isi].buf.as_f32()[ibase..ibase + Self::IK_FLOATS_PER_PAGE];
+                    ik_out[done * self.idx_dim..(done + take) * self.idx_dim]
+                        .copy_from_slice(&idata[off * self.idx_dim..(off + take) * self.idx_dim]);
+                }
+                PageLoc::Shared(spi) => {
+                    let sh = self
+                        .shared_prefix
+                        .as_ref()
+                        .expect("shared CoW prefix missing");
+                    let ibase = spi * Self::IK_FLOATS_PER_PAGE;
+                    let idata = &sh.ik_slab.as_f32()[ibase..ibase + Self::IK_FLOATS_PER_PAGE];
+                    ik_out[done * self.idx_dim..(done + take) * self.idx_dim]
+                        .copy_from_slice(&idata[off * self.idx_dim..(off + take) * self.idx_dim]);
+                }
+            }
 
-            if let Some((ksi, kpi)) = self.kv_page_map[pg] {
-                let kbase = kpi * Self::KV_FLOATS_PER_PAGE;
-                let kdata =
-                    &self.kv_slabs[ksi].buf.as_f32()[kbase..kbase + Self::KV_FLOATS_PER_PAGE];
-                k_out[done * self.head_dim..(done + take) * self.head_dim]
-                    .copy_from_slice(&kdata[off * self.head_dim..(off + take) * self.head_dim]);
-                v_out[done * self.head_dim..(done + take) * self.head_dim].copy_from_slice(
-                    &kdata[Self::V_FLOAT_OFF + off * self.head_dim
-                        ..Self::V_FLOAT_OFF + (off + take) * self.head_dim],
-                );
-            } else {
-                let file = self.spill_file.as_ref().expect("spill file missing");
-                if spill_buf.len() < take * tok_bytes {
-                    spill_buf.resize(take * tok_bytes, 0);
+            match self.kv_page_map[pg] {
+                Some(PageLoc::Private(ksi, kpi)) => {
+                    let kbase = kpi * Self::KV_FLOATS_PER_PAGE;
+                    let kdata =
+                        &self.kv_slabs[ksi].buf.as_f32()[kbase..kbase + Self::KV_FLOATS_PER_PAGE];
+                    k_out[done * self.head_dim..(done + take) * self.head_dim]
+                        .copy_from_slice(&kdata[off * self.head_dim..(off + take) * self.head_dim]);
+                    v_out[done * self.head_dim..(done + take) * self.head_dim].copy_from_slice(
+                        &kdata[Self::V_FLOAT_OFF + off * self.head_dim
+                            ..Self::V_FLOAT_OFF + (off + take) * self.head_dim],
+                    );
                 }
-                let byte_off =
-                    (pg as u64) * (kv_pg_bytes as u64) + (off as u64) * (tok_bytes as u64);
-                #[cfg(unix)]
-                file.read_exact_at(&mut spill_buf[..take * tok_bytes], byte_off)
-                    .expect("NVMe KV copy_range_to_cpu pread failed");
-                if let Some(ref cipher) = self.spill_cipher {
-                    cipher
-                        .xor_at_offset(byte_off, &mut spill_buf[..take * tok_bytes])
-                        .expect("NVMe KV spill decrypt failed");
+                Some(PageLoc::Shared(spi)) => {
+                    let sh = self
+                        .shared_prefix
+                        .as_ref()
+                        .expect("shared CoW prefix missing");
+                    let kbase = spi * Self::KV_FLOATS_PER_PAGE;
+                    let kdata = &sh.kv_slab.as_f32()[kbase..kbase + Self::KV_FLOATS_PER_PAGE];
+                    k_out[done * self.head_dim..(done + take) * self.head_dim]
+                        .copy_from_slice(&kdata[off * self.head_dim..(off + take) * self.head_dim]);
+                    v_out[done * self.head_dim..(done + take) * self.head_dim].copy_from_slice(
+                        &kdata[Self::V_FLOAT_OFF + off * self.head_dim
+                            ..Self::V_FLOAT_OFF + (off + take) * self.head_dim],
+                    );
                 }
-                let f32s = unsafe {
-                    std::slice::from_raw_parts(spill_buf.as_ptr() as *const f32, take * 512)
-                };
-                for t in 0..take {
-                    let s = t * 512;
-                    let d = (done + t) * self.head_dim;
-                    k_out[d..d + self.head_dim].copy_from_slice(&f32s[s..s + 256]);
-                    v_out[d..d + self.head_dim].copy_from_slice(&f32s[s + 256..s + 512]);
+                None => {
+                    let file = self.spill_file.as_ref().expect("spill file missing");
+                    if spill_buf.len() < take * tok_bytes {
+                        spill_buf.resize(take * tok_bytes, 0);
+                    }
+                    let byte_off =
+                        (pg as u64) * (kv_pg_bytes as u64) + (off as u64) * (tok_bytes as u64);
+                    #[cfg(unix)]
+                    file.read_exact_at(&mut spill_buf[..take * tok_bytes], byte_off)
+                        .expect("NVMe KV copy_range_to_cpu pread failed");
+                    if let Some(ref cipher) = self.spill_cipher {
+                        cipher
+                            .xor_at_offset(byte_off, &mut spill_buf[..take * tok_bytes])
+                            .expect("NVMe KV spill decrypt failed");
+                    }
+                    let f32s = unsafe {
+                        std::slice::from_raw_parts(spill_buf.as_ptr() as *const f32, take * 512)
+                    };
+                    for t in 0..take {
+                        let s = t * 512;
+                        let d = (done + t) * self.head_dim;
+                        k_out[d..d + self.head_dim].copy_from_slice(&f32s[s..s + 256]);
+                        v_out[d..d + self.head_dim].copy_from_slice(&f32s[s + 256..s + 512]);
+                    }
                 }
             }
             done += take;
@@ -768,14 +1095,20 @@ impl MetalDsaState {
             self.ensure_cap_for_write(pos + take, pos)?;
             let pg = pos >> Self::PAGE_SHIFT;
 
-            let (isi, ipi) = self.ik_page_map[pg];
+            let PageLoc::Private(isi, ipi) = self.ik_page_map[pg] else {
+                bail!("copy_range_from_cpu encountered unmaterialized CoW ik page {pg}");
+            };
             let ibase = ipi * Self::IK_FLOATS_PER_PAGE;
             let idata =
                 &mut self.ik_slabs[isi].buf.as_f32_mut()[ibase..ibase + Self::IK_FLOATS_PER_PAGE];
             idata[off * self.idx_dim..(off + take) * self.idx_dim]
                 .copy_from_slice(&ik_in[done * self.idx_dim..(done + take) * self.idx_dim]);
 
-            let (ksi, kpi) = self.kv_page_map[pg].expect("target KV page must be resident");
+            let PageLoc::Private(ksi, kpi) =
+                self.kv_page_map[pg].expect("target KV page must be resident")
+            else {
+                bail!("copy_range_from_cpu encountered unmaterialized CoW kv page {pg}");
+            };
             let kbase = kpi * Self::KV_FLOATS_PER_PAGE;
             let kdata =
                 &mut self.kv_slabs[ksi].buf.as_f32_mut()[kbase..kbase + Self::KV_FLOATS_PER_PAGE];
@@ -811,8 +1144,11 @@ impl MetalDsaState {
     /// tokens, accurately capping `K+V` at `max_ram_kv_pages` (Tier-2 spills to NVMe!).
     pub fn estimate_growth_bytes(&self, final_tokens: usize) -> u64 {
         let need_pages = final_tokens.max(1).div_ceil(Self::PAGE_TOKENS);
-        let extra_ik = need_pages.saturating_sub(self.ik_page_map.len());
+        let extra_ik = need_pages
+            .saturating_sub(self.ik_page_map.len())
+            .saturating_sub(self.free_ik_slots.len());
         let extra_kv = need_pages
+            .saturating_sub(self.shared_page_count)
             .min(self.max_ram_kv_pages)
             .saturating_sub(self.ram_kv_pages_allocated);
         let mut extra = (extra_ik.saturating_mul(Self::IK_PAGE_BYTES)
@@ -840,7 +1176,10 @@ impl MetalDsaState {
         self.cold_apfs_hits = 0;
         self.cold_apfs_misses = 0;
         self.cold_ssd_read_bytes = 0;
+        self.free_ik_slots.clear();
         self.free_kv_slots.clear();
+        self.shared_prefix = None;
+        self.shared_page_count = 0;
         self.ram_fifo.clear();
         if self.ik_slabs.len() > 1 {
             self.ik_slabs.truncate(1);
@@ -859,8 +1198,8 @@ impl MetalDsaState {
         for i in 0..self.init_pages {
             ik_pt[i] = ik_base + (i * Self::IK_PAGE_BYTES) as u64;
             kv_pt[i] = kv_base + (i * kv_pg_bytes) as u64;
-            self.ik_page_map.push((0usize, i));
-            self.kv_page_map.push(Some((0usize, i)));
+            self.ik_page_map.push(PageLoc::Private(0usize, i));
+            self.kv_page_map.push(Some(PageLoc::Private(0usize, i)));
             if i > 0 {
                 self.ram_fifo.push_back(i);
             }
@@ -1266,6 +1605,9 @@ pub struct MetalBatchDecodeScratch {
     pub slot_tok: MtlBuf,
     pub tok_slots: MtlBuf,
     pub tok_wts: MtlBuf,
+    pub layer_exp_table: MtlBuf,
+    pub verify_entries: MtlBuf,
+    pub verify_meta: MtlBuf,
     pub gdp_fused: MtlBuf,
     pub gdp_q: MtlBuf,
     pub gdp_k: MtlBuf,
@@ -1313,6 +1655,12 @@ impl MetalBatchDecodeScratch {
         let lat = p.moe.expert_latent_dim;
         let eh = p.moe.expert_hidden_dim;
         let total_routed = max_batch * topk_moe;
+        let n_moe_layers = p
+            .parse_blocks()?
+            .iter()
+            .filter(|b| b.moe_idx.is_some())
+            .count()
+            .max(1);
         let n_flash_tg = p.vocab_size.div_ceil(32);
 
         let est_bytes = ((max_batch * n_streams * dim
@@ -1321,12 +1669,14 @@ impl MetalBatchDecodeScratch {
             + max_batch * ne
             + max_batch * lat * 3
             + max_batch * eh
-            + total_routed * (lat * 2 + eh + 5)
+            + total_routed * (lat * 2 + eh + 9)
+            + n_moe_layers * ne * 8
+            + 4
             + max_batch * (gdp_fused_rows + q_len + k_len + v_len + h * v)
             + max_batch * (nh * hd * 2 + id + ih * id + ih + topk_dsa)
             + 16384
-            + 12800
-            + 8 * nh * (hd + 2)
+            + max_batch * 12800
+            + max_batch * 8 * nh * (hd + 2)
             + max_batch * n_flash_tg * 2) as u64)
             * 4;
         memory::charge_global(
@@ -1363,6 +1713,9 @@ impl MetalBatchDecodeScratch {
                 slot_tok: alloc(total_routed * 4, "slot_tok")?,
                 tok_slots: alloc(total_routed * 4, "tok_slots")?,
                 tok_wts: alloc(total_routed * 4, "tok_wts")?,
+                layer_exp_table: alloc(n_moe_layers * ne * 4 * 8, "layer_exp_table")?,
+                verify_entries: alloc(total_routed * 16, "verify_entries")?,
+                verify_meta: alloc(16, "verify_meta")?,
                 gdp_fused: alloc(max_batch * gdp_fused_rows * 4, "gdp_fused")?,
                 gdp_q: alloc(max_batch * q_len * 4, "gdp_q")?,
                 gdp_k: alloc(max_batch * k_len * 4, "gdp_k")?,
@@ -1375,11 +1728,11 @@ impl MetalBatchDecodeScratch {
                 dsa_iq: alloc(max_batch * ih * id * 4, "dsa_iq")?,
                 dsa_iw: alloc(max_batch * ih * 4, "dsa_iw")?,
                 dsa_scores: alloc(16384 * 4, "dsa_scores")?,
-                dsa_topk_scratch: alloc(12800 * 4, "dsa_topk_scratch")?,
+                dsa_topk_scratch: alloc(max_batch * 12800 * 4, "dsa_topk_scratch")?,
                 dsa_sel: alloc(max_batch * topk_dsa * 4, "dsa_sel")?,
-                dsa_part_o: alloc(8 * nh * hd * 4, "dsa_part_o")?,
-                dsa_part_m: alloc(8 * nh * 4, "dsa_part_m")?,
-                dsa_part_l: alloc(8 * nh * 4, "dsa_part_l")?,
+                dsa_part_o: alloc(max_batch * 8 * nh * hd * 4, "dsa_part_o")?,
+                dsa_part_m: alloc(max_batch * 8 * nh * 4, "dsa_part_m")?,
+                dsa_part_l: alloc(max_batch * 8 * nh * 4, "dsa_part_l")?,
                 flash_blk_max: alloc(max_batch * n_flash_tg * 4, "flash_blk_max")?,
                 flash_blk_idx: alloc(max_batch * n_flash_tg * 4, "flash_blk_idx")?,
                 logits_b: None,
@@ -1484,6 +1837,9 @@ impl MetalBatchDecodeScratch {
             + self.slot_tok.byte_len()
             + self.tok_slots.byte_len()
             + self.tok_wts.byte_len()
+            + self.layer_exp_table.byte_len()
+            + self.verify_entries.byte_len()
+            + self.verify_meta.byte_len()
             + self.gdp_fused.byte_len()
             + self.gdp_q.byte_len()
             + self.gdp_k.byte_len()
@@ -1784,13 +2140,10 @@ impl MetalModelState {
         Ok(())
     }
 
-    pub fn ensure_verify_buffers(&mut self, p: &MistralParams) -> Result<()> {
-        if self.verify.is_none() {
-            let verify = MetalVerifyScratch::new(p)?;
-            let bytes = verify.memory_bytes() as u64;
-            self.add_backend_charge(bytes, "Metal verify scratch")?;
-            self.verify = Some(verify);
-        }
+    /// Ensure ONLY the per-session GPU GDP rollback snapshots (`gdp_snaps`) are allocated
+    /// (without allocating a per-session `MetalVerifyScratch`), used by concurrent `mtp_batch`
+    /// sessions that share `MetalBatchDecodeScratch`.
+    pub fn ensure_gdp_snaps(&mut self, p: &MistralParams) -> Result<()> {
         if self.gdp_snaps.is_none() {
             let n_gdp = self.gdp.len();
             let mut snaps = memory::try_vec_with_capacity(n_gdp, "Metal GDP snapshots")?;
@@ -1801,6 +2154,17 @@ impl MetalModelState {
             self.add_backend_charge(bytes, "Metal GDP snapshots")?;
             self.gdp_snaps = Some(snaps);
         }
+        Ok(())
+    }
+
+    pub fn ensure_verify_buffers(&mut self, p: &MistralParams) -> Result<()> {
+        if self.verify.is_none() {
+            let verify = MetalVerifyScratch::new(p)?;
+            let bytes = verify.memory_bytes() as u64;
+            self.add_backend_charge(bytes, "Metal verify scratch")?;
+            self.verify = Some(verify);
+        }
+        self.ensure_gdp_snaps(p)?;
         Ok(())
     }
 

@@ -1656,3 +1656,167 @@ fn metal_prefill_dsa_mqa_flash_sg_parity() {
         "dsa_mqa_batch_sg_k max_diff={max_diff:.3e} exceeds 1e-5"
     );
 }
+
+#[test]
+fn metal_moe_verify_bucket_chunks_over_4_matches_gemv_bit_exact() {
+    use crate::memory;
+
+    let _lock = memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    if !init_metal() {
+        return;
+    }
+
+    // T = 8 tokens, topk = 2 -> expert 3 gets cnt = 7 (> 4, forcing <= 4 chunking into 4 + 3),
+    // expert 1 gets cnt = 5 (chunked into 4 + 1), expert 6 gets cnt = 4, others get 0.
+    let ne = 8usize;
+    let t = 8usize;
+    let topk = 2usize;
+    let total_slots = t * topk;
+    let lat = 64usize;
+    let eh = 73usize;
+
+    let top_ids: Vec<u32> = vec![
+        3, 1, // ti=0
+        3, 6, // ti=1
+        3, 1, // ti=2
+        3, 6, // ti=3
+        3, 1, // ti=4
+        3, 6, // ti=5
+        3, 1, // ti=6
+        1, 6, // ti=7  (eid 3 -> 7, eid 1 -> 5, eid 6 -> 4)
+    ];
+    let top_wts: Vec<f32> = (0..total_slots).map(|i| 0.1 + i as f32 * 0.03).collect();
+
+    let w1_row_wb = lat / 2;
+    let w1_nb = lat / 32;
+    let mut w1_bufs = Vec::with_capacity(ne);
+    let mut s1_bufs = Vec::with_capacity(ne);
+    let mut w2_bufs = Vec::with_capacity(ne);
+    let mut s2_bufs = Vec::with_capacity(ne);
+    for eid in 0..ne {
+        let w1: Vec<u8> = (0..eh * w1_row_wb)
+            .map(|i| ((i * 13 + eid * 29 + 7) & 0xFF) as u8)
+            .collect();
+        let s1: Vec<u8> = (0..eh * w1_nb)
+            .map(|i| (124 + ((i + eid) % 7)) as u8)
+            .collect();
+        let w2: Vec<u8> = (0..lat * (64 / 2))
+            .map(|i| ((i * 19 + eid * 11 + 3) & 0xFF) as u8)
+            .collect();
+        let s2: Vec<u8> = (0..lat * (64 / 32))
+            .map(|i| (125 + ((i + eid) % 5)) as u8)
+            .collect();
+        w1_bufs.push(MtlBuf::from_bytes(&w1).unwrap());
+        s1_bufs.push(MtlBuf::from_bytes(&s1).unwrap());
+        w2_bufs.push(MtlBuf::from_bytes(&w2).unwrap());
+        s2_bufs.push(MtlBuf::from_bytes(&s2).unwrap());
+    }
+
+    let mut table = MtlBuf::alloc(ne * 4 * 8).unwrap();
+    {
+        let tbl = table.as_u64_mut();
+        for eid in 0..ne {
+            tbl[eid * 4] = w1_bufs[eid].gpu_addr();
+            tbl[eid * 4 + 1] = s1_bufs[eid].gpu_addr();
+            tbl[eid * 4 + 2] = w2_bufs[eid].gpu_addr();
+            tbl[eid * 4 + 3] = s2_bufs[eid].gpu_addr();
+        }
+    }
+
+    let ids_m = MtlBuf::from_bytes(&bytemuck_u32_bytes(&top_ids)).unwrap();
+    let wts_m = MtlBuf::from_f32(&top_wts).unwrap();
+    let slot_tok_m = MtlBuf::alloc(total_slots * 4).unwrap();
+    let tok_slots_m = MtlBuf::alloc(total_slots * 4).unwrap();
+    let tok_wts_m = MtlBuf::alloc(total_slots * 4).unwrap();
+    let entries_m = MtlBuf::alloc(total_slots * 16).unwrap();
+    let meta_m = MtlBuf::alloc(16).unwrap();
+
+    let x_in: Vec<f32> = (0..t * lat)
+        .map(|i| (((i * 23) % 79) as i32 - 39) as f32 * 0.02)
+        .collect();
+    let x_in_m = MtlBuf::from_f32(&x_in).unwrap();
+    let x_pack_m = MtlBuf::alloc(total_slots * lat * 4).unwrap();
+    let out_idx_m = MtlBuf::alloc(total_slots * eh * 4).unwrap();
+    let out_ref_m = MtlBuf::alloc(total_slots * eh * 4).unwrap();
+
+    unsafe {
+        mist_mtl_begin_batch();
+        mist_mtl_enc_moe_verify_bucket(
+            ids_m.raw(),
+            wts_m.raw(),
+            slot_tok_m.raw(),
+            tok_slots_m.raw(),
+            tok_wts_m.raw(),
+            entries_m.raw(),
+            meta_m.raw(),
+            t as u32,
+            topk as u32,
+            ne as u32,
+        );
+        mist_mtl_enc_moe_gather(
+            x_in_m.raw(),
+            slot_tok_m.raw(),
+            x_pack_m.raw(),
+            lat as u32,
+            total_slots as u32,
+        );
+        if has_residency_set() {
+            mist_mtl_enc_mxfp4_gather_indexed_verify(
+                table.raw(),
+                0,
+                entries_m.raw(),
+                meta_m.raw(),
+                x_pack_m.raw(),
+                out_idx_m.raw(),
+                eh as u32,
+                lat as u32,
+                total_slots as u32,
+                1,
+                7.0,
+            );
+        }
+        mist_mtl_commit_and_wait();
+    }
+
+    // Expected chunked entries: eid 1 -> (4, 1), eid 3 -> (4, 3), eid 6 -> (4) => 5 entries total.
+    assert_eq!(meta_m.as_u32()[0], 5);
+
+    if has_residency_set() {
+        let mut cursor = 0usize;
+        unsafe {
+            mist_mtl_begin_batch();
+            for (eid, cnt) in [(1usize, 5usize), (3usize, 7usize), (6usize, 4usize)] {
+                for j in 0..cnt {
+                    let sl = cursor + j;
+                    mist_mtl_enc_mxfp4_gemv(
+                        w1_bufs[eid].raw(),
+                        0,
+                        s1_bufs[eid].raw(),
+                        0,
+                        x_pack_m.raw(),
+                        sl * lat * 4,
+                        out_ref_m.raw(),
+                        sl * eh * 4,
+                        eh as u32,
+                        lat as u32,
+                        7.0,
+                    );
+                }
+                cursor += cnt;
+            }
+            mist_mtl_commit_and_wait();
+        }
+        for (i, (&a, &b)) in out_idx_m
+            .as_f32()
+            .iter()
+            .zip(out_ref_m.as_f32().iter())
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "chunked >4 verify mismatch at elem {i}: got {a} vs ref {b}"
+            );
+        }
+    }
+}

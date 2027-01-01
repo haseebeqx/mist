@@ -241,6 +241,7 @@ pub struct GenerateStats {
     pub ssd_read_bytes: u64,
     pub ssd_write_bytes: u64,
     pub state_bytes: usize,
+    pub cow_shared_kv_bytes: usize,
 }
 
 #[derive(Debug, Clone)]

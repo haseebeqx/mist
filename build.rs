@@ -64,6 +64,34 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=ImageIO");
         println!("cargo:rustc-link-lib=framework=IOKit");
         println!("cargo:rustc-link-lib=framework=Security");
+
+        // macOS 27+ Metal.framework applies an SDK-linked (`dyld_program_sdk_at_least`) runtime
+        // path when `LC_BUILD_VERSION.sdk >= 27.0` that adds ~2–3 ms per MTP-3 verify step
+        // (~5% slower decode vs binaries linked against macOS 26.5 SDK). When building on a
+        // macOS 27+ SDK host, pin the linked binary's platform SDK version to 26.5 (matching
+        // macos-26 release builds) while keeping macOS 13+ deployment compatibility.
+        if env::var("MIST_ALLOW_MACOS27_SDK").as_deref() != Ok("1") {
+            if let Ok(out) = std::process::Command::new("xcrun")
+                .args(["-sdk", "macosx", "--show-sdk-version"])
+                .output()
+            {
+                if out.status.success() {
+                    let ver = String::from_utf8_lossy(&out.stdout);
+                    let major: u32 = ver
+                        .trim()
+                        .split('.')
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if major >= 27 {
+                        println!(
+                            "cargo:rustc-link-arg-bins=-Wl,-platform_version,macos,{deployment_target},26.5"
+                        );
+                    }
+                }
+            }
+        }
+        println!("cargo:rerun-if-env-changed=MIST_ALLOW_MACOS27_SDK");
     }
 }
 

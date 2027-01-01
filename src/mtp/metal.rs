@@ -36,114 +36,210 @@ impl<'a> MtpHead<'a> {
 
         let m = state.metal.as_mut().unwrap();
 
-        // Fast zero-alloc path for small refresh batches (T <= 4, reusing MetalVerifyScratch!)
-        if t_len <= 4 && p.hidden_dim >= 2 * p.dim {
-            m.mtp_dsa.ensure_cap(m.mtp_dsa.len + t_len)?;
-            m.ensure_verify_buffers(p)?;
-            let vsc = m.verify.as_mut().unwrap();
+        // Fast zero-alloc path for small refresh batches:
+        // - `t_len == 1` with no `MetalVerifyScratch` (e.g. secondary `mtp_batch` sessions):
+        //   reuse the session's existing `MetalScratch` directly without allocating a full
+        //   `MetalVerifyScratch`!
+        // - `t_len <= 4` when `MetalVerifyScratch` is already allocated: reuse `m.verify`.
+        if t_len == 1 && p.hidden_dim >= 2 * p.dim && m.verify.is_none() {
+            m.mtp_dsa.ensure_cap(m.mtp_dsa.len + 1)?;
             {
-                let e_s = vsc.cur.as_f32_mut();
-                let h_s = vsc.shortcut.as_f32_mut();
-                for i in 0..t_len {
-                    if let Some(ov) = emb_overrides.and_then(|o| o.get(i)) {
-                        e_s[i * dim..(i + 1) * dim].copy_from_slice(ov);
-                    } else {
-                        tok_embeddings.lookup_f32(
-                            next_tokens[i] as usize,
-                            &mut e_s[i * dim..(i + 1) * dim],
-                        )?;
-                    }
-                    h_s[i * dim..(i + 1) * dim].copy_from_slice(&h_list[i]);
+                let e_s = m.sc.cur.as_f32_mut();
+                let h_s = m.sc.shortcut.as_f32_mut();
+                if let Some(ov) = emb_overrides.and_then(|o| o.get(0)) {
+                    e_s[..dim].copy_from_slice(ov);
+                } else {
+                    tok_embeddings.lookup_f32(next_tokens[0] as usize, &mut e_s[..dim])?;
                 }
+                h_s[..dim].copy_from_slice(&h_list[0]);
             }
-            let base_pos = m.mtp_dsa.len;
-            // Reuse `vsc.dense_h` (>= 4 * 12288 > 4 * 6144 = 4 * 2*dim) for `cat`!
+            let pos = m.mtp_dsa.len;
+            let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos);
             unsafe {
                 mist_mtl_begin_batch();
                 mist_mtl_enc_rms_norm_concat(
-                    vsc.cur.raw(),
-                    vsc.shortcut.raw(),
+                    m.sc.cur.raw(),
+                    m.sc.shortcut.raw(),
                     self.m_norm_e.as_ref().unwrap().raw(),
                     self.m_norm_h.as_ref().unwrap().raw(),
-                    vsc.dense_h.raw(),
+                    m.sc.dense_hidden.raw(),
                     eps,
                     dim as u32,
                     e_first,
-                    t_len as u32,
+                    1,
                 );
                 mist_mtl_enc_bf16_gemm_off(
                     self.mtp_linear.mtl().unwrap().raw(),
-                    vsc.dense_h.raw(),
+                    m.sc.dense_hidden.raw(),
                     0,
-                    vsc.update.raw(),
+                    m.sc.update.raw(),
                     0,
                     dim as u32,
                     (2 * dim) as u32,
-                    t_len as u32,
+                    1,
                 );
                 mist_mtl_enc_rms_norm_batch(
-                    vsc.update.raw(),
+                    m.sc.update.raw(),
                     self.m_attn_norm.as_ref().unwrap().raw(),
-                    vsc.cur.raw(),
+                    m.sc.cur.raw(),
                     eps,
                     dim as u32,
-                    t_len as u32,
+                    1,
                 );
                 mist_mtl_enc_bf16_gemm_off(
                     self.idx_wk.mtl().unwrap().raw(),
-                    vsc.cur.raw(),
+                    m.sc.cur.raw(),
                     0,
-                    vsc.dsa_ik_raw.raw(),
+                    m.sc.dsa_idx_k_raw.raw(),
                     0,
                     id as u32,
                     dim as u32,
-                    t_len as u32,
+                    1,
                 );
-                let mut done = 0usize;
-                while done < t_len {
-                    let pos = base_pos + done;
-                    let sub = (t_len - done).min(
-                        crate::state::MetalDsaState::PAGE_TOKENS
-                            - (pos & crate::state::MetalDsaState::PAGE_MASK),
-                    );
-                    let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos);
-                    mist_mtl_enc_bf16_gemm_off(
-                        self.wk.mtl().unwrap().raw(),
-                        vsc.cur.raw(),
-                        done * dim * 4,
-                        kv_raw,
-                        k_off,
-                        hd as u32,
-                        dim as u32,
-                        sub as u32,
-                    );
-                    mist_mtl_enc_bf16_gemm_off(
-                        self.wv.mtl().unwrap().raw(),
-                        vsc.cur.raw(),
-                        done * dim * 4,
-                        kv_raw,
-                        v_off,
-                        hd as u32,
-                        dim as u32,
-                        sub as u32,
-                    );
-                    mist_mtl_enc_layer_norm_batch(
-                        vsc.dsa_ik_raw.raw(),
-                        done * id * 4,
-                        self.m_idx_k_norm_w.as_ref().unwrap().raw(),
-                        self.m_idx_k_norm_b.as_ref().unwrap().raw(),
-                        ik_raw,
-                        ik_off,
-                        ieps,
-                        id as u32,
-                        sub as u32,
-                    );
-                    done += sub;
-                }
+                mist_mtl_enc_bf16_gemm_off(
+                    self.wk.mtl().unwrap().raw(),
+                    m.sc.cur.raw(),
+                    0,
+                    kv_raw,
+                    k_off,
+                    hd as u32,
+                    dim as u32,
+                    1,
+                );
+                mist_mtl_enc_bf16_gemm_off(
+                    self.wv.mtl().unwrap().raw(),
+                    m.sc.cur.raw(),
+                    0,
+                    kv_raw,
+                    v_off,
+                    hd as u32,
+                    dim as u32,
+                    1,
+                );
+                mist_mtl_enc_layer_norm_batch(
+                    m.sc.dsa_idx_k_raw.raw(),
+                    0,
+                    self.m_idx_k_norm_w.as_ref().unwrap().raw(),
+                    self.m_idx_k_norm_b.as_ref().unwrap().raw(),
+                    ik_raw,
+                    ik_off,
+                    ieps,
+                    id as u32,
+                    1,
+                );
                 mist_mtl_commit_and_wait();
             }
-            m.mtp_dsa.len += t_len;
+            m.mtp_dsa.len += 1;
             return Ok(());
+        }
+
+        if t_len <= 4 && p.hidden_dim >= 2 * p.dim {
+            if let Some(ref mut vsc) = m.verify {
+                m.mtp_dsa.ensure_cap(m.mtp_dsa.len + t_len)?;
+                {
+                    let e_s = vsc.cur.as_f32_mut();
+                    let h_s = vsc.shortcut.as_f32_mut();
+                    for i in 0..t_len {
+                        if let Some(ov) = emb_overrides.and_then(|o| o.get(i)) {
+                            e_s[i * dim..(i + 1) * dim].copy_from_slice(ov);
+                        } else {
+                            tok_embeddings.lookup_f32(
+                                next_tokens[i] as usize,
+                                &mut e_s[i * dim..(i + 1) * dim],
+                            )?;
+                        }
+                        h_s[i * dim..(i + 1) * dim].copy_from_slice(&h_list[i]);
+                    }
+                }
+                let base_pos = m.mtp_dsa.len;
+                // Reuse `vsc.dense_h` (>= 4 * 12288 > 4 * 6144 = 4 * 2*dim) for `cat`!
+                unsafe {
+                    mist_mtl_begin_batch();
+                    mist_mtl_enc_rms_norm_concat(
+                        vsc.cur.raw(),
+                        vsc.shortcut.raw(),
+                        self.m_norm_e.as_ref().unwrap().raw(),
+                        self.m_norm_h.as_ref().unwrap().raw(),
+                        vsc.dense_h.raw(),
+                        eps,
+                        dim as u32,
+                        e_first,
+                        t_len as u32,
+                    );
+                    mist_mtl_enc_bf16_gemm_off(
+                        self.mtp_linear.mtl().unwrap().raw(),
+                        vsc.dense_h.raw(),
+                        0,
+                        vsc.update.raw(),
+                        0,
+                        dim as u32,
+                        (2 * dim) as u32,
+                        t_len as u32,
+                    );
+                    mist_mtl_enc_rms_norm_batch(
+                        vsc.update.raw(),
+                        self.m_attn_norm.as_ref().unwrap().raw(),
+                        vsc.cur.raw(),
+                        eps,
+                        dim as u32,
+                        t_len as u32,
+                    );
+                    mist_mtl_enc_bf16_gemm_off(
+                        self.idx_wk.mtl().unwrap().raw(),
+                        vsc.cur.raw(),
+                        0,
+                        vsc.dsa_ik_raw.raw(),
+                        0,
+                        id as u32,
+                        dim as u32,
+                        t_len as u32,
+                    );
+                    let mut done = 0usize;
+                    while done < t_len {
+                        let pos = base_pos + done;
+                        let sub = (t_len - done).min(
+                            crate::state::MetalDsaState::PAGE_TOKENS
+                                - (pos & crate::state::MetalDsaState::PAGE_MASK),
+                        );
+                        let (kv_raw, k_off, v_off, ik_raw, ik_off) = m.mtp_dsa.write_targets(pos);
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wk.mtl().unwrap().raw(),
+                            vsc.cur.raw(),
+                            done * dim * 4,
+                            kv_raw,
+                            k_off,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                        mist_mtl_enc_bf16_gemm_off(
+                            self.wv.mtl().unwrap().raw(),
+                            vsc.cur.raw(),
+                            done * dim * 4,
+                            kv_raw,
+                            v_off,
+                            hd as u32,
+                            dim as u32,
+                            sub as u32,
+                        );
+                        mist_mtl_enc_layer_norm_batch(
+                            vsc.dsa_ik_raw.raw(),
+                            done * id * 4,
+                            self.m_idx_k_norm_w.as_ref().unwrap().raw(),
+                            self.m_idx_k_norm_b.as_ref().unwrap().raw(),
+                            ik_raw,
+                            ik_off,
+                            ieps,
+                            id as u32,
+                            sub as u32,
+                        );
+                        done += sub;
+                    }
+                    mist_mtl_commit_and_wait();
+                }
+                m.mtp_dsa.len += t_len;
+                return Ok(());
+            }
         }
 
         // General batched prompt prefill (chunked to keep temporary scratch small:

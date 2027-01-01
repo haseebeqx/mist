@@ -473,6 +473,19 @@ impl Sampler {
         }
     }
 
+    /// Check whether a single candidate draft token is allowed by active tool-choice and
+    /// `llguidance` grammar constraints.
+    pub fn is_draft_token_allowed(&mut self, tok: u32) -> bool {
+        if matches!(self.tool_constraint, ToolConstraintState::ForbidTools) && tok == TOK_TOOL_CALLS
+        {
+            return false;
+        }
+        if let Some(ref mut g) = self.grammar {
+            return g.is_token_allowed(tok);
+        }
+        true
+    }
+
     /// Roll back all speculative grammar advances after an MTP-3 `draft_chain` completes.
     pub fn rollback_speculative_grammar(&mut self) {
         if let Some(ref mut g) = self.grammar {
@@ -1375,5 +1388,49 @@ mod tests {
         logits[38 + b'z' as usize] = 10.0;
         logits[38 + b'p' as usize] = 1.0;
         assert_eq!(s.sample(&logits), 38 + b'p' as u32);
+    }
+
+    #[test]
+    fn sam_dirac_proposal_is_distributionally_exact_under_stochastic_sampling() {
+        // Verify that a Dirac-delta SAM proposal (`DraftProposal::greedy(tok)`, where q(tok)=1)
+        // produces the exact same target distribution P(x) under `verify_draft_proposal` at
+        // temp > 0 as direct sampling from `target_logits` (L-Dist lossless guarantee).
+        let target_logits = vec![2.1f32, 1.4, 0.7, 0.2, -0.5, -1.2];
+        let cfg = SamplerConfig {
+            temperature: 0.65,
+            top_p: 0.95,
+            min_p: 0.0,
+            top_k: 0,
+            seed: 777,
+            ..Default::default()
+        };
+        let mut ref_dist = Vec::new();
+        build_filtered_dist_into(&cfg, &mut ref_dist, &target_logits);
+        let mut expected = [0.0f64; 6];
+        for (id, p) in ref_dist {
+            expected[id as usize] = p as f64;
+        }
+
+        // Test BOTH a high-probability SAM token (0) and a low-probability SAM token (3).
+        for sam_tok in [0u32, 3u32] {
+            let mut s = Sampler::new(cfg);
+            let mut counts = [0u64; 6];
+            let n_draws = 120_000u64;
+            let prop = DraftProposal::greedy(sam_tok);
+            for _ in 0..n_draws {
+                let tok = match s.verify_draft_proposal(&prop, &target_logits) {
+                    Ok(t) | Err(t) => t,
+                };
+                counts[tok as usize] += 1;
+            }
+            for i in 0..6 {
+                let emp = counts[i] as f64 / n_draws as f64;
+                assert!(
+                    (emp - expected[i]).abs() < 0.008,
+                    "SAM tok={sam_tok} bin {i}: empirical {emp:.4} vs expected {:.4}",
+                    expected[i]
+                );
+            }
+        }
     }
 }

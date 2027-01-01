@@ -735,6 +735,35 @@ impl GrammarConstraint {
         }
     }
 
+    /// Check whether a single candidate token `tok` is permitted in the current grammar phase
+    /// (used by zero-cost `SAM` suffix drafting to avoid proposing grammar-illegal tokens).
+    pub fn is_token_allowed(&mut self, tok: u32) -> bool {
+        match self.phase {
+            Phase::FreeTextWatchTools => true,
+            Phase::InThinking => {
+                if tok == TOK_EOS {
+                    return false;
+                }
+                if (self.forbid_tools || self.tools_required || self.json_matcher.is_some())
+                    && tok == TOK_TOOL_CALLS
+                {
+                    return false;
+                }
+                true
+            }
+            Phase::BeforeOutput if self.tools_required => {
+                tok == TOK_TOOL_CALLS || (self.allow_thinking && tok == TOK_THINK)
+            }
+            Phase::AfterThinking if self.tools_required => tok == TOK_TOOL_CALLS,
+            Phase::BeforeOutput | Phase::AfterThinking | Phase::InJson | Phase::InTools => {
+                let Some(mask) = self.ensure_matcher_mask() else {
+                    return true;
+                };
+                (tok as usize) < mask.len() && mask.is_allowed(tok)
+            }
+        }
+    }
+
     /// Advance the committed constraint state with one emitted token.
     pub fn consume_token(&mut self, tok: u32) {
         self.cached_mask = None;

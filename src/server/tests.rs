@@ -238,6 +238,7 @@ impl InferenceBackend for MockBackend {
                 ssd_read_bytes: 0,
                 ssd_write_bytes: 0,
                 state_bytes: 1024,
+                cow_shared_kv_bytes: 0,
             }));
         } else {
             let _ = tx.send(GenerateEvent::Started(GenerateStartInfo {
@@ -285,6 +286,7 @@ impl InferenceBackend for MockBackend {
                 ssd_read_bytes: 0,
                 ssd_write_bytes: 0,
                 state_bytes: 1024,
+                cow_shared_kv_bytes: 0,
             }));
         }
         Ok(rx)
@@ -524,6 +526,7 @@ fn splash_style_speed_log_formatting() {
         ssd_read_bytes: 64 * 1024 * 1024,
         ssd_write_bytes: 0,
         state_bytes: 1024,
+        cow_shared_kv_bytes: 0,
     };
     assert_eq!(
             format_done_line("12:17:04", &stats, 2),
@@ -547,6 +550,7 @@ fn splash_style_speed_log_formatting() {
         ssd_read_bytes: 0,
         ssd_write_bytes: 0,
         state_bytes: 1024,
+        cow_shared_kv_bytes: 0,
     };
     assert_eq!(
         format_done_line("12:17:05", &cached_single, 0),

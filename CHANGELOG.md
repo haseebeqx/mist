@@ -5,6 +5,15 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Zero-copy Copy-on-Write (`CoW`) shared prefix KV pages & in-RAM radix checkpointing (`MIST_NO_COW_KV=1` opt-out):** Concurrent sessions sharing a system prompt or document prefix now bind directly to shared immutable `256`-token Metal KV slabs (`Arc<SharedMetalDsaPages>`) with automatic copy-on-write page materialization on tail writes, live `Weak` prefix sharing across arbitrary lengths, and zero-disk-write in-RAM `1,024`-token CoW radix checkpoints that release single-flight followers as soon as the leader checkpoints its radix boundary (`98.6%` shared-prefix cache hit, `-48%` per-session state RAM, `4.4×` faster max TTFT, and `2.45×` higher E2E tok/s at `B=4` with 2K shared prefix on 64 GiB M1 Max).
+- **Concurrent batched speculative verification (`mtp_batch`) & upgraded `B >= 2` Metal continuous batching:** Unified `forward_multi_step_metal` now runs zero-CPU-sync GPU-bucketed `GpuFullLayer` MoE dispatch (with automatic `<= 4`-slot chunking in `moe_verify_bucket_k` for arbitrary `T`), full Mixer ‖ Shortcut-MoE concurrent overlap, concurrent DSA projections/attention with `MTLFence` encoder hazard protection, and concurrent batched greedy `MTP-3 + SAM` verification (`DEFAULT_BATCH_MTP_MAX_SESSIONS = 2` so `T_total <= 4` stays inside 1 BF16/FlashLM 4-token tile without doubling trunk DRAM reads; `MIST_NO_BATCH_MTP=1`, `MIST_BATCH_MTP_MAX_SESSIONS`, `MIST_BATCH_MTP_MAX_DEPTH`) while preserving 100% bit-exact parity (`EXACT`) with `B == 1` decode.
+- **Stochastic `L-Dist`, grammar-aware, $O(1)$ 4-gram-indexed `SAM` drafter (`16,384`-token window):** Upgraded `SamDrafter` to an $O(1)$ 4-gram hash index over a 16K-token rolling window (`min_match >= 5` greedy with length-scaled depth and `>= 6` stochastic) supporting penalized/logprobs/grammar-constrained greedy drafting and mathematically exact `L-Dist` residual rejection sampling (`temp <= 0.75`, adaptive acceptance gating against MTP-3's baseline with cooldown re-probe for both greedy and stochastic modes, `MIST_NO_STOCHASTIC_SAM=1` opt-out).
+- **Persistent solo `MTP-3` sync during interleaved concurrent prefill:** Kept a single decoding session on its full `MTP-3 + SAM` path instead of desynchronizing `mtp_dsa` while another session runs chunked prefill.
+- **Concurrent benchmark CLI (`mist bench --concurrency <N> --shared-prefix <TOKENS>`):** Added concurrent continuous-batching and CoW shared-prefix benchmarking to `mist bench` with automatic `B == 1` token-for-token parity checking (`--no-parity` to skip), CoW RAM savings telemetry, concurrency scaling ratio, and JSON export.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added

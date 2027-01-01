@@ -402,6 +402,20 @@ enum Command {
         #[arg(long, value_enum, default_value_t = BenchFormatArg::Table)]
         format: BenchFormatArg,
 
+        /// Number of concurrent sessions to benchmark (`1` = standard context-frontier sweep;
+        /// `>= 2` = concurrent continuous batching / `mtp_batch` / CoW prefix benchmark).
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
+
+        /// Shared prompt prefix length in approximate tokens for `--concurrency >= 2`
+        /// (`0` = independent prompts; e.g. `1024` or `2048` exercises single-flight coalescing + CoW KV).
+        #[arg(long, default_value_t = 0)]
+        shared_prefix: usize,
+
+        /// Skip the `B == 1` bit-exact cross-concurrency parity check when `--concurrency >= 2` and `--temp 0`.
+        #[arg(long)]
+        no_parity: bool,
+
         /// Optional path to write the full JSON benchmark report (can be combined with any `--format`).
         #[arg(long)]
         json_out: Option<PathBuf>,
@@ -569,9 +583,38 @@ async fn main() -> Result<()> {
             seed,
             prompt_file,
             format,
+            concurrency,
+            shared_prefix,
+            no_parity,
             json_out,
             compare,
         } => {
+            if concurrency == 0 {
+                bail!("--concurrency must be >= 1");
+            }
+            if concurrency >= 2 {
+                if tg == 0 {
+                    bail!("--tg must be >= 1");
+                }
+                let (mut engine_cfg, bench_lora_name) = engine.into_config()?;
+                engine_cfg.max_sessions = Some(concurrency.clamp(2, 32));
+                let handle = EngineHandle::spawn(engine_cfg)?;
+                let res = run_concurrent_bench_cli(
+                    &handle,
+                    concurrency,
+                    shared_prefix,
+                    tg,
+                    warmup,
+                    temp.max(0.0),
+                    seed,
+                    bench_lora_name.as_deref(),
+                    !no_parity && temp <= 0.0,
+                    json_out,
+                )
+                .await;
+                handle.shutdown();
+                return res;
+            }
             let frontier_list = if full_context {
                 Vec::new()
             } else {
@@ -1047,6 +1090,306 @@ async fn run_bench_cli(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_concurrent_bench_cli(
+    handle: &EngineHandle,
+    concurrency: usize,
+    shared_prefix: usize,
+    tg: usize,
+    warmup: usize,
+    temp: f32,
+    seed: u64,
+    lora_name: Option<&str>,
+    check_parity: bool,
+    json_out: Option<PathBuf>,
+) -> Result<()> {
+    use mist::bench::hash_token_ids_hex;
+    use mist::bench::sysinfo::process_footprint_bytes;
+
+    print_startup_banner(handle);
+    let active_lora = lora_name.and_then(|n| handle.get_lora(n));
+
+    let shared_block = if shared_prefix > 0 {
+        let mut s = String::with_capacity(shared_prefix * 6);
+        let para = "Apple Silicon unified memory architecture allows Metal GPU shaders and CPU cores to share physical memory pages without explicit host-device copies. PagedAttention KV slabs keep strictly lossless F32 tensors aligned to 256-token pages so concurrent coding sessions share immutable system prompt pages zero-copy. ";
+        let target_chars = shared_prefix.saturating_mul(52) / 10;
+        let mut idx = 0usize;
+        while s.len() < target_chars {
+            s.push_str(&format!("[sec-{idx:04}] {para}"));
+            idx += 1;
+        }
+        s
+    } else {
+        String::new()
+    };
+
+    let tasks = [
+        "Implement a lock-free ring buffer in Rust with acquire-release memory ordering and unit tests.",
+        "Write an iterative balanced binary search tree in Rust with insert, lookup, and in-order traversal.",
+        "Implement a streaming BLAKE3 file hasher in Rust with chunked parallel hashing and CLI arguments.",
+        "Design a deterministic priority work-stealing scheduler in Rust with bounded queues and cancellation.",
+        "Implement a zero-copy HTTP/1.1 request parser in Rust handling chunked transfer encoding cleanly.",
+        "Write a compact B-tree index in Rust supporting range scans, splits, and binary search per node.",
+        "Implement an exact IEEE-754 Kahan summation and Welford variance accumulator in Rust.",
+        "Write a pure-Rust LZ77 sliding-window compressor and decompressor with streaming CRC32 verification.",
+    ];
+
+    let prompts: Vec<String> = (0..concurrency)
+        .map(|i| {
+            let task = tasks[i % tasks.len()];
+            if shared_block.is_empty() {
+                format!("Task #{i}: {task}")
+            } else {
+                format!("{shared_block}\n\nTask #{i}: {task}")
+            }
+        })
+        .collect();
+
+    let make_req = |prompt: String, sess_seed: u64, max_toks: usize| GenerateRequest {
+        input: PromptInput::Chat {
+            messages: vec![RawChatMessage::user(vec![mist::prompt::RawPart::Text(
+                prompt,
+            )])],
+            system: None,
+            tools_json: None,
+            settings: ModelSettings {
+                reasoning_effort: ReasoningEffort::None,
+                json_schema: None,
+            },
+        },
+        sampling: SamplingParams {
+            max_tokens: max_toks,
+            temperature: temp,
+            seed: Some(sess_seed),
+            ..SamplingParams::default()
+        },
+        use_session_state: false,
+        log_vision: false,
+        lora: active_lora.clone(),
+    };
+
+    async fn run_one(
+        handle: EngineHandle,
+        req: GenerateRequest,
+    ) -> Result<(String, GenerateStats)> {
+        let mut rx = handle.generate(req)?;
+        let mut text = String::new();
+        let mut final_stats: Option<GenerateStats> = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerateEvent::Started(_) => {}
+                GenerateEvent::Delta(OutputDelta::Content(s))
+                | GenerateEvent::Delta(OutputDelta::Reasoning(s))
+                | GenerateEvent::Delta(OutputDelta::ContentLogprobs { text: s, .. }) => {
+                    text.push_str(&s)
+                }
+                GenerateEvent::Delta(_) => {}
+                GenerateEvent::Done(st) => final_stats = Some(st),
+                GenerateEvent::Error(e) => bail!("{e}"),
+            }
+        }
+        let st = final_stats.context("concurrent bench request ended without Done event")?;
+        Ok((text, st))
+    }
+
+    if warmup > 0 {
+        eprintln!("[mist bench] warming up engine before B={concurrency} concurrent run...");
+        let _ = run_one(
+            handle.clone(),
+            make_req(
+                "Warmup: list three benefits of strict IEEE-754 floating point arithmetic.".into(),
+                seed,
+                16,
+            ),
+        )
+        .await?;
+    }
+
+    let mut ref_hashes: Vec<String> = Vec::new();
+    let mut ref_texts: Vec<String> = Vec::new();
+    let mut solo_decode_tps = Vec::new();
+    if check_parity {
+        eprintln!("[mist bench] capturing B=1 reference digests for {concurrency} prompts...");
+        for (i, p) in prompts.iter().enumerate() {
+            let (txt, st) =
+                run_one(handle.clone(), make_req(p.clone(), seed + i as u64, tg)).await?;
+            let bytes_u32: Vec<u32> = txt.as_bytes().iter().map(|&b| b as u32).collect();
+            ref_hashes.push(hash_token_ids_hex(&bytes_u32));
+            ref_texts.push(txt);
+            if st.decode_secs > 0.0 {
+                solo_decode_tps.push(st.completion_tokens as f64 / st.decode_secs);
+            }
+        }
+    }
+
+    eprintln!(
+        "[mist bench] running B={concurrency} concurrent sessions (shared_prefix~{shared_prefix}, tg={tg}, temp={temp:.2})..."
+    );
+    let t_wall = std::time::Instant::now();
+    let mut join_set = Vec::with_capacity(concurrency);
+    for (i, p) in prompts.iter().enumerate() {
+        let h = handle.clone();
+        let req = make_req(p.clone(), seed + i as u64, tg);
+        join_set.push(tokio::spawn(async move { run_one(h, req).await }));
+    }
+
+    let mut texts = Vec::with_capacity(concurrency);
+    let mut stats_all = Vec::with_capacity(concurrency);
+    for jh in join_set {
+        let (txt, st) = jh.await.context("concurrent bench task panicked")??;
+        texts.push(txt);
+        stats_all.push(st);
+    }
+    let wall_secs = t_wall.elapsed().as_secs_f64();
+
+    let total_prompt_toks: usize = stats_all.iter().map(|s| s.prompt_tokens).sum();
+    let total_cached_toks: usize = stats_all.iter().map(|s| s.cached_prompt_tokens).sum();
+    let total_gen_toks: usize = stats_all.iter().map(|s| s.completion_tokens).sum();
+    let max_decode_secs = stats_all
+        .iter()
+        .map(|s| s.decode_secs)
+        .fold(0.0f64, f64::max)
+        .max(1e-9);
+    let agg_decode_tps = total_gen_toks as f64 / max_decode_secs;
+    let agg_e2e_tps = total_gen_toks as f64 / wall_secs.max(1e-9);
+    let per_sess_tps: Vec<f64> = stats_all
+        .iter()
+        .map(|s| s.completion_tokens as f64 / s.decode_secs.max(1e-9))
+        .collect();
+    let min_sess_tps = per_sess_tps.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_sess_tps = per_sess_tps.iter().copied().fold(0.0f64, f64::max);
+    let med_sess_tps = mist::bench::median(&per_sess_tps);
+    let min_ttft = stats_all
+        .iter()
+        .map(|s| s.prefill_secs)
+        .fold(f64::INFINITY, f64::min);
+    let max_ttft = stats_all
+        .iter()
+        .map(|s| s.prefill_secs)
+        .fold(0.0f64, f64::max);
+    let mtp_drafted: u64 = stats_all.iter().map(|s| s.mtp_drafted).sum();
+    let mtp_accepted: u64 = stats_all.iter().map(|s| s.mtp_accepted).sum();
+    let mtp_acc_pct = if mtp_drafted > 0 {
+        100.0 * mtp_accepted as f64 / mtp_drafted as f64
+    } else {
+        0.0
+    };
+    let cow_shared_sum: usize = stats_all.iter().map(|s| s.cow_shared_kv_bytes).sum();
+    let cow_saved_bytes = if concurrency > 1 && cow_shared_sum > 0 {
+        cow_shared_sum - cow_shared_sum / concurrency
+    } else {
+        0
+    };
+    let avg_state_mib = stats_all
+        .iter()
+        .map(|s| s.state_bytes as f64 / MIB)
+        .sum::<f64>()
+        / concurrency as f64;
+    let avg_hit_pct = stats_all.iter().map(|s| s.expert_hit_pct).sum::<f64>() / concurrency as f64;
+    let footprint_gib = process_footprint_bytes() as f64 / GIB;
+
+    let mut parity_exact = 0usize;
+    let mut conc_hashes = Vec::with_capacity(concurrency);
+    for (i, txt) in texts.iter().enumerate() {
+        let bytes_u32: Vec<u32> = txt.as_bytes().iter().map(|&b| b as u32).collect();
+        let h = hash_token_ids_hex(&bytes_u32);
+        if check_parity && ref_hashes.get(i).is_some_and(|r| r == &h) {
+            parity_exact += 1;
+        }
+        conc_hashes.push(h);
+    }
+
+    let batch_mtp_mode = if std::env::var("MIST_NO_BATCH_MTP").as_deref() == Ok("1") {
+        "off (MIST_NO_BATCH_MTP=1)"
+    } else {
+        "on (MTP-3+SAM)"
+    };
+    let cow_mode = if std::env::var("MIST_NO_COW_KV").as_deref() == Ok("1") {
+        "off (MIST_NO_COW_KV=1)"
+    } else {
+        "on"
+    };
+
+    println!(
+        "\nConcurrent Benchmark Summary (B={concurrency}, tg={tg}, temp={temp:.2}, batch_mtp={batch_mtp_mode}, cow_kv={cow_mode})"
+    );
+    println!("  Prompt tokens    : {total_prompt_toks} total ({total_cached_toks} cached)");
+    println!("  Generated tokens : {total_gen_toks} total in {wall_secs:.2}s wall (max decode {max_decode_secs:.2}s)");
+    println!("  Aggregate decode : {agg_decode_tps:.1} tok/s (e2e {agg_e2e_tps:.1} tok/s)");
+    println!(
+        "  Per-session dec  : min {min_sess_tps:.1} / med {med_sess_tps:.1} / max {max_sess_tps:.1} tok/s"
+    );
+    if !solo_decode_tps.is_empty() {
+        let solo_med = mist::bench::median(&solo_decode_tps);
+        println!(
+            "  B=1 baseline dec : med {solo_med:.1} tok/s (concurrency scaling {:.2}x)",
+            agg_decode_tps / solo_med.max(1e-9)
+        );
+    }
+    println!("  TTFT (prefill)   : min {min_ttft:.2}s / max {max_ttft:.2}s");
+    println!("  MTP/SAM spec     : {mtp_accepted}/{mtp_drafted} accepted ({mtp_acc_pct:.1}%)");
+    println!(
+        "  Memory & CoW KV  : avg state {avg_state_mib:.1} MiB | CoW saved {:.1} MiB | expert hit {avg_hit_pct:.1}% | footprint {footprint_gib:.2} GiB",
+        cow_saved_bytes as f64 / MIB
+    );
+    if check_parity {
+        let label = if parity_exact == concurrency {
+            "EXACT"
+        } else {
+            "DIFF"
+        };
+        println!("  Parity vs B=1    : {label} ({parity_exact}/{concurrency} sessions bit-exact)");
+        if parity_exact < concurrency {
+            for (i, (r, c)) in ref_texts.iter().zip(texts.iter()).enumerate() {
+                if r != c {
+                    let common = r.chars().zip(c.chars()).take_while(|(a, b)| a == b).count();
+                    let r_tail: String = r.chars().skip(common).take(40).collect();
+                    let c_tail: String = c.chars().skip(common).take(40).collect();
+                    eprintln!(
+                        "    [diff sess {i}] diverge at char {common}: ref={r_tail:?} vs conc={c_tail:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(path) = json_out {
+        let report = serde_json::json!({
+            "concurrency": concurrency,
+            "shared_prefix": shared_prefix,
+            "tg": tg,
+            "temp": temp,
+            "batch_mtp": batch_mtp_mode,
+            "cow_kv": cow_mode,
+            "wall_secs": wall_secs,
+            "max_decode_secs": max_decode_secs,
+            "total_prompt_tokens": total_prompt_toks,
+            "total_cached_tokens": total_cached_toks,
+            "total_generated_tokens": total_gen_toks,
+            "agg_decode_tps": agg_decode_tps,
+            "agg_e2e_tps": agg_e2e_tps,
+            "per_session_decode_tps": per_sess_tps,
+            "min_ttft_secs": min_ttft,
+            "max_ttft_secs": max_ttft,
+            "mtp_drafted": mtp_drafted,
+            "mtp_accepted": mtp_accepted,
+            "mtp_accept_pct": mtp_acc_pct,
+            "avg_state_mib": avg_state_mib,
+            "cow_saved_bytes": cow_saved_bytes,
+            "avg_expert_hit_pct": avg_hit_pct,
+            "footprint_gib": footprint_gib,
+            "parity_checked": check_parity,
+            "parity_exact_sessions": parity_exact,
+            "ref_hashes": ref_hashes,
+            "concurrent_hashes": conc_hashes,
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&report)?)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,6 +1493,34 @@ mod tests {
             }
         }
         assert!(Cli::try_parse_from(["mist", "bench", "--1m", "--frontiers", "0,4k"]).is_err());
+
+        let cli = Cli::try_parse_from([
+            "mist",
+            "bench",
+            "--concurrency",
+            "4",
+            "--shared-prefix",
+            "2048",
+            "--tg",
+            "64",
+            "--no-parity",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Bench {
+                concurrency,
+                shared_prefix,
+                tg,
+                no_parity,
+                ..
+            } => {
+                assert_eq!(concurrency, 4);
+                assert_eq!(shared_prefix, 2048);
+                assert_eq!(tg, 64);
+                assert!(no_parity);
+            }
+            other => panic!("expected Bench subcommand, got {other:?}"),
+        }
     }
 
     #[test]

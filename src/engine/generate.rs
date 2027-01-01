@@ -1,5 +1,6 @@
 //! Request execution: prompt formatting, prefix-cache prefill and decoding (standard / MTP-3).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -141,13 +142,14 @@ pub(super) fn maybe_save_radix_boundary(
     prompt_ids: &[u32],
     radix_saved_pos: &mut usize,
     radix_prev_key: &mut [u8; 32],
-    state: &ModelState,
+    state: &mut ModelState,
     pt: usize,
     force_gdp: bool,
     adapter_fp: Option<&[u8; 32]>,
 ) {
     let aligned_end = (state.pos / pt) * pt;
     if aligned_end > *radix_saved_pos && aligned_end < prompt_ids.len() {
+        let prev_saved = *radix_saved_pos;
         match prefix_cache.save_radix_chunk_range_scoped(
             &prompt_ids[..aligned_end],
             *radix_saved_pos,
@@ -173,6 +175,15 @@ pub(super) fn maybe_save_radix_boundary(
                     eprintln!("[mist-mem] optional radix chunk save skipped: {e:#}");
                 }
             }
+        }
+        // Save a zero-copy in-RAM CoW checkpoint at the final radix boundary (and first 1K page)
+        // so concurrent & subsequent requests sharing this prefix skip prefill with 0 disk writes!
+        if (force_gdp || prev_saved == 0) && state.pos == aligned_end {
+            let _ = prefix_cache.save_cow_radix_boundary_scoped(
+                &prompt_ids[..aligned_end],
+                state,
+                adapter_fp,
+            );
         }
     }
 }
@@ -736,34 +747,98 @@ pub(super) struct DecodeCoreOutcome {
     pub mtp_accepted: u64,
 }
 
-/// Bounded-memory exact suffix / N-gram drafter (`SAM`, `min_match >= 3`).
+/// Bounded-memory O(1) 4-gram-indexed exact suffix drafter (`SAM`, `min_match >= 5`).
 ///
 /// Proposes up to `MAX_MTP_DEPTH` continuation tokens at ~0 ms CPU cost when the trailing
-/// 3..=12 token suffix has an exact prior match in the recent prompt+output window, falling
-/// back seamlessly to GPU MTP-3 on misses. Strictly output-neutral (`L-Exact`): only invoked
-/// on greedy decoding and always verified by the exact target model (`verify_draft_batch`).
+/// `5..=16` token suffix (or `6..=16` for stochastic sampling) has an exact prior match in the
+/// recent `16,384`-token prompt+output window, falling back seamlessly to GPU MTP-3 on misses.
+///
+/// Strictly output-neutral and performance-gated:
+/// - **Greedy (`temp <= 0`, including penalties, logprobs, and `llguidance` grammars):**
+///   Bit-exact `L-Exact` via exact target verification, scaling depth conservatively on 5-token
+///   matches (`<= 2`) vs `6+`-token matches (`<= 3`) and adaptively yielding to GPU MTP-3 whenever
+///   observed SAM acceptance drops below MTP-3's baseline.
+/// - **Stochastic (`temp > 0`):** Mathematically exact `L-Dist` via Dirac-delta proposal
+///   `q(x) = 1[x == d]` verified by Leviathan et al. residual rejection sampling (`accept = p(d)`,
+///   `residual = norm(p(y) * 1[y != d])`), requiring `>= 6`-token exact matches and gated adaptively
+///   on observed acceptance rate so creative prompts prefer GPU MTP-3's full distribution.
 pub(super) struct SamDrafter {
     enabled: bool,
+    stochastic_enabled: bool,
     hist: Vec<u32>,
+    /// Maps trailing 4-gram `(t0, t1, t2, t3)` -> bounded recent start indices in `hist`.
+    ngrams: HashMap<(u32, u32, u32, u32), Vec<u32>>,
+    /// Observed greedy SAM acceptance EMA and cooldown steps when throttled below MTP-3.
+    ema_greedy_acc: f32,
+    greedy_cooldown: usize,
+    /// Observed stochastic SAM acceptance EMA (used only when `temp > 0`).
+    ema_stoch_acc: f32,
+    stoch_cooldown: usize,
 }
 
 impl SamDrafter {
-    const MAX_WINDOW: usize = 8192;
-    const MIN_MATCH: usize = 3;
-    const MAX_MATCH: usize = 12;
+    const MAX_WINDOW: usize = 16_384;
+    const KEY_LEN: usize = 4;
+    const MIN_MATCH_GREEDY: usize = 5;
+    const MIN_MATCH_STOCH: usize = 6;
+    const MAX_MATCH: usize = 16;
+    const MAX_POSTINGS_PER_KEY: usize = 16;
+    const STOCH_MAX_TEMP: f32 = 0.75;
+    const COOLDOWN_STEPS: usize = 12;
 
     pub(super) fn new(prompt_ids: &[u32]) -> Self {
         let enabled = std::env::var("MIST_NO_SAM")
             .map(|v| v != "1")
             .unwrap_or(true);
-        let mut hist = Vec::new();
+        let stochastic_enabled = enabled
+            && std::env::var("MIST_NO_STOCHASTIC_SAM")
+                .map(|v| v != "1")
+                .unwrap_or(true);
+        let mut s = Self {
+            enabled,
+            stochastic_enabled,
+            hist: Vec::new(),
+            ngrams: HashMap::new(),
+            ema_greedy_acc: 0.75,
+            greedy_cooldown: 0,
+            ema_stoch_acc: 0.65,
+            stoch_cooldown: 0,
+        };
         if enabled {
             let start = prompt_ids.len().saturating_sub(Self::MAX_WINDOW);
             let slice = &prompt_ids[start..];
-            hist.reserve(slice.len().min(Self::MAX_WINDOW));
-            hist.extend_from_slice(slice);
+            s.hist.reserve(slice.len().min(Self::MAX_WINDOW));
+            s.hist.extend_from_slice(slice);
+            s.rebuild_index();
         }
-        Self { enabled, hist }
+        s
+    }
+
+    fn index_key(&mut self, start_pos: usize) {
+        if start_pos + Self::KEY_LEN > self.hist.len() {
+            return;
+        }
+        let key = (
+            self.hist[start_pos],
+            self.hist[start_pos + 1],
+            self.hist[start_pos + 2],
+            self.hist[start_pos + 3],
+        );
+        let list = self.ngrams.entry(key).or_default();
+        if list.len() >= Self::MAX_POSTINGS_PER_KEY {
+            list.remove(0);
+        }
+        list.push(start_pos as u32);
+    }
+
+    fn rebuild_index(&mut self) {
+        self.ngrams.clear();
+        if self.hist.len() >= Self::KEY_LEN {
+            self.ngrams.reserve(self.hist.len().min(4096));
+            for i in 0..=self.hist.len() - Self::KEY_LEN {
+                self.index_key(i);
+            }
+        }
     }
 
     #[inline]
@@ -774,36 +849,165 @@ impl SamDrafter {
         if self.hist.len() >= Self::MAX_WINDOW {
             let drop_n = Self::MAX_WINDOW / 4;
             self.hist.drain(..drop_n);
+            self.hist.push(token);
+            self.rebuild_index();
+            return;
         }
         self.hist.push(token);
+        if self.hist.len() >= Self::KEY_LEN {
+            self.index_key(self.hist.len() - Self::KEY_LEN);
+        }
     }
 
-    /// Find the most recent exact match of the longest trailing suffix (`3..=12` tokens) and
-    /// return up to `max_k` continuation tokens.
-    pub(super) fn draft(&self, max_k: usize) -> Vec<u32> {
+    /// Find the most recent exact match of the longest trailing suffix (`min_match..=16` tokens) in
+    /// O(1) amortized time via the 4-gram index and return `(match_len, continuations)`.
+    fn draft_with_min_match(&self, max_k: usize, min_match: usize) -> (usize, Vec<u32>) {
         if !self.enabled || max_k == 0 {
-            return Vec::new();
+            return (0, Vec::new());
         }
+        let min_m = min_match.max(Self::KEY_LEN);
         let n = self.hist.len();
-        if n < Self::MIN_MATCH + 1 {
-            return Vec::new();
+        if n < min_m + 1 {
+            return (0, Vec::new());
         }
-        let max_len = Self::MAX_MATCH.min(n - 1);
-        for mlen in (Self::MIN_MATCH..=max_len).rev() {
-            let needle = &self.hist[n - mlen..n];
-            let mut pos = n - mlen;
-            while pos > 0 {
-                pos -= 1;
-                if &self.hist[pos..pos + mlen] == needle {
-                    let cont = pos + mlen;
-                    let avail = (n - cont).min(max_k);
-                    if avail > 0 {
-                        return self.hist[cont..cont + avail].to_vec();
-                    }
+        let key_start = n - Self::KEY_LEN;
+        let key = (
+            self.hist[key_start],
+            self.hist[key_start + 1],
+            self.hist[key_start + 2],
+            self.hist[key_start + 3],
+        );
+        let Some(postings) = self.ngrams.get(&key) else {
+            return (0, Vec::new());
+        };
+        let extra_cap = Self::MAX_MATCH - Self::KEY_LEN;
+        let mut best_mlen = 0usize;
+        let mut best_cont = 0usize;
+        for &p_u32 in postings.iter().rev() {
+            let p = p_u32 as usize;
+            if p >= key_start {
+                continue;
+            }
+            let cont = p + Self::KEY_LEN;
+            if cont >= n {
+                continue;
+            }
+            let max_back = p.min(key_start).min(extra_cap);
+            let mut extra = 0usize;
+            while extra < max_back && self.hist[p - 1 - extra] == self.hist[key_start - 1 - extra] {
+                extra += 1;
+            }
+            let mlen = Self::KEY_LEN + extra;
+            if mlen >= min_m && mlen > best_mlen {
+                best_mlen = mlen;
+                best_cont = cont;
+                if best_mlen == Self::MAX_MATCH {
+                    break;
                 }
             }
         }
-        Vec::new()
+        if best_mlen == 0 {
+            return (0, Vec::new());
+        }
+        // Conservative depth scaling: a borderline 5-token match caps at <= 2 tokens so we never
+        // force a full T=4 target verify pass on weak coincidental matches.
+        let depth_cap = if best_mlen <= Self::MIN_MATCH_GREEDY {
+            max_k.min(2)
+        } else {
+            max_k
+        };
+        let avail = (n - best_cont).min(depth_cap);
+        (best_mlen, self.hist[best_cont..best_cont + avail].to_vec())
+    }
+
+    /// Find the most recent exact match of the longest trailing suffix (`5..=16` tokens) in
+    /// O(1) amortized time via the 4-gram index and return up to `max_k` continuation tokens.
+    #[cfg(test)]
+    pub(super) fn draft(&self, max_k: usize) -> Vec<u32> {
+        self.draft_with_min_match(max_k, Self::MIN_MATCH_GREEDY).1
+    }
+
+    /// Propose strictly lossless (`L-Exact` greedy or `L-Dist` stochastic) SAM draft proposals,
+    /// respecting active `llguidance` grammar / tool-choice constraints and adaptive acceptance
+    /// gating against `mtp_acc_baseline`. Returns an empty `Vec` when GPU MTP-3 should draft.
+    pub(super) fn draft_proposals(
+        &mut self,
+        sampler: &mut Sampler,
+        max_k: usize,
+        mtp_acc_baseline: f32,
+    ) -> Result<Vec<crate::sampler::DraftProposal>> {
+        if !self.enabled || max_k == 0 {
+            return Ok(Vec::new());
+        }
+        let is_stochastic = sampler.cfg.temperature > 0.0;
+        let min_match = if is_stochastic {
+            if !self.stochastic_enabled || sampler.cfg.temperature > Self::STOCH_MAX_TEMP {
+                return Ok(Vec::new());
+            }
+            let min_acc = (mtp_acc_baseline - 0.10).clamp(0.45, 0.65);
+            if self.ema_stoch_acc < min_acc {
+                if self.stoch_cooldown > 0 {
+                    self.stoch_cooldown -= 1;
+                    return Ok(Vec::new());
+                }
+                // Re-probe once after cooldown so repetitive spans later in the response recover.
+                self.stoch_cooldown = Self::COOLDOWN_STEPS;
+            }
+            Self::MIN_MATCH_STOCH
+        } else {
+            let min_acc = (mtp_acc_baseline - 0.05).clamp(0.55, 0.72);
+            if self.ema_greedy_acc < min_acc {
+                if self.greedy_cooldown > 0 {
+                    self.greedy_cooldown -= 1;
+                    return Ok(Vec::new());
+                }
+                self.greedy_cooldown = Self::COOLDOWN_STEPS;
+            }
+            Self::MIN_MATCH_GREEDY
+        };
+        let (_, sam_toks) = self.draft_with_min_match(max_k, min_match);
+        if sam_toks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut props = memory::try_vec_with_capacity(sam_toks.len(), "SAM draft proposals")?;
+        if sampler.has_active_grammar_mask() || !sampler.can_use_fast_greedy_argmax() {
+            sampler.begin_speculative_grammar();
+            for &t in &sam_toks {
+                if !sampler.is_draft_token_allowed(t) {
+                    break;
+                }
+                props.push(crate::sampler::DraftProposal::greedy(t));
+                if !sampler.speculative_advance_grammar(t) {
+                    break;
+                }
+            }
+            sampler.rollback_speculative_grammar();
+        } else {
+            for t in sam_toks {
+                props.push(crate::sampler::DraftProposal::greedy(t));
+            }
+        }
+        Ok(props)
+    }
+
+    /// Update adaptive greedy/stochastic SAM acceptance EMA after a verified SAM step.
+    #[inline]
+    pub(super) fn record_outcome(&mut self, is_stochastic: bool, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        let obs = (accepted as f32 / drafted as f32).clamp(0.0, 1.0);
+        if is_stochastic {
+            self.ema_stoch_acc = 0.75 * self.ema_stoch_acc + 0.25 * obs;
+            if self.ema_stoch_acc < 0.45 && self.stoch_cooldown == 0 {
+                self.stoch_cooldown = Self::COOLDOWN_STEPS;
+            }
+        } else {
+            self.ema_greedy_acc = 0.75 * self.ema_greedy_acc + 0.25 * obs;
+            if self.ema_greedy_acc < 0.55 && self.greedy_cooldown == 0 {
+                self.greedy_cooldown = Self::COOLDOWN_STEPS;
+            }
+        }
     }
 }
 
@@ -921,31 +1125,10 @@ where
                         "MTP draft hidden snapshot",
                     )?;
                     let mut used_sam = false;
-                    let (proposals, drafts_run) = if sampler.can_use_fast_greedy_argmax() {
-                        let sam_toks = sam.draft(req_depth);
-                        if !sam_toks.is_empty() {
-                            used_sam = true;
-                            let mut props = memory::try_vec_with_capacity(
-                                sam_toks.len(),
-                                "SAM draft proposals",
-                            )?;
-                            for t in sam_toks {
-                                props.push(crate::sampler::DraftProposal::greedy(t));
-                            }
-                            (props, 0usize)
-                        } else {
-                            mtp.draft_chain(
-                                &model.params,
-                                &h_init,
-                                next_token,
-                                req_depth,
-                                Some(&gate),
-                                &model.tok_embeddings,
-                                &model.output,
-                                state,
-                                sampler,
-                            )?
-                        }
+                    let sam_props = sam.draft_proposals(sampler, req_depth, ema_obs_acc[0])?;
+                    let (proposals, drafts_run) = if !sam_props.is_empty() {
+                        used_sam = true;
+                        (sam_props, 0usize)
                     } else {
                         mtp.draft_chain(
                             &model.params,
@@ -1144,7 +1327,9 @@ where
                             }
                         }
 
-                        if !used_sam {
+                        if used_sam {
+                            sam.record_outcome(sampler.cfg.temperature > 0.0, draft_k, accepted);
+                        } else {
                             let tested = (accepted + 1).min(draft_k).min(3);
                             for d in 0..tested {
                                 let obs = if d < accepted { 1.0 } else { 0.0 };
@@ -1351,6 +1536,7 @@ fn run_decode<'a, E: ExpertStore>(
         ssd_read_bytes: es.bytes_ssd_read,
         ssd_write_bytes: 0,
         state_bytes: state.state_memory_bytes(),
+        cow_shared_kv_bytes: state.cow_shared_kv_bytes(),
     })
 }
 
@@ -1387,6 +1573,7 @@ pub(super) fn make_cancelled_stats<E: ExpertStore>(
         ssd_read_bytes: es.bytes_ssd_read,
         ssd_write_bytes: state.kv_spill_write_bytes(),
         state_bytes: state.state_memory_bytes(),
+        cow_shared_kv_bytes: state.cow_shared_kv_bytes(),
     }
 }
 
@@ -1456,18 +1643,86 @@ fn run_prefill_and_decode<'a, E: ExpertStore>(
 #[cfg(test)]
 mod sam_tests {
     use super::SamDrafter;
+    use crate::sampler::{Sampler, SamplerConfig};
 
     #[test]
-    fn sam_drafter_requires_min_match_3_and_picks_most_recent() {
-        let mut sam = SamDrafter {
-            enabled: true,
-            hist: vec![10, 20, 30, 40, 50, 99, 10, 20, 30, 60, 70, 80, 10, 20],
-        };
-        // Only a 2-token suffix match [10, 20] -> must return empty (min_match = 3)!
+    fn sam_drafter_requires_min_match_5_and_scales_depth_with_match_len() {
+        let mut sam = SamDrafter::new(&[
+            1, 2, 10, 20, 30, 40, 50, 99, 1, 2, 10, 20, 30, 60, 70, 80, 1, 2, 10, 20,
+        ]);
+        sam.enabled = true;
+        sam.rebuild_index();
+        // Only a 4-token suffix match [1, 2, 10, 20] -> must return empty (min_match = 5)!
         assert!(sam.draft(3).is_empty());
-        // Push 30 -> trailing [10, 20, 30] matches most recent occurrence -> [60, 70, 80]!
+        // Push 30 -> 5-token match [1, 2, 10, 20, 30] picks most recent -> capped at <= 2 tokens!
         sam.push(30);
-        assert_eq!(sam.draft(3), vec![60, 70, 80]);
+        assert_eq!(sam.draft(3), vec![60, 70]);
         assert_eq!(sam.draft(2), vec![60, 70]);
+
+        // 6-token match unlocks full max_k = 3 continuation!
+        let mut sam6 = SamDrafter::new(&[9, 1, 2, 10, 20, 30, 60, 70, 80, 99, 9, 1, 2, 10, 20, 30]);
+        sam6.enabled = true;
+        sam6.rebuild_index();
+        assert_eq!(sam6.draft(3), vec![60, 70, 80]);
+    }
+
+    #[test]
+    fn sam_drafter_prefers_longest_match_and_gates_greedy_and_stochastic() {
+        // Earlier 6-token match [5, 6, 7, 10, 20, 30] -> [100, 101, 102] beats more recent 5-token
+        // match [9, 6, 7, 10, 20, 30] -> [200, 201, 202].
+        let mut sam = SamDrafter::new(&[
+            5, 6, 7, 10, 20, 30, 100, 101, 102, 9, 6, 7, 10, 20, 30, 200, 201, 202, 5, 6, 7, 10,
+            20, 30,
+        ]);
+        sam.enabled = true;
+        sam.stochastic_enabled = true;
+        sam.rebuild_index();
+        assert_eq!(sam.draft(3), vec![100, 101, 102]);
+
+        let mut s_greedy = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        });
+        let g_props = sam
+            .draft_proposals(&mut s_greedy, 3, 0.72)
+            .expect("greedy SAM");
+        assert_eq!(g_props.len(), 3);
+        assert_eq!(g_props[0].token, 100);
+
+        // Low observed greedy acceptance throttles greedy SAM until cooldown expires
+        for _ in 0..8 {
+            sam.record_outcome(false, 3, 0);
+        }
+        assert!(sam
+            .draft_proposals(&mut s_greedy, 3, 0.72)
+            .unwrap()
+            .is_empty());
+
+        let mut s_low = Sampler::new(SamplerConfig {
+            temperature: 0.6,
+            ..Default::default()
+        });
+        let props = sam
+            .draft_proposals(&mut s_low, 2, 0.65)
+            .expect("stochastic SAM");
+        assert_eq!(props.len(), 2);
+        assert_eq!(props[0].token, 100);
+        assert_eq!(props[1].token, 101);
+
+        // High temperature (> 0.75) yields to GPU MTP-3
+        let mut s_high = Sampler::new(SamplerConfig {
+            temperature: 1.0,
+            ..Default::default()
+        });
+        assert!(sam
+            .draft_proposals(&mut s_high, 2, 0.65)
+            .unwrap()
+            .is_empty());
+
+        // Low observed stochastic acceptance throttles SAM until cooldown expires
+        for _ in 0..8 {
+            sam.record_outcome(true, 2, 0);
+        }
+        assert!(sam.draft_proposals(&mut s_low, 2, 0.65).unwrap().is_empty());
     }
 }

@@ -25,7 +25,7 @@ use super::serialize::{
     deserialize_snapshot, read_blob, read_bytes, read_u32_le, read_u64_le, write_blob,
     write_snapshot,
 };
-use super::{ModelState, StateSnapshot};
+use super::{ModelState, SharedPrefixMetalKv, StateSnapshot};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const DEFAULT_MAX_DISK_BYTES: u64 = 64 * GIB;
@@ -381,19 +381,58 @@ impl WriteBudgetState {
     }
 }
 
+enum RamPayload {
+    Snapshot(StateSnapshot),
+    Cow(Arc<SharedPrefixMetalKv>),
+}
+
+impl RamPayload {
+    fn cpu_bytes(&self) -> usize {
+        match self {
+            Self::Snapshot(s) => s.approx_memory_bytes(),
+            Self::Cow(c) => c.cpu_bytes(),
+        }
+    }
+
+    fn logical_bytes(&self) -> usize {
+        match self {
+            Self::Snapshot(s) => s.approx_memory_bytes(),
+            Self::Cow(c) => c.approx_total_bytes(),
+        }
+    }
+
+    fn to_state_snapshot(&self) -> Result<StateSnapshot> {
+        match self {
+            Self::Snapshot(s) => Ok(s.clone()),
+            Self::Cow(c) => c.to_state_snapshot(),
+        }
+    }
+}
+
 struct RamCacheEntry {
     scope_seed: [u8; 32],
     prefix_ids: Vec<u32>,
-    snap: StateSnapshot,
+    payload: RamPayload,
+    /// Bytes charged directly to `MemoryAccount::PrefixRam` (excludes `SharedMetalDsaPages`,
+    /// which self-account in `MemoryAccount::State` via `Drop`).
+    cpu_bytes: usize,
+    /// Logical RAM footprint (CPU + GPU pages) bounded by `PrefixRamState::max_ram_bytes`.
     bytes: usize,
     last_tick: u64,
     hits: u64,
     persisted_to_disk: bool,
 }
 
+struct CowLiveEntry {
+    scope_seed: [u8; 32],
+    prefix_ids: Vec<u32>,
+    cow: Weak<SharedPrefixMetalKv>,
+}
+
 struct PrefixRamState {
     ram: HashMap<[u8; 32], RamCacheEntry>,
     ram_bytes: usize,
+    ram_cpu_charged: usize,
     max_ram_bytes: usize,
     access_tick: u64,
 }
@@ -563,6 +602,9 @@ fn create_cache_file(path: &Path, private: bool) -> io::Result<File> {
 ///   write policies, rolling 24h SSD write budgets, free-space-aware disk quotas, and TTL expiry.
 pub struct HiStatePrefixCache {
     ram: Arc<Mutex<PrefixRamState>>,
+    /// Live weak registry of active CoW prefix slabs across concurrent sessions (allows zero-copy
+    /// prefix sharing even for > 256 MiB prompts while auto-freeing once the last session ends).
+    cow_live: Mutex<HashMap<[u8; 32], CowLiveEntry>>,
     disk_dir: Option<PathBuf>,
     model_fingerprint: [u8; 32],
     disk_quota_bytes: u64,
@@ -581,22 +623,23 @@ impl Drop for HiStatePrefixCache {
         // yet written to disk so hot conversations survive clean server restarts without writing
         // one-off prompts to SSD. Skip write-back when using an ephemeral key since the key is
         // about to be destroyed.
-        let mut to_flush: Vec<([u8; 32], Vec<u32>, StateSnapshot)> = Vec::new();
+        let mut to_flush: Vec<([u8; 32], Vec<u32>, RamPayload)> = Vec::new();
         if let Ok(mut g) = self.ram.lock() {
             if self.disk_dir.is_some() && !is_ephemeral {
                 for (key, entry) in g.ram.drain() {
                     if !entry.persisted_to_disk && entry.hits >= 1 {
-                        to_flush.push((key, entry.prefix_ids, entry.snap));
+                        to_flush.push((key, entry.prefix_ids, entry.payload));
                     }
                 }
             } else {
                 g.ram.clear();
             }
-            let bytes = g.ram_bytes as u64;
+            let bytes = g.ram_cpu_charged as u64;
             if bytes > 0 {
                 memory::release_global(MemoryAccount::PrefixRam, bytes);
             }
             g.ram_bytes = 0;
+            g.ram_cpu_charged = 0;
         }
         if let Some(ref dir) = self.disk_dir {
             if is_ephemeral {
@@ -606,8 +649,10 @@ impl Drop for HiStatePrefixCache {
                     }
                 }
             } else {
-                for (key, ids, snap) in to_flush {
-                    let _ = self.write_exact_snapshot_to_disk(dir, &key, &ids, &snap);
+                for (key, ids, payload) in to_flush {
+                    if let Ok(snap) = payload.to_state_snapshot() {
+                        let _ = self.write_exact_snapshot_to_disk(dir, &key, &ids, &snap);
+                    }
                 }
             }
             self.telemetry.flush_ledger(dir);
@@ -683,6 +728,7 @@ impl HiStatePrefixCache {
         let ram = Arc::new(Mutex::new(PrefixRamState {
             ram: HashMap::new(),
             ram_bytes: 0,
+            ram_cpu_charged: 0,
             max_ram_bytes,
             access_tick: 0,
         }));
@@ -707,7 +753,8 @@ impl HiStatePrefixCache {
                     };
                     if let Some(entry) = g.ram.remove(&key) {
                         g.ram_bytes = g.ram_bytes.saturating_sub(entry.bytes);
-                        freed = freed.saturating_add(entry.bytes as u64);
+                        g.ram_cpu_charged = g.ram_cpu_charged.saturating_sub(entry.cpu_bytes);
+                        freed = freed.saturating_add(entry.cpu_bytes as u64);
                     } else {
                         break;
                     }
@@ -745,6 +792,7 @@ impl HiStatePrefixCache {
 
         let cache = Self {
             ram,
+            cow_live: Mutex::new(HashMap::new()),
             disk_dir: active_dir,
             model_fingerprint,
             disk_quota_bytes,
@@ -1574,7 +1622,31 @@ impl HiStatePrefixCache {
         let seed = self.scoped_fingerprint(adapter_fp);
         let prefix = &prompt_ids[..prompt_ids.len() - 1];
 
-        // 1. Scan in-RAM exact prefixes matching this `(model, adapter)` seed first.
+        // 1. Scan live active CoW prefixes (zero-copy GPU page sharing across concurrent sessions,
+        //    including giant > 256 MiB prompts) and in-RAM exact prefixes matching `(model, adapter)`.
+        let mut best_cow_len = 0usize;
+        let mut best_cow_arc: Option<Arc<SharedPrefixMetalKv>> = None;
+        if state.metal.is_some() && std::env::var("MIST_NO_COW_KV").as_deref() != Ok("1") {
+            if let Ok(mut live) = self.cow_live.lock() {
+                live.retain(|_, e| e.cow.strong_count() > 0);
+                for entry in live.values() {
+                    if entry.scope_seed != seed {
+                        continue;
+                    }
+                    let l = entry.prefix_ids.len();
+                    if l > best_cow_len
+                        && l < prompt_ids.len()
+                        && &prompt_ids[..l] == entry.prefix_ids.as_slice()
+                    {
+                        if let Some(arc) = entry.cow.upgrade() {
+                            best_cow_len = l;
+                            best_cow_arc = Some(arc);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut best_ram_len = 0usize;
         let mut best_ram_key: Option<[u8; 32]> = None;
         if let Ok(g) = self.ram.lock() {
@@ -1593,8 +1665,20 @@ impl HiStatePrefixCache {
             }
         }
 
-        // Exact full-prefix hit in RAM cannot be beaten in length; restore immediately.
-        if best_ram_len == prefix.len() {
+        let best_in_mem_len = best_ram_len.max(best_cow_len);
+        // Exact full-prefix hit in RAM or live CoW cannot be beaten in length; restore immediately.
+        if best_in_mem_len == prefix.len() {
+            if best_cow_len == prefix.len() {
+                if let Some(cow) = best_cow_arc.take() {
+                    if state.restore_cow(&cow).is_ok() {
+                        self.telemetry
+                            .ram_tokens_reused
+                            .fetch_add(best_cow_len as u64, Ordering::Relaxed);
+                        return Ok(best_cow_len);
+                    }
+                    state.reset();
+                }
+            }
             if let Some(key) = best_ram_key.take() {
                 if self.restore_ram_entry(&key, state)? {
                     return Ok(best_ram_len);
@@ -1602,24 +1686,25 @@ impl HiStatePrefixCache {
                 best_ram_len = 0;
             }
         }
+        let best_in_mem_len = best_ram_len.max(best_cow_len);
 
         let mut tried_radix = false;
         if let Some(ref dir) = self.disk_dir {
             // 2. Check exact full-prefix SSD snapshot (`MISTHS02`) via mmap!
-            if prefix.len() > best_ram_len
+            if prefix.len() > best_in_mem_len
                 && self.try_restore_exact_disk(dir, &seed, prefix, state)?
             {
                 return Ok(prefix.len());
             }
 
-            // 3. Walk BLAKE3-chained 1,024-token Paged Radix SSD cache when it can beat RAM.
+            // 3. Walk BLAKE3-chained 1,024-token Paged Radix SSD cache when it can beat RAM/CoW.
             let pt = Self::RADIX_PAGE_TOKENS;
             let max_pages = prefix.len() / pt;
-            if max_pages * pt > best_ram_len {
+            if max_pages * pt > best_in_mem_len {
                 tried_radix = true;
                 let matched_keys = self.find_radix_page_keys(dir, &seed, prompt_ids, max_pages)?;
                 let radix_len = matched_keys.len() * pt;
-                if radix_len > best_ram_len {
+                if radix_len > best_in_mem_len {
                     match self.hydrate_radix_pages(dir, &matched_keys, state) {
                         Ok(()) => {
                             self.telemetry
@@ -1633,7 +1718,18 @@ impl HiStatePrefixCache {
             }
         }
 
-        // 4. Restore the longest in-RAM prefix when nothing longer was restored from disk.
+        // 4. Restore the longest live CoW or in-RAM prefix when nothing longer came from disk.
+        if best_cow_len >= best_ram_len && best_cow_len > 0 {
+            if let Some(cow) = best_cow_arc.take() {
+                if state.restore_cow(&cow).is_ok() {
+                    self.telemetry
+                        .ram_tokens_reused
+                        .fetch_add(best_cow_len as u64, Ordering::Relaxed);
+                    return Ok(best_cow_len);
+                }
+                state.reset();
+            }
+        }
         if let Some(key) = best_ram_key {
             if self.restore_ram_entry(&key, state)? {
                 return Ok(best_ram_len);
@@ -1703,22 +1799,26 @@ impl HiStatePrefixCache {
                 return Ok(false);
             };
             g.ram_bytes = g.ram_bytes.saturating_sub(entry.bytes);
+            g.ram_cpu_charged = g.ram_cpu_charged.saturating_sub(entry.cpu_bytes);
             entry
         };
         let scope_seed = taken.scope_seed;
         let len = taken.prefix_ids.len();
-        let bytes = taken.bytes;
+        let cpu_bytes = taken.cpu_bytes;
         let next_hits = taken.hits.saturating_add(1);
         let persisted = taken.persisted_to_disk;
         let ids = taken.prefix_ids;
-        let snap = taken.snap;
-        memory::release_global(MemoryAccount::PrefixRam, bytes as u64);
-        let _guard = match memory::reserve_transient(bytes as u64, "prefix RAM restore temp") {
+        let payload = taken.payload;
+        memory::release_global(MemoryAccount::PrefixRam, cpu_bytes as u64);
+        let _guard = match memory::reserve_transient(cpu_bytes as u64, "prefix RAM restore temp") {
             Ok(g) => g,
             Err(e) if memory::is_allocation_error(&e) => return Ok(false),
             Err(e) => return Err(e),
         };
-        let restore_res = state.restore(&snap);
+        let restore_res = match &payload {
+            RamPayload::Snapshot(snap) => state.restore(snap),
+            RamPayload::Cow(cow) => state.restore_cow(cow),
+        };
         drop(_guard);
         match restore_res {
             Ok(()) => {
@@ -1733,7 +1833,7 @@ impl HiStatePrefixCache {
             Err(e) => return Err(e),
         }
         if let Err(e) =
-            self.insert_ram_bounded_with_meta(*key, scope_seed, ids, snap, next_hits, persisted)
+            self.insert_ram_payload_with_meta(*key, scope_seed, ids, payload, next_hits, persisted)
         {
             if memory::is_allocation_error(&e) {
                 return Ok(true);
@@ -1990,6 +2090,72 @@ impl HiStatePrefixCache {
         Ok(true)
     }
 
+    /// Save a zero-copy Copy-on-Write (CoW) in-RAM checkpoint at a `1,024`-token radix boundary
+    /// (`prefix_ids.len() >= 256`) with ZERO disk writes and ZERO duplicate GPU KV slabs.
+    ///
+    /// Re-attaches the exported `Arc<SharedMetalDsaPages>` onto `state` so the prefilling leader
+    /// and any concurrent followers sharing the same prefix read the exact same physical Metal
+    /// pages without duplicating KV memory or re-prefilling the shared prefix.
+    pub fn save_cow_radix_boundary_scoped(
+        &self,
+        prefix_ids: &[u32],
+        state: &mut ModelState,
+        adapter_fp: Option<&[u8; 32]>,
+    ) -> Result<()> {
+        if state.metal.is_none()
+            || prefix_ids.len() < super::MetalDsaState::PAGE_TOKENS
+            || std::env::var("MIST_NO_COW_KV").as_deref() == Ok("1")
+        {
+            return Ok(());
+        }
+        let seed = self.scoped_fingerprint(adapter_fp);
+        let key = Self::hash_tokens_with_seed(&seed, prefix_ids);
+        if let Ok(g) = self.ram.lock() {
+            if g.ram.contains_key(&key) {
+                return Ok(());
+            }
+        }
+        if let Ok(live) = self.cow_live.lock() {
+            if live.get(&key).is_some_and(|e| e.cow.strong_count() > 0) {
+                return Ok(());
+            }
+        }
+        let cow_opt = match state.snapshot_cow() {
+            Ok(c) => c,
+            Err(e) if memory::is_allocation_error(&e) => None,
+            Err(e) => return Err(e),
+        };
+        let Some(cow) = cow_opt else {
+            return Ok(());
+        };
+        let _ = state.attach_cow_kv(&cow);
+
+        let mut ids = memory::try_vec_with_capacity(prefix_ids.len(), "cow radix prefix ids")?;
+        ids.extend_from_slice(prefix_ids);
+        if let Ok(mut live) = self.cow_live.lock() {
+            live.retain(|_, e| e.cow.strong_count() > 0);
+            if live.len() < 64 {
+                live.insert(
+                    key,
+                    CowLiveEntry {
+                        scope_seed: seed,
+                        prefix_ids: ids.clone(),
+                        cow: Arc::downgrade(&cow),
+                    },
+                );
+            }
+        }
+        let max_ram_bytes = self.ram.lock().map(|g| g.max_ram_bytes).unwrap_or(0);
+        let logical = cow
+            .approx_total_bytes()
+            .saturating_add(ids.len().saturating_mul(4));
+        if max_ram_bytes > 0 && logical <= max_ram_bytes {
+            let _ =
+                self.insert_ram_payload_with_meta(key, seed, ids, RamPayload::Cow(cow), 0, false);
+        }
+        Ok(())
+    }
+
     pub fn save_prefix(&mut self, prefix_ids: &[u32], state: &mut ModelState) -> Result<()> {
         self.save_prefix_scoped(prefix_ids, state, None)
     }
@@ -2003,7 +2169,77 @@ impl HiStatePrefixCache {
         if prefix_ids.is_empty() {
             return Ok(());
         }
+        let seed = self.scoped_fingerprint(adapter_fp);
+        let key = Self::hash_tokens_with_seed(&seed, prefix_ids);
         let max_ram_bytes = self.ram.lock().map(|g| g.max_ram_bytes).unwrap_or(0);
+        let cow_enabled =
+            state.metal.is_some() && std::env::var("MIST_NO_COW_KV").as_deref() != Ok("1");
+
+        // Zero-copy CoW path for Metal states with >= 1 full 256-token page:
+        // Export immutable GPU pages once, re-bind the leader session to them (freeing duplicate
+        // private pages), register a live Weak for concurrent followers (any length!), and keep
+        // in the bounded RAM LRU when within `max_ram_bytes`.
+        if cow_enabled && prefix_ids.len() >= super::MetalDsaState::PAGE_TOKENS {
+            let cow_opt = match state.snapshot_cow() {
+                Ok(c) => c,
+                Err(e) if memory::is_allocation_error(&e) => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(cow) = cow_opt {
+                // Re-bind the leader session onto `cow`'s immutable GPU slabs so leader and
+                // concurrent followers share the exact same physical pages with zero duplication!
+                let _ = state.attach_cow_kv(&cow);
+
+                let mut ids = memory::try_vec_with_capacity(prefix_ids.len(), "prefix ids")?;
+                ids.extend_from_slice(prefix_ids);
+                if let Ok(mut live) = self.cow_live.lock() {
+                    live.retain(|_, e| e.cow.strong_count() > 0);
+                    if live.len() < 64 {
+                        live.insert(
+                            key,
+                            CowLiveEntry {
+                                scope_seed: seed,
+                                prefix_ids: ids.clone(),
+                                cow: Arc::downgrade(&cow),
+                            },
+                        );
+                    }
+                }
+
+                let mut persisted = false;
+                let logical = cow
+                    .approx_total_bytes()
+                    .saturating_add(ids.len().saturating_mul(4));
+                if max_ram_bytes == 0 || logical > max_ram_bytes {
+                    return Ok(());
+                }
+                if let Some(ref dir) = self.disk_dir {
+                    if self.write_policy == PrefixCacheWritePolicy::WriteThrough {
+                        if let Ok(snap) = cow.to_state_snapshot() {
+                            persisted =
+                                self.write_exact_snapshot_to_disk(dir, &key, prefix_ids, &snap)?;
+                        }
+                    } else {
+                        self.telemetry
+                            .disk_writes_skipped_policy
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                return match self.insert_ram_payload_with_meta(
+                    key,
+                    seed,
+                    ids,
+                    RamPayload::Cow(cow),
+                    0,
+                    persisted,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(e) if memory::is_allocation_error(&e) => Ok(()),
+                    Err(e) => Err(e),
+                };
+            }
+        }
+
         let est_snapshot = state.estimated_snapshot_bytes() as usize;
         let est_entry = est_snapshot.saturating_add(prefix_ids.len().saturating_mul(4));
         // Exact full-prefix snapshots are bounded by the RAM prefix-cache cap. Larger
@@ -2012,8 +2248,6 @@ impl HiStatePrefixCache {
         if max_ram_bytes == 0 || est_entry > max_ram_bytes {
             return Ok(());
         }
-        let seed = self.scoped_fingerprint(adapter_fp);
-        let key = Self::hash_tokens_with_seed(&seed, prefix_ids);
         let snap = match state.snapshot() {
             Ok(s) => s,
             Err(e) if memory::is_allocation_error(&e) => return Ok(()),
@@ -2041,7 +2275,14 @@ impl HiStatePrefixCache {
         let mut ids = memory::try_vec_with_capacity(prefix_ids.len(), "prefix ids")?;
         ids.extend_from_slice(prefix_ids);
         drop(_snap_guard);
-        match self.insert_ram_bounded_with_meta(key, seed, ids, snap, 0, persisted) {
+        match self.insert_ram_payload_with_meta(
+            key,
+            seed,
+            ids,
+            RamPayload::Snapshot(snap),
+            0,
+            persisted,
+        ) {
             Ok(()) => Ok(()),
             Err(e) if memory::is_allocation_error(&e) => Ok(()),
             Err(e) => Err(e),
@@ -2055,23 +2296,30 @@ impl HiStatePrefixCache {
         prefix_ids: Vec<u32>,
         snap: StateSnapshot,
     ) -> Result<()> {
-        self.insert_ram_bounded_with_meta(key, self.model_fingerprint, prefix_ids, snap, 0, false)
+        self.insert_ram_payload_with_meta(
+            key,
+            self.model_fingerprint,
+            prefix_ids,
+            RamPayload::Snapshot(snap),
+            0,
+            false,
+        )
     }
 
-    fn insert_ram_bounded_with_meta(
+    fn insert_ram_payload_with_meta(
         &self,
         key: [u8; 32],
         scope_seed: [u8; 32],
         prefix_ids: Vec<u32>,
-        snap: StateSnapshot,
+        payload: RamPayload,
         hits: u64,
         persisted_to_disk: bool,
     ) -> Result<()> {
-        let entry_bytes = snap
-            .approx_memory_bytes()
-            .saturating_add(prefix_ids.len().saturating_mul(4));
+        let ids_bytes = prefix_ids.len().saturating_mul(4);
+        let entry_bytes = payload.logical_bytes().saturating_add(ids_bytes);
+        let cpu_bytes = payload.cpu_bytes().saturating_add(ids_bytes);
         let mut to_release = 0u64;
-        let mut evicted_for_writeback: Vec<([u8; 32], Vec<u32>, StateSnapshot)> = Vec::new();
+        let mut evicted_for_writeback: Vec<([u8; 32], Vec<u32>, RamPayload)> = Vec::new();
         {
             let mut g = self
                 .ram
@@ -2082,7 +2330,8 @@ impl HiStatePrefixCache {
             }
             if let Some(old) = g.ram.remove(&key) {
                 g.ram_bytes = g.ram_bytes.saturating_sub(old.bytes);
-                to_release = to_release.saturating_add(old.bytes as u64);
+                g.ram_cpu_charged = g.ram_cpu_charged.saturating_sub(old.cpu_bytes);
+                to_release = to_release.saturating_add(old.cpu_bytes as u64);
             }
             while g.ram_bytes.saturating_add(entry_bytes) > g.max_ram_bytes {
                 let victim = g
@@ -2093,9 +2342,10 @@ impl HiStatePrefixCache {
                 if let Some(evict_key) = victim {
                     if let Some(old) = g.ram.remove(&evict_key) {
                         g.ram_bytes = g.ram_bytes.saturating_sub(old.bytes);
-                        to_release = to_release.saturating_add(old.bytes as u64);
+                        g.ram_cpu_charged = g.ram_cpu_charged.saturating_sub(old.cpu_bytes);
+                        to_release = to_release.saturating_add(old.cpu_bytes as u64);
                         if self.disk_dir.is_some() && !old.persisted_to_disk && old.hits >= 1 {
-                            evicted_for_writeback.push((evict_key, old.prefix_ids, old.snap));
+                            evicted_for_writeback.push((evict_key, old.prefix_ids, old.payload));
                         }
                     }
                 } else {
@@ -2107,17 +2357,19 @@ impl HiStatePrefixCache {
             memory::release_global(MemoryAccount::PrefixRam, to_release);
         }
         if let Some(ref dir) = self.disk_dir {
-            for (ek, eids, esnap) in evicted_for_writeback {
-                let _ = self.write_exact_snapshot_to_disk(dir, &ek, &eids, &esnap);
+            for (ek, eids, epayload) in evicted_for_writeback {
+                if let Ok(esnap) = epayload.to_state_snapshot() {
+                    let _ = self.write_exact_snapshot_to_disk(dir, &ek, &eids, &esnap);
+                }
             }
         }
         memory::charge_global(
             MemoryAccount::PrefixRam,
-            entry_bytes as u64,
+            cpu_bytes as u64,
             "prefix cache RAM",
         )?;
         let mut evicted_after = 0u64;
-        let mut evicted_after_wb: Vec<([u8; 32], Vec<u32>, StateSnapshot)> = Vec::new();
+        let mut evicted_after_wb: Vec<([u8; 32], Vec<u32>, RamPayload)> = Vec::new();
         {
             let mut g = self
                 .ram
@@ -2132,9 +2384,10 @@ impl HiStatePrefixCache {
                 if let Some(evict_key) = victim {
                     if let Some(old) = g.ram.remove(&evict_key) {
                         g.ram_bytes = g.ram_bytes.saturating_sub(old.bytes);
-                        evicted_after = evicted_after.saturating_add(old.bytes as u64);
+                        g.ram_cpu_charged = g.ram_cpu_charged.saturating_sub(old.cpu_bytes);
+                        evicted_after = evicted_after.saturating_add(old.cpu_bytes as u64);
                         if self.disk_dir.is_some() && !old.persisted_to_disk && old.hits >= 1 {
-                            evicted_after_wb.push((evict_key, old.prefix_ids, old.snap));
+                            evicted_after_wb.push((evict_key, old.prefix_ids, old.payload));
                         }
                     }
                 } else {
@@ -2144,12 +2397,14 @@ impl HiStatePrefixCache {
             g.access_tick += 1;
             let tick = g.access_tick;
             g.ram_bytes = g.ram_bytes.saturating_add(entry_bytes);
+            g.ram_cpu_charged = g.ram_cpu_charged.saturating_add(cpu_bytes);
             g.ram.insert(
                 key,
                 RamCacheEntry {
                     scope_seed,
                     prefix_ids,
-                    snap,
+                    payload,
+                    cpu_bytes,
                     bytes: entry_bytes,
                     last_tick: tick,
                     hits,
@@ -2161,8 +2416,10 @@ impl HiStatePrefixCache {
             memory::release_global(MemoryAccount::PrefixRam, evicted_after);
         }
         if let Some(ref dir) = self.disk_dir {
-            for (ek, eids, esnap) in evicted_after_wb {
-                let _ = self.write_exact_snapshot_to_disk(dir, &ek, &eids, &esnap);
+            for (ek, eids, epayload) in evicted_after_wb {
+                if let Ok(esnap) = epayload.to_state_snapshot() {
+                    let _ = self.write_exact_snapshot_to_disk(dir, &ek, &eids, &esnap);
+                }
             }
         }
         Ok(())
