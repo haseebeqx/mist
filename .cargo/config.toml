@@ -1,0 +1,5 @@
+[env]
+# Match build.rs and CI/release macOS 13+ deployment target so rustc, cc, and ld agree
+# (prevents `ld: passed two min versions (11.0, 13.0)` when pinning SDK 26.5 on macOS 27+ hosts).
+# Omitting `force = true` allows callers and CI to override via the environment.
+MACOSX_DEPLOYMENT_TARGET = "13.0"
