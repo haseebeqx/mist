@@ -1,6 +1,6 @@
-//! `mist` CLI entrypoint: `serve`, `run`, `chat`, and `bench` subcommands.
+//! `mist` CLI entrypoint: `serve`, `run`, `chat`, `setup`, `train`, and `bench` subcommands.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -23,6 +23,10 @@ use mist::lora::LoraSpec;
 use mist::output::OutputDelta;
 use mist::prompt::{split_prompt_with_images, RawChatMessage};
 use mist::server::{serve, CorsConfig, HostConfig, ModelAliasSpec, ServerConfig};
+use mist::setup::{
+    apply_setup, display_path_compact, inspect_all_tools, SetupOptions, SetupOutcome, SetupTool,
+    DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_SERVER_URL,
+};
 use mist::state::{PrefixCacheDiskConfig, PrefixCacheWritePolicy};
 use mist::tokenizer::{ModelSettings, ReasoningEffort};
 use mist::train::{run_lora_training, ActivationDtype, TargetModules, TrainConfig};
@@ -551,6 +555,53 @@ enum Command {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+
+    /// Add or remove `mist` provider configurations in external coding tools (`pi`, `vibe`, `opencode`, `codex`, `hermes`, `openclaw`, `claude`) without launching them.
+    Setup {
+        /// Tool(s) to configure (`pi`, `vibe`, `opencode`, `codex`, `hermes`, `openclaw`, `claude`). Omit to list status or pick interactively.
+        #[arg(value_name = "TOOL")]
+        tools: Vec<String>,
+
+        /// Base URL of your `mist serve` server (normalized automatically with or without `/v1`).
+        #[arg(long, default_value = DEFAULT_SERVER_URL, value_name = "URL")]
+        url: String,
+
+        /// Model ID(s) to register (`nano`, `flash`, or any HF/GGUF/LoRA/alias model ID), repeatable or comma-separated. Defaults to both official Mistral 5 models.
+        #[arg(long = "model", value_name = "ID")]
+        models: Vec<String>,
+
+        /// Optional API key or `$ENV_VAR` reference (defaults to local placeholder where required).
+        #[arg(long, value_name = "KEY")]
+        api_key: Option<String>,
+
+        /// Context window length to advertise to the client.
+        #[arg(long, default_value_t = DEFAULT_CONTEXT_WINDOW, value_name = "TOKENS")]
+        context_window: usize,
+
+        /// Maximum output tokens to advertise to the client.
+        #[arg(long, default_value_t = DEFAULT_MAX_TOKENS, value_name = "TOKENS")]
+        max_tokens: usize,
+
+        /// Override the target config file path (requires a single tool; e.g. `.claude/settings.local.json`).
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+
+        /// Also set `mist` as the tool's default/active model where supported (`vibe`, `opencode`, `codex`, `hermes`, `openclaw`).
+        #[arg(long)]
+        default: bool,
+
+        /// Preview the resulting configuration without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Remove `mist`'s entries from the tool's config file while preserving all other settings.
+        #[arg(long)]
+        remove: bool,
+
+        /// List all supported tools and their current configuration status without prompting.
+        #[arg(long)]
+        list: bool,
+    },
 }
 
 #[tokio::main]
@@ -864,6 +915,213 @@ async fn main() -> Result<()> {
             let res = run_bench_cli(&handle, bench_cfg, format, json_out, baseline).await;
             handle.shutdown();
             res
+        }
+        Command::Setup {
+            tools,
+            url,
+            models,
+            api_key,
+            context_window,
+            max_tokens,
+            config,
+            default,
+            dry_run,
+            remove,
+            list,
+        } => {
+            let opts = SetupOptions {
+                url,
+                models,
+                api_key,
+                context_window,
+                max_tokens,
+                config_path: config,
+                set_default: default,
+                dry_run,
+                remove,
+            };
+            run_setup_cli(&tools, &opts, list)
+        }
+    }
+}
+
+fn run_setup_cli(raw_tools: &[String], opts: &SetupOptions, list_only: bool) -> Result<()> {
+    if list_only || raw_tools.is_empty() {
+        let entries = inspect_all_tools()?;
+        print_setup_status_table(&entries);
+        if list_only || !io::stdin().is_terminal() {
+            return Ok(());
+        }
+
+        let action = if opts.remove {
+            "remove `mist` from"
+        } else {
+            "configure"
+        };
+        print!(
+            "\nSelect tool(s) to {action} (number or name, comma/space-separated, Enter to quit): "
+        );
+        io::stdout().flush()?;
+
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let tokens: Vec<&str> = line
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Ok(());
+        }
+
+        let mut selected = Vec::new();
+        for tok in tokens {
+            let tool = if let Ok(idx) = tok.parse::<usize>() {
+                if idx == 0 || idx > entries.len() {
+                    bail!("selection '{idx}' out of range (1..={})", entries.len());
+                }
+                entries[idx - 1].tool
+            } else {
+                SetupTool::parse(tok)?
+            };
+            if !selected.contains(&tool) {
+                selected.push(tool);
+            }
+        }
+        return run_setup_for_tools(&selected, opts);
+    }
+
+    let mut selected = Vec::with_capacity(raw_tools.len());
+    for raw in raw_tools {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let tool = SetupTool::parse(trimmed)?;
+            if !selected.contains(&tool) {
+                selected.push(tool);
+            }
+        }
+    }
+    if selected.is_empty() {
+        bail!("no valid tool specified");
+    }
+    run_setup_for_tools(&selected, opts)
+}
+
+fn run_setup_for_tools(tools: &[SetupTool], opts: &SetupOptions) -> Result<()> {
+    if opts.config_path.is_some() && tools.len() > 1 {
+        bail!("--config <PATH> can only be used with a single tool at a time");
+    }
+    for (idx, &tool) in tools.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        let outcome = apply_setup(tool, opts)?;
+        print_setup_outcome(&outcome, opts.remove);
+    }
+    Ok(())
+}
+
+fn print_setup_status_table(entries: &[mist::setup::ToolStatusEntry]) {
+    println!("Supported tools (configuration only — mist never launches external tools):\n");
+    println!(
+        "  {:<3} {:<10} {:<14} {:<36} DESCRIPTION",
+        "#", "TOOL", "STATUS", "CONFIG PATH"
+    );
+    println!("  {}", "-".repeat(96));
+    for (i, entry) in entries.iter().enumerate() {
+        let compact_path = display_path_compact(&entry.config_path);
+        println!(
+            "  {:<3} {:<10} {:<14} {:<36} {}",
+            i + 1,
+            entry.tool.id(),
+            entry.status.label(),
+            compact_path,
+            entry.tool.summary()
+        );
+    }
+    println!(
+        "\nUsage: mist setup <tool> [--url URL] [--model nano|flash|ID] [--default] [--dry-run] [--remove]"
+    );
+}
+
+fn print_setup_outcome(outcome: &SetupOutcome, is_remove: bool) {
+    let path_str = display_path_compact(&outcome.config_path);
+    if outcome.dry_run {
+        if is_remove {
+            if !outcome.removed {
+                println!(
+                    "[dry-run] No `mist` configuration found in {} ({path_str}).",
+                    outcome.tool.display_name()
+                );
+                return;
+            }
+            println!(
+                "[dry-run] Would remove `mist` from {} ({path_str}):\n",
+                outcome.tool.display_name()
+            );
+        } else {
+            println!(
+                "[dry-run] Would write {} ({path_str}):\n",
+                outcome.tool.display_name()
+            );
+        }
+        if outcome.rendered.is_empty() {
+            println!("(file would be empty)");
+        } else {
+            print!("{}", outcome.rendered);
+        }
+        return;
+    }
+
+    if is_remove {
+        if outcome.changed {
+            println!(
+                "Removed `mist` configuration from {} ({path_str}).",
+                outcome.tool.display_name()
+            );
+        } else {
+            println!(
+                "No `mist` configuration found in {} ({path_str}).",
+                outcome.tool.display_name()
+            );
+        }
+        return;
+    }
+
+    if !outcome.existed_before {
+        println!(
+            "Created {} configuration for `mist` at {path_str}.",
+            outcome.tool.display_name()
+        );
+    } else if outcome.changed {
+        println!(
+            "Updated {} configuration for `mist` at {path_str}.",
+            outcome.tool.display_name()
+        );
+    } else {
+        println!(
+            "{} configuration at {path_str} is already up to date.",
+            outcome.tool.display_name()
+        );
+    }
+
+    if !outcome.models.is_empty() {
+        let ids = outcome
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  Models: {ids}");
+    }
+    if !outcome.usage_hint.is_empty() {
+        for line in outcome.usage_hint.lines() {
+            println!("  {line}");
         }
     }
 }

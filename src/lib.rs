@@ -16,6 +16,7 @@ pub mod pool;
 pub mod prompt;
 pub mod sampler;
 pub mod server;
+pub mod setup;
 pub mod state;
 pub mod tokenizer;
 pub mod train;

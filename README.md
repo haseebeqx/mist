@@ -27,13 +27,17 @@ hf download mistralai/NemoChonk-Nano-95B-A7B-Preview
 # 3. Serve it locally (OpenAI + Anthropic compatible APIs)
 mist serve
 
-# 4. Point Claude Code (or Mistral Vibe / any OpenAI or Anthropic SDK) at it
+# 4. Configure your coding tool once (pi, vibe, opencode, codex, hermes, openclaw, claude)
+mist setup pi
+
+# Or point Claude Code directly at mist via environment variables
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=mist \
   claude --model mistralai/NemoChonk-Nano-95B-A7B-Preview
 ```
 
 Other entry points:
 
+- Configure coding tools (non-destructive, never launches tools): `mist setup` / `mist setup pi`
 - One-shot CLI: `mist run --stats --reasoning-effort low "Write a thread-safe LRU cache in Rust."`
 - Interactive REPL: `mist chat --stats`
 - Native LoRA fine-tuning: `mist train --dataset train.jsonl --output-dir ./adapters/my-lora` *(see [docs/lora.md](docs/lora.md))*
@@ -203,6 +207,41 @@ mist serve --model /path/to/checkpoint
 | `POST /v1/messages` | Anthropic Messages API (streaming SSE & non-streaming JSON): `system` (string or text blocks), extended `thinking` (`enabled`/`adaptive`/`disabled`), `output_config` (`effort`, `format.json_schema`), `tools`/`tool_choice`/`tool_use`/`tool_result`, multimodal base64 `image` blocks, `stop_sequences`, and prefix-cache `cache_read_input_tokens` |
 | `POST /v1/messages/count_tokens` | Anthropic exact prompt token counting (`{"input_tokens": N}`) |
 | `POST /v1/memory/release` | On-demand reclamation of evictable caches (expert LRU, MTP experts, prefix RAM, idle Metal scratch, and free macOS allocator pages), returning `freed_bytes` and `before`/`after` memory snapshots |
+
+**Automatic Tool Setup (`mist setup`):**
+
+`mist setup` writes `mist` provider and model entries directly into your coding tool's native configuration file so you can select `mist` regularly without manual editing. Unlike launcher wrappers, `mist setup` **never** spawns or opens external tools—it only merges or removes `mist`'s entries atomically while preserving your existing providers, settings, and comments.
+
+| Tool | Command | Config File (default) | Notes |
+| :--- | :--- | :--- | :--- |
+| **Pi** | `mist setup pi` | `~/.pi/agent/models.json` *(or `$PI_CODING_AGENT_DIR`)* | Adds `providers.mist` (`openai-completions`, reasoning, vision, 1M context); pick via `/model` |
+| **Mistral Vibe** | `mist setup vibe` | `~/.vibe/config.toml` *(or `$VIBE_HOME`)* | Merges `[[providers]]` & `[[models]]` (`mist-nano`, `mist-flash`), preserving TOML comments |
+| **OpenCode** | `mist setup opencode` | `~/.config/opencode/opencode.json` | Adds `provider.mist` (`@ai-sdk/openai-compatible`); pick via `/models` |
+| **Codex CLI** | `mist setup codex` | `~/.codex/config.toml` *(or `$CODEX_HOME`)* | Adds `[model_providers.mist]` (`wire_api = "responses"`) + `[profiles.mist]`; run `codex --profile mist` |
+| **Hermes Agent** | `mist setup hermes` | `~/.hermes/config.yaml` *(or `$HERMES_HOME`)* | Merges `providers.mist` (and `model:` on new config or `--default`), preserving YAML comments |
+| **OpenClaw** | `mist setup openclaw` | `~/.openclaw/openclaw.json` *(or `$OPENCLAW_STATE_DIR`)* | Adds `models.providers.mist` (`openai-completions`, 1M context) |
+| **Claude Code** | `mist setup claude` | `~/.claude/settings.json` *(or `$CLAUDE_CONFIG_DIR`)* | Sets `env.ANTHROPIC_BASE_URL` (no `/v1`); pass `--config .claude/settings.local.json` for per-project setup |
+
+```bash
+# List all supported tools and their current status (or pick interactively in a TTY)
+mist setup
+
+# Add mist to Pi (and/or multiple tools at once)
+mist setup pi
+mist setup pi vibe opencode
+
+# Preview changes without modifying disk
+mist setup pi --dry-run
+
+# Custom server URL, specific model(s) / aliases, or API key
+mist setup pi --url http://127.0.0.1:9000 --model nano --model my-lora --api-key '$MIST_API_KEY'
+
+# Also set mist as the default model (supported by vibe, opencode, codex, hermes, openclaw)
+mist setup codex --default
+
+# Cleanly remove mist's entries while preserving all other providers & settings
+mist setup pi --remove
+```
 
 **Anthropic Messages API & Claude Code:**
 

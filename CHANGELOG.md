@@ -5,6 +5,11 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Non-destructive tool configuration CLI (`mist setup`):** Added `mist setup [TOOL...]` (`src/setup/`) to automatically add, preview (`--dry-run`), or cleanly remove (`--remove`) `mist` provider and model configurations in external coding agents and CLI tools — **`pi`** (`~/.pi/agent/models.json`), **`vibe`** (`~/.vibe/config.toml`), **`opencode`** (`~/.config/opencode/opencode.json`), **`codex`** (`~/.codex/config.toml` with `wire_api = "responses"` and `[profiles.mist]`), **`hermes`** (`~/.hermes/config.yaml`), **`openclaw`** (`~/.openclaw/openclaw.json`), and **`claude`** (`~/.claude/settings.json`) — without ever spawning or launching external tools. Supports interactive status listing (`mist setup` / `--list`), custom `--url`, repeatable `--model` (`nano`/`flash`/custom IDs), `--api-key`, `--config`, `--default`, JSONC comment tolerance, comment-preserving TOML and YAML merging, and atomic file writes with zero new Cargo dependencies.
+
 ## [0.7.0] - 2027-01-02
 
 ### Added

@@ -4,7 +4,7 @@ Guidance for AI coding agents working on `mist`.
 
 ## Project Overview
 
-`mist` is a lossless Rust + Direct Metal 3/4 inference engine, native LoRA fine-tuning runner (`mist train`), and OpenAI-/Anthropic-compatible HTTP server (`serve`, `run`, `chat`, `train`, `bench`) for official MXFP4 Mistral 5 models on Apple Silicon. It has no Python or runtime dependencies, loads unmodified Hugging Face checkpoints (and optional MXFP4-expert NemoChonk GGUFs) directly, and ships as a single native binary with embedded Metal shaders.
+`mist` is a lossless Rust + Direct Metal 3/4 inference engine, native LoRA fine-tuning runner (`mist train`), and OpenAI-/Anthropic-compatible HTTP server (`serve`, `run`, `chat`, `setup`, `train`, `bench`) for official MXFP4 Mistral 5 models on Apple Silicon. It has no Python or runtime dependencies, loads unmodified Hugging Face checkpoints (and optional MXFP4-expert NemoChonk GGUFs) directly, and ships as a single native binary with embedded Metal shaders.
 
 - **Language:** Rust (edition 2021) + Objective-C / Metal Shading Language via `cc` in `build.rs`
 - **Platform:** macOS 13+ on Apple Silicon (`arm64`); Metal 3 baseline, optional experimental Metal 4 + Apple10 NAX (`mpp::tensor_ops`) on M5 / macOS 26+
@@ -13,7 +13,7 @@ Guidance for AI coding agents working on `mist`.
   - `csrc/mist_metal.m`: Direct Metal 3/4 runtime, `MTLResidencySet`, and compute encoders
   - `csrc/mist_shaders.metal`: Inference Metal shaders (embedded by `build.rs`)
   - `csrc/mist_shaders_train.metal`: Native LoRA training shaders (embedded by `build.rs`, compiled lazily on first `mist train` run so inference startup pays zero overhead)
-- **Rust modules (`src/`):** `bench`, `config`, `constrained` (`llguidance`), `engine`, `kernels`, `lora`, `memory`, `metal`, `model`, `mtp`, `output`, `pool`, `prompt`, `sampler`, `server`, `state` (`HiState v3`, CoW shared KV, NVMe spill), `tokenizer`, `train`, `vision`, `weights` (safetensors + MXFP4-expert GGUF)
+- **Rust modules (`src/`):** `bench`, `config`, `constrained` (`llguidance`), `engine`, `kernels`, `lora`, `memory`, `metal`, `model`, `mtp`, `output`, `pool`, `prompt`, `sampler`, `server`, `setup` (non-destructive tool config writer), `state` (`HiState v3`, CoW shared KV, NVMe spill), `tokenizer`, `train`, `vision`, `weights` (safetensors + MXFP4-expert GGUF)
 
 ## Build, Test, and Lint
 
