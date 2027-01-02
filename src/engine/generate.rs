@@ -15,7 +15,9 @@ use crate::output::TokenOutputParser;
 use crate::prompt::{build_chat_prompt, build_completion_prompt, encode_user_parts};
 use crate::sampler::{RawTokenLogprob, Sampler, SamplerConfig, ToolChoice};
 use crate::state::{HiStatePrefixCache, ModelState};
-use crate::tokenizer::{ChatMessage, FormattedPrompt, ReasoningEffort, TekkenTokenizer, TOK_EOS};
+use crate::tokenizer::{
+    ChatMessage, FormattedPrompt, ReasoningEffort, TekkenTokenizer, TOK_EOS, TOK_TOOL_CALLS,
+};
 use crate::weights::{ExpertStore, WeightSource};
 
 use super::{
@@ -983,8 +985,18 @@ impl SamDrafter {
             }
             sampler.rollback_speculative_grammar();
         } else {
+            let watching_tool_trigger = sampler.is_watching_for_tool_trigger();
             for t in sam_toks {
+                // Preserve fast-greedy verify parity in `tool_choice: auto`: never include
+                // `[TOOL_CALLS]` in an unmasked draft batch so verify cannot enter `InTools`
+                // mid-batch on `VerifyOutput::GreedyTokens` (mirrors `MtpHead::draft_chain`).
+                if watching_tool_trigger && t == TOK_TOOL_CALLS {
+                    break;
+                }
                 props.push(crate::sampler::DraftProposal::greedy(t));
+                if t == TOK_EOS {
+                    break;
+                }
             }
         }
         Ok(props)
@@ -1724,5 +1736,137 @@ mod sam_tests {
             sam.record_outcome(true, 2, 0);
         }
         assert!(sam.draft_proposals(&mut s_low, 2, 0.65).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sam_drafter_stops_before_tool_calls_on_unmasked_fast_greedy() {
+        use crate::constrained::{
+            build_parser_factory, build_test_byte_tok_env, compile_with_factory, ConstrainedSpec,
+            ToolGrammarSpec,
+        };
+        use crate::tokenizer::TOK_TOOL_CALLS;
+
+        let env = build_test_byte_tok_env();
+        let factory = build_parser_factory(&env).expect("factory");
+        let spec = ConstrainedSpec {
+            tools: vec![ToolGrammarSpec {
+                name: "ping".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+                strict: true,
+            }],
+            tools_required: false,
+            forbid_tools: false,
+            allow_parallel_tools: false,
+            json_schema: None,
+        };
+        let compiled = compile_with_factory(&factory, &spec).expect("compile");
+
+        // Case 1: Suffix followed immediately by [TOOL_CALLS] + invalid tool byte 'z'
+        // Under fast-greedy `tool_choice: auto`, SAM must NOT include TOK_TOOL_CALLS so
+        // unmasked VerifyOutput::GreedyTokens can never enter InTools mid-batch.
+        let mut sam_direct = SamDrafter::new(&[
+            50,
+            51,
+            52,
+            53,
+            54,
+            55,
+            TOK_TOOL_CALLS,
+            38 + b'z' as u32,
+            38 + b'x' as u32,
+            99,
+            50,
+            51,
+            52,
+            53,
+            54,
+            55,
+        ]);
+        sam_direct.enabled = true;
+        sam_direct.stochastic_enabled = true;
+        sam_direct.rebuild_index();
+
+        let mut s_greedy = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        });
+        s_greedy.set_grammar(compiled.instantiate(true));
+        assert!(s_greedy.can_use_fast_greedy_argmax());
+        assert!(s_greedy.is_watching_for_tool_trigger());
+        assert!(sam_direct
+            .draft_proposals(&mut s_greedy, 3, 0.72)
+            .unwrap()
+            .is_empty());
+
+        // Case 2: Suffix followed by [prose, TOK_TOOL_CALLS, 'p'] -> stops before TOK_TOOL_CALLS
+        let prose = 38 + b'!' as u32;
+        let mut sam_prefix = SamDrafter::new(&[
+            60,
+            61,
+            62,
+            63,
+            64,
+            65,
+            prose,
+            TOK_TOOL_CALLS,
+            38 + b'p' as u32,
+            99,
+            60,
+            61,
+            62,
+            63,
+            64,
+            65,
+        ]);
+        sam_prefix.enabled = true;
+        sam_prefix.rebuild_index();
+        let g_props = sam_prefix
+            .draft_proposals(&mut s_greedy, 3, 0.72)
+            .expect("fast-greedy SAM before tool trigger");
+        let g_toks: Vec<u32> = g_props.iter().map(|p| p.token).collect();
+        assert_eq!(g_toks, vec![prose]);
+
+        // Case 3: Stochastic / FullLogits verify can safely draft across TOK_TOOL_CALLS while
+        // still rejecting grammar-illegal continuations ('z') and rolling back grammar state.
+        let mut sam_mixed = SamDrafter::new(&[
+            70,
+            71,
+            72,
+            73,
+            74,
+            75,
+            TOK_TOOL_CALLS,
+            38 + b'p' as u32,
+            38 + b'z' as u32,
+            99,
+            70,
+            71,
+            72,
+            73,
+            74,
+            75,
+        ]);
+        sam_mixed.enabled = true;
+        sam_mixed.stochastic_enabled = true;
+        sam_mixed.rebuild_index();
+
+        let mut s_stoch = Sampler::new(SamplerConfig {
+            temperature: 0.6,
+            ..Default::default()
+        });
+        s_stoch.set_grammar(compiled.instantiate(true));
+        assert!(!s_stoch.can_use_fast_greedy_argmax());
+        assert!(s_stoch.is_watching_for_tool_trigger());
+        let st_props = sam_mixed
+            .draft_proposals(&mut s_stoch, 3, 0.65)
+            .expect("stochastic SAM across tool trigger");
+        let st_toks: Vec<u32> = st_props.iter().map(|p| p.token).collect();
+        assert_eq!(st_toks, vec![TOK_TOOL_CALLS, 38 + b'p' as u32]);
+        // Grammar state must be cleanly rolled back to FreeTextWatchTools
+        assert!(s_stoch.is_watching_for_tool_trigger());
     }
 }
