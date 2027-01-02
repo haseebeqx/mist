@@ -5,7 +5,7 @@ All notable changes to `mist` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2027-01-02
 
 ### Added
 - **Native Unsloth-style Direct Metal 3/4 LoRA training (`mist train`):** Added zero-dependency native PEFT LoRA fine-tuning directly on official unmodified MXFP4 Mistral 5 checkpoints (`NemoChonk-Nano-95B` and `NemoChonk-Flash-422B`) via `src/train/` and lazily compiled `csrc/mist_shaders_train.metal` (zero inference startup overhead). Includes strict IEEE-754 F32 manual backward passes with zero global atomics: transposed `64×64×16` BF16 GEMM (`bf16_gemm_nt_sg64_k`), on-the-fly transposed grouped MXFP4 expert backward (`mxfp4_grouped_nt_sg64/32_k`) with single-pass `lat_acc` shortcut caching (halving NVMe reads on 64 GiB Macs), chunk-checkpointed Gated DeltaProduct (GDP) reverse-time BPTT, atomic-free causal MQA FlashAttention-2 backward, `B_tok=64` SLC-resident Chunked Cut Cross-Entropy (`< 64 MiB` peak logit scratch over `262,144` vocab with active-token compaction), F32/BF16 block activation checkpointing, fused GPU F32 AdamW with cosine warmup & global gradient clipping, JSONL chat/completion/Alpaca/text dataset loading with assistant-only masking and `doc_id`-isolated sequence packing, Ctrl-C graceful checkpoint saving/resume, standard PEFT `adapter_model.safetensors` + `adapter_config.json` export directly loadable by `mist serve --lora`, and end-to-end synthetic 2-block NemoChonk 18-module finite-difference gradcheck + overfit + PEFT round-trip tests.
@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Model-adaptive Flash-422B GDP prefill recurrence (`gdp_recurrent_batch_nobarrier_k`):** Specialized `FC_GDP_HEADS >= 32` to `4 TG/head × 4 rows/SG` (`+9.3%` at `T=4096` on 40-head Flash-422B, bit-exact on both `out` and `ssm`), while retaining `8 TG/head × 2 rows/SG` for 24-head Nano-95B.
 
 ### Fixed
+- **SAM fast-greedy tool-trigger parity in `tool_choice: auto`:** Guarded `SamDrafter` against proposing `[TOOL_CALLS]` (or drafting past `TOK_EOS`) inside an unmasked fast-greedy draft batch while watching for tool calls, preventing mid-batch transitions into `InTools` on `VerifyOutput::GreedyTokens` (matching `MtpHead::draft_chain`).
 - **Concurrent benchmark prefix-cache poisoning, aggregate decode window, and `--prompt-file` SAM seeding (`mist bench`):** Reordered `mist bench --concurrency` to run the `B=N` concurrent burst first on a clean cold shared prefix (capturing `B=1` parity references afterward so `B=1` no longer pre-populates `HiState v3` / CoW KV before concurrent timing), corrected `agg_decode_tps` to divide by the true decode wall window `(wall_secs - min_ttft).max(max_decode_secs)` instead of `max_decode_secs` (eliminating ~1.9× inflation under staggered TTFTs), and seeded `SamDrafter` with prompt tokens when `--prompt-file` is provided.
 
 ## [0.6.0] - 2026-12-31

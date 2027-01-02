@@ -6,7 +6,7 @@
 
 ![mist: Run official Mistral 5. Bit-Exact on Your Mac.](docs/assets/mist-banner.png)
 
-`mist` runs Mistral's official Mistral 5 checkpoints locally on Apple Silicon. It is a Rust + Direct Metal 3/4 inference engine with an OpenAI- and Anthropic-compatible HTTP server, shipped as one ~9.1 MiB native binary with no Python or runtime dependencies.
+`mist` runs Mistral's official Mistral 5 checkpoints locally on Apple Silicon. It is a Rust + Direct Metal 3/4 inference engine with an OpenAI- and Anthropic-compatible HTTP server, shipped as one ~9.7 MiB native binary with no Python or runtime dependencies.
 
 It supports two models:
 
@@ -47,14 +47,14 @@ Other entry points:
 
 - **The actual official checkpoint, bit-exact.** BF16 dense weights and MXFP4 experts are loaded straight from `params.json`, `tekken.json`, and `safetensors`. Strict IEEE-754 GPU math, F32 KV caches, deterministic radix Top-K with no atomics, and output-neutral `MTP-3 + SAM` keep single-session decode, MTP verification, and concurrent batching identical bit-for-bit. There's no quantization step and no conversion.
 - **Runs official weights across 32–256+ GiB Macs.** Nano-95B starts at 32 GiB minimum (with NVMe expert streaming and NVMe KV tiering for 1M context) and 64 GiB is recommended. Flash-422B runs on a 64 GiB Mac by streaming experts directly from NVMe in 4-pread shards; expect 2.3–3.3 tok/s there (fine for batch or feasibility work, with 128–256+ GiB recommended for interactive speeds).
-- **A complete local server in one ~9.1 MiB binary.** OpenAI Chat/Completions/Responses and Anthropic Messages APIs, SSE streaming, tools, extended thinking, token-level constrained JSON Schema & tool decoding, runtime LoRA/multi-LoRA adapters, FIM, multimodal vision, an optional encrypted BLAKE3 paged prefix cache, and concurrent sessions. No Python or other runtime dependencies.
+- **A complete local server in one ~9.7 MiB binary.** OpenAI Chat/Completions/Responses and Anthropic Messages APIs, SSE streaming, tools, extended thinking, token-level constrained JSON Schema & tool decoding, runtime LoRA/multi-LoRA adapters, FIM, multimodal vision, an optional encrypted BLAKE3 paged prefix cache, and concurrent sessions. No Python or other runtime dependencies.
 
-## What's new in v0.6.0
+## What's new in v0.7.0
 
-- **Bit-exact Metal 3/4 decode & verify speedup:** 4-lane/block branchless MXFP4 decode/verify kernels (`1.92×` W1, `2.53×` W2), 128-thread parallel SIMD MoE router Top-K (`7.64×`), full Mixer ‖ Shortcut-MoE concurrent overlap, zero-CPU-sync GPU-bucketed `GpuFullLayer` MTP-3 verification, multi-TG concurrent radix Top-K, 2-row-shared batched GEMMs, Metal 3 UMA atomic sentinel spin-wait (`MIST_NO_SPIN=1` opt-out), and an output-neutral `SAM` exact suffix drafter (`MIST_NO_SAM=1` opt-out) ahead of MTP-3 — pushing 64 GiB M1 Max Nano-95B decode to **29.7–38.1 tok/s** *(med 34.2)*.
-- **Strict-F32 prefill pipeline & Apple M5 NAX kernels:** `64×64×16` (`8 KiB`, 4× occupancy) BF16 GEMM, 4-tier adaptive single-launch grouped MXFP4 MoE prefill (`64`/`32`/`16`/`8`-row tiles), zero-barrier 2-pass GDP recurrence + concurrent `Q ‖ K ‖ V` Conv1D, strict-F32 `simdgroup_float8x8` Flash-MQA (`3.25×`), Phase-A FFN overlap, and experimental Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerator (`NAX`) prefill kernels on Apple M5 / Apple10 (`MIST_NO_NAX=1` and `MIST_NO_METAL4=1` A/B toggles).
-- **Community benchmark ledger & parity digests:** Added [BENCHMARKS.md](BENCHMARKS.md) seeded with M1 Max 64 GiB (`v0.6.0`) and the first community M5 Max 128 GiB submission ([#2](https://github.com/haseebeqx/mist/issues/2)), plus automatic IOKit GPU core detection and BLAKE3 per-frontier decode token digests with `EXACT`/`DIFF` cross-chip parity checks in `mist bench --compare`.
-- **Reliability fixes on 96–128+ GiB & M5 Macs:** Fixed per-MoE-layer `layer_exp_table` overwrite in single-token `GpuFullLayer` decode, Metal 4 uniform ring overflow safety, and NAX `int32_t` extent guarding. See [CHANGELOG.md](CHANGELOG.md) for the full list.
+- **Native Direct Metal 3/4 LoRA training (`mist train`):** Zero-dependency Unsloth-style PEFT LoRA fine-tuning directly on official unmodified MXFP4 Mistral 5 checkpoints (`NemoChonk-Nano-95B` and `NemoChonk-Flash-422B`) via lazily compiled `csrc/mist_shaders_train.metal` (zero inference startup overhead), strict IEEE-754 F32 zero-atomic backward passes, chunk-checkpointed GDP BPTT, SLC-resident Cut Cross-Entropy (`< 64 MiB` logit scratch), fused GPU F32 AdamW, JSONL chat/completion/Alpaca/text dataset packing, Ctrl-C checkpoint/resume, and standard PEFT `adapter_model.safetensors` export directly loadable by `mist serve --lora` (see [docs/lora.md](docs/lora.md)).
+- **Zero-copy CoW shared prefix KV & concurrent batched speculative verification (`mtp_batch`):** Concurrent sessions sharing a system prompt or document prefix now bind directly to shared immutable `256`-token Metal KV slabs (`MIST_NO_COW_KV=1` opt-out) with in-RAM `1,024`-token CoW radix checkpoints (`-48%` per-session state RAM, `4.4×` faster max TTFT, `2.45×` E2E tok/s at `B=4` on 64 GiB M1 Max), paired with concurrent batched greedy `MTP-3 + SAM` verification (`MIST_NO_BATCH_MTP=1` opt-out) preserving 100% bit-exact parity with `B == 1`, plus `mist bench --concurrency <N> --shared-prefix <TOKENS>`.
+- **Stochastic `L-Dist`, grammar-aware, $O(1)$ 4-gram `SAM` drafter:** Upgraded `SamDrafter` to an $O(1)$ 4-gram index over a `16,384`-token window supporting penalized, logprobs, grammar-constrained, and exact `L-Dist` stochastic drafting (`temp <= 0.75`, adaptive acceptance gating, `MIST_NO_STOCHASTIC_SAM=1` opt-out), with fast-greedy `tool_choice: auto` parity protection and persistent solo `MTP-3` sync during interleaved concurrent prefill.
+- **Bit-exact Metal 3/4 verify, LM-head, DSA indexer & Flash-422B GDP optimizations:** 4-row/SG `bfloat4` batched FlashSampling LM head (`2.30×` faster at `T=4`), shape-adaptive 4-row/SG batched BF16 verify GEMM, dedicated 12 KiB 4-head DSA Lightning Indexer (`+27.1%` on Nano-95B), and 40-head Flash-422B GDP recurrence tuning (`+9.3%`) — pushing 64 GiB M1 Max Nano-95B `0 → 32K` decode from `29.7 / 34.2 / 38.1` to **34.3–41.4 tok/s** *(med 38.6, `+12.9%`)* with identical greedy token digest `3166074dbf09f184`. See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
 **Got a Mac with the checkpoint?** Run `mist bench --format markdown --reps 3 --json-out mymac.json` and share the output through the [benchmark issue template](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md) — see [BENCHMARKS.md](BENCHMARKS.md) for the live community ledger (including the first M5 Max 128 GiB run in [#2](https://github.com/haseebeqx/mist/issues/2)).
 
@@ -112,7 +112,7 @@ By default, `install.sh`:
 
 ```bash
 # Install a specific release tag
-MIST_VERSION=v0.6.0 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
+MIST_VERSION=v0.7.0 curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
 
 # Install into a custom directory (e.g. /usr/local/bin)
 MIST_INSTALL_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
@@ -621,7 +621,7 @@ Measured on `mist v0.2.0`: on a 64 GiB M1 Max, `mist` runs the full unmodified `
 ## Development & Releases
 
 ```bash
-# Run the full unit and integration test suite (159 tests)
+# Run the full unit and integration test suite (170 tests)
 cargo test --release
 
 # Lint with zero warnings allowed
@@ -631,7 +631,7 @@ cargo clippy --release --all-targets -- -D warnings
 sh -n install.sh
 ```
 
-Tagging a release (for example `git tag v0.6.0 && git push origin v0.6.0`) triggers `.github/workflows/release.yml` on an Apple Silicon runner. The workflow runs all tests, compiles `aarch64-apple-darwin` (targeting macOS 13+ with weak-linked macOS 15/26 Metal APIs), packages `mist-<tag>-aarch64-apple-darwin.tar.gz` plus its `.sha256`, and publishes a GitHub Release that `install.sh` picks up automatically. See [CHANGELOG.md](CHANGELOG.md) for release history.
+Tagging a release (for example `git tag v0.7.0 && git push origin v0.7.0`) triggers `.github/workflows/release.yml` on an Apple Silicon runner. The workflow runs all tests, compiles `aarch64-apple-darwin` (targeting macOS 13+ with weak-linked macOS 15/26 Metal APIs), packages `mist-<tag>-aarch64-apple-darwin.tar.gz` plus its `.sha256`, and publishes a GitHub Release that `install.sh` picks up automatically. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 

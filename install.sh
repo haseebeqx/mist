@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/haseebeqx/mist/main/install.sh | sh
 #
 # Optional environment variables:
-#   MIST_VERSION      Release tag to install (default: latest, e.g. v0.6.0)
+#   MIST_VERSION      Release tag to install (default: latest, e.g. v0.7.0)
 #   MIST_INSTALL_DIR  Destination directory for the `mist` binary (default: ~/.local/bin)
 #   MIST_FROM_SOURCE  Set to 1 to force building from source with cargo (default: 0)
 #   MIST_REPO         GitHub repository in owner/name format (default: haseebeqx/mist)
