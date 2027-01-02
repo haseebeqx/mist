@@ -467,9 +467,13 @@ enum Command {
         #[arg(short = 'o', long, value_name = "DIR")]
         output_dir: PathBuf,
 
-        /// Optional checkpoint directory to resume weights, AdamW moments, and step counter from.
+        /// Optional checkpoint directory to strictly resume weights, AdamW moments, and step counter from.
         #[arg(long, value_name = "DIR")]
         resume_from: Option<PathBuf>,
+
+        /// Optional PEFT adapter directory to initialize LoRA weights from with fresh AdamW moments and schedule (for continuing training, changing LR/epochs/dataset, or starting from external PEFT adapters; mutually exclusive with `--resume-from`).
+        #[arg(long, value_name = "DIR")]
+        init_from: Option<PathBuf>,
 
         /// LoRA rank `r`.
         #[arg(long, default_value_t = 16)]
@@ -503,7 +507,7 @@ enum Command {
         #[arg(long)]
         train_on_inputs: bool,
 
-        /// Precision for checkpointed block-input activations (`f32` exact, or `bf16` to save ~1.4 GiB on Nano-95B).
+        /// Precision for checkpointed block-input activations (`f32` exact, or `bf16` to save ~1.4 GiB on Nano-95B at `--seq-len 2048`; savings scale linearly with `--seq-len`).
         #[arg(long, value_enum, default_value_t = ActivationDtypeArg::F32)]
         activation_dtype: ActivationDtypeArg,
 
@@ -543,13 +547,21 @@ enum Command {
         #[arg(long, default_value_t = 100)]
         save_steps: usize,
 
-        /// Run validation every N optimizer steps when `--eval-dataset` is provided (`0` disables intermediate eval).
+        /// Also save the best validation-loss checkpoint to `<output-dir>/best/` (requires `--eval-dataset`).
+        #[arg(long)]
+        save_best: bool,
+
+        /// Run validation every N optimizer steps when `--eval-dataset` is provided (`0` runs final eval only).
         #[arg(long, default_value_t = 50)]
         eval_steps: usize,
 
         /// Log training progress every N optimizer steps.
         #[arg(long, default_value_t = 1)]
         log_steps: usize,
+
+        /// Print per-step stage timing breakdown (`fwd`, `bwd`, `cce`, `opt`, `eval`, `save`) in training logs.
+        #[arg(long)]
+        profile: bool,
 
         /// Deterministic RNG seed for LoRA init and epoch shuffling.
         #[arg(long, default_value_t = 42)]
@@ -756,6 +768,7 @@ async fn main() -> Result<()> {
             eval_dataset,
             output_dir,
             resume_from,
+            init_from,
             rank,
             alpha,
             rslora,
@@ -774,8 +787,10 @@ async fn main() -> Result<()> {
             weight_decay,
             max_grad_norm,
             save_steps,
+            save_best,
             eval_steps,
             log_steps,
+            profile,
             seed,
         } => {
             let headroom_bytes = if headroom.eq_ignore_ascii_case("auto") {
@@ -795,6 +810,7 @@ async fn main() -> Result<()> {
                 eval_dataset_path: eval_dataset,
                 output_dir,
                 resume_from,
+                init_from,
                 rank,
                 alpha: eff_alpha,
                 use_rslora: rslora,
@@ -812,8 +828,10 @@ async fn main() -> Result<()> {
                 weight_decay,
                 max_grad_norm,
                 save_steps,
+                save_best,
                 eval_steps,
                 log_steps,
+                profile,
                 seed,
             };
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

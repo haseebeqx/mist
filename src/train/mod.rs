@@ -5,7 +5,7 @@
 //! - Hand-derived strict IEEE-754 F32 manual backward passes (zero global atomics)
 //! - On-the-fly transposed grouped MXFP4 expert backward (zero BF16 weight copies)
 //! - Block-level activation checkpointing + `lat_acc` shortcut caching (1× MXFP4 read in bwd)
-//! - Chunked Cut Cross-Entropy (`< 64 MiB` peak logit buffer for 262,144 vocab)
+//! - Chunked Cut Cross-Entropy (`64 MiB` peak logit tile for 262,144 vocab)
 //! - `doc_id`-isolated sequence packing across both GDP recurrence and DSA MQA attention
 
 pub mod backward;
@@ -32,18 +32,20 @@ use crate::model::{ModelLoadOptions, NemoChonkModel};
 use crate::pool;
 use crate::tokenizer::TekkenTokenizer;
 use crate::weights::{
-    detect_auto_headroom_bytes, detect_total_ram_bytes, resolve_model_dir, AnyExpertStore,
+    detect_auto_headroom_details, detect_total_ram_bytes, resolve_model_dir, AnyExpertStore,
     ExpertBlobFile, ExpertStore, LoadMode, LruExpertStore, MemoryPlan, ScaleCompressionMode,
     WeightSource,
 };
 
-pub use backward::{backward_train, LossResult};
+pub use backward::{backward_train, backward_train_with_scale, LossResult};
 pub use dataset::{
-    build_epoch_batches, load_jsonl_dataset, DatasetStats, PackedBatch, TokenizedExample,
-    IGNORE_INDEX,
+    build_epoch_batches, count_epoch_batches, load_jsonl_dataset, DatasetStats, PackedBatch,
+    TokenizedExample, IGNORE_INDEX,
 };
 pub use export::{
-    load_resume_checkpoint, save_peft_adapter, save_trainer_state, TrainerResumeMeta,
+    dataset_file_fingerprint, load_init_adapter_weights, load_resume_checkpoint, save_peft_adapter,
+    save_trainer_state, validate_init_adapter_dir, validate_resume_checkpoint_dir,
+    TrainerResumeMeta,
 };
 pub use forward::{forward_train, ActivationDtype, ForwardCheckpoint};
 pub use lora_state::{TargetModules, TrainableLora};
@@ -61,6 +63,7 @@ pub struct TrainConfig {
     pub eval_dataset_path: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub resume_from: Option<PathBuf>,
+    pub init_from: Option<PathBuf>,
 
     pub rank: usize,
     pub alpha: f32,
@@ -81,8 +84,10 @@ pub struct TrainConfig {
     pub weight_decay: f32,
     pub max_grad_norm: f32,
     pub save_steps: usize,
+    pub save_best: bool,
     pub eval_steps: usize,
     pub log_steps: usize,
+    pub profile: bool,
     pub seed: u64,
 }
 
@@ -97,16 +102,104 @@ pub struct TrainReport {
     pub elapsed_secs: f64,
 }
 
-/// Run an end-to-end native Metal 3/4 LoRA training job on an official MXFP4 Mistral 5 model.
-pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<TrainReport> {
+/// Validate all `TrainConfig` hyperparameters and upfront paths before loading model weights.
+pub fn validate_train_config(cfg: &TrainConfig) -> Result<()> {
     ensure!(cfg.rank > 0, "--rank must be >= 1");
+    ensure!(
+        cfg.alpha.is_finite() && cfg.alpha > 0.0,
+        "--alpha must be positive and finite"
+    );
     ensure!(cfg.seq_len >= 2, "--seq-len must be >= 2");
     ensure!(cfg.grad_accum_steps >= 1, "--grad-accum must be >= 1");
     ensure!(cfg.epochs >= 1, "--epochs must be >= 1");
     ensure!(
+        cfg.max_steps.is_none_or(|s| s >= 1),
+        "--max-steps must be >= 1"
+    );
+    ensure!(
         cfg.lr.is_finite() && cfg.lr > 0.0,
         "--lr must be positive and finite"
     );
+    ensure!(
+        cfg.min_lr.is_finite() && cfg.min_lr >= 0.0,
+        "--min-lr must be >= 0 and finite"
+    );
+    ensure!(
+        cfg.min_lr <= cfg.lr,
+        "--min-lr ({:.3e}) must be <= --lr ({:.3e})",
+        cfg.min_lr,
+        cfg.lr
+    );
+    ensure!(
+        cfg.warmup_ratio.is_finite() && (0.0..=0.5).contains(&cfg.warmup_ratio),
+        "--warmup-ratio must be in 0.0..=0.5 (got {})",
+        cfg.warmup_ratio
+    );
+    ensure!(
+        cfg.weight_decay.is_finite() && cfg.weight_decay >= 0.0,
+        "--weight-decay must be >= 0 and finite"
+    );
+    ensure!(
+        cfg.max_grad_norm.is_finite() && cfg.max_grad_norm >= 0.0,
+        "--max-grad-norm must be >= 0 and finite (0 disables clipping)"
+    );
+    ensure!(
+        cfg.dataset_path.is_file(),
+        "--dataset '{}' does not exist or is not a file",
+        cfg.dataset_path.display()
+    );
+    if let Some(ref eval_path) = cfg.eval_dataset_path {
+        ensure!(
+            eval_path.is_file(),
+            "--eval-dataset '{}' does not exist or is not a file",
+            eval_path.display()
+        );
+    }
+    ensure!(
+        !cfg.save_best || cfg.eval_dataset_path.is_some(),
+        "--save-best requires --eval-dataset"
+    );
+    ensure!(
+        !(cfg.resume_from.is_some() && cfg.init_from.is_some()),
+        "--resume-from and --init-from are mutually exclusive"
+    );
+    if let Some(ref ckpt_dir) = cfg.resume_from {
+        let _ = validate_resume_checkpoint_dir(ckpt_dir, cfg)?;
+    }
+    if let Some(ref init_dir) = cfg.init_from {
+        validate_init_adapter_dir(init_dir, cfg)?;
+    }
+    Ok(())
+}
+
+/// Compute exact total executable optimizer steps across `epochs` and clamp optional `max_steps`.
+pub fn compute_planned_steps(
+    examples: &[TokenizedExample],
+    seq_len: usize,
+    pack: bool,
+    seed: u64,
+    epochs: usize,
+    grad_accum_steps: usize,
+    max_steps: Option<usize>,
+) -> (usize, usize) {
+    let mut total_epoch_steps = 0usize;
+    for epoch in 0..epochs {
+        let n_batches = count_epoch_batches(
+            examples,
+            seq_len,
+            pack,
+            Some(seed.wrapping_add(epoch as u64)),
+        );
+        total_epoch_steps += n_batches.div_ceil(grad_accum_steps);
+    }
+    total_epoch_steps = total_epoch_steps.max(1);
+    let planned_steps = max_steps.map_or(total_epoch_steps, |ms| ms.min(total_epoch_steps));
+    (planned_steps, total_epoch_steps)
+}
+
+/// Run an end-to-end native Metal 3/4 LoRA training job on an official MXFP4 Mistral 5 model.
+pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<TrainReport> {
+    validate_train_config(&cfg)?;
 
     let model_dir = resolve_model_dir(cfg.model_dir.as_deref())?;
     let n_threads = pool::default_perf_threads();
@@ -151,6 +244,7 @@ pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<Tr
         cfg.pack,
         !cfg.train_on_inputs
     );
+    let dataset_hash = dataset_file_fingerprint(&cfg.dataset_path)?;
     let (train_examples, train_stats) = load_jsonl_dataset(
         &cfg.dataset_path,
         &tokenizer,
@@ -158,14 +252,54 @@ pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<Tr
         cfg.train_on_inputs,
     )?;
     eprintln!(
-        "[mist-train] train dataset: {} examples ({} truncated, {} skipped), {} tokens ({} trainable, {:.1}%)",
+        "[mist-train] train dataset: {} examples ({} truncated, {} dropped by truncation, {} skipped empty), {} tokens ({} trainable, {:.1}%)",
         train_stats.num_examples,
         train_stats.num_truncated,
+        train_stats.num_dropped_truncated,
         train_stats.num_skipped_empty,
         train_stats.total_tokens,
         train_stats.trainable_tokens,
         100.0 * train_stats.trainable_tokens as f64 / train_stats.total_tokens.max(1) as f64
     );
+
+    // Compute exact total optimizer steps before loading the 60-240 GiB weights so resume
+    // schedule mismatches fail fast without waiting for model load.
+    let first_epoch_batches =
+        build_epoch_batches(&train_examples, cfg.seq_len, cfg.pack, Some(cfg.seed));
+    let (planned_steps, total_epoch_steps) = compute_planned_steps(
+        &train_examples,
+        cfg.seq_len,
+        cfg.pack,
+        cfg.seed,
+        cfg.epochs,
+        cfg.grad_accum_steps,
+        cfg.max_steps,
+    );
+    if let Some(ms) = cfg.max_steps {
+        if ms > total_epoch_steps {
+            eprintln!(
+                "[mist-train] note: --max-steps {ms} exceeds total available steps across {} epoch(s) ({total_epoch_steps}); clamping schedule to {total_epoch_steps} steps",
+                cfg.epochs
+            );
+        }
+    }
+    if let Some(ref ckpt_dir) = cfg.resume_from {
+        let preview_meta = validate_resume_checkpoint_dir(ckpt_dir, &cfg)?;
+        if let Some(saved_planned) = preview_meta.planned_steps {
+            ensure!(
+                saved_planned == planned_steps,
+                "resume schedule mismatch: checkpoint was trained for planned_steps={saved_planned}, current config gives planned_steps={planned_steps} (keep --epochs, --max-steps, and dataset consistent with the checkpoint)"
+            );
+        }
+        ensure!(
+            preview_meta.step < planned_steps && preview_meta.epoch < cfg.epochs,
+            "resume checkpoint is already complete (step {}/{}, epoch {}/{}); nothing left to train",
+            preview_meta.step,
+            planned_steps,
+            preview_meta.epoch,
+            cfg.epochs
+        );
+    }
 
     let eval_batches = if let Some(ref eval_path) = cfg.eval_dataset_path {
         let (eval_ex, eval_st) =
@@ -186,26 +320,56 @@ pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<Tr
     // and give ALL remaining unified memory to MXFP4 experts (MTP & prefix cache disabled in train mode!).
     let total_ram =
         detect_total_ram_bytes().context("could not detect total physical RAM on this OS")?;
+    let auto_hr_details = cfg
+        .headroom_bytes
+        .is_none()
+        .then(|| detect_auto_headroom_details(total_ram));
     let headroom = cfg
         .headroom_bytes
-        .unwrap_or_else(|| detect_auto_headroom_bytes(total_ram));
+        .unwrap_or_else(|| auto_hr_details.unwrap().headroom_bytes);
+    if let Some(det) = auto_hr_details {
+        let four_gib = 4u64 * 1024 * 1024 * 1024;
+        if det.available_bytes > 0 && det.os_cap_bytes.saturating_add(four_gib) < det.gpu_cap_bytes
+        {
+            let lost_gib = (det.gpu_cap_bytes - det.os_cap_bytes) as f64 / GIB;
+            eprintln!(
+                "[mist-train] warning: transient host memory reduced auto expert budget by {lost_gib:.2} GiB (avail={:.2} GiB vs rec_ws={:.2} GiB); pass --headroom <SIZE> (e.g. --headroom 16G) for reproducible expert residency",
+                det.available_bytes as f64 / GIB,
+                det.recommended_working_set_bytes as f64 / GIB
+            );
+        }
+    }
     let trunk_est =
         NemoChonkModel::<AnyExpertStore<'_>>::estimate_trunk_bytes(&params, &blocks_spec);
     let ckpt_elem = match cfg.act_dtype {
         ActivationDtype::F32 => 4u64,
         ActivationDtype::Bf16 => 2u64,
     };
-    let train_overhead_est = (blocks_spec.len() as u64
-        * cfg.seq_len as u64
-        * params.num_streams() as u64
-        * params.dim as u64
-        * ckpt_elem)
-        + 1800 * 1024 * 1024; // LoRA + AdamW + lat_acc + active-block scratch
     let moe_layer_indices: Vec<usize> = blocks_spec
         .iter()
         .filter(|b| b.ffn == FfnKind::Moe)
         .map(|b| b.ffn_layer_idx.unwrap())
         .collect();
+    let lora_est_bytes =
+        TrainableLora::estimate_bytes(&params, &blocks_spec, &cfg.target_modules, cfg.rank);
+    let block_ckpt_bytes = blocks_spec.len() as u64
+        * cfg.seq_len as u64
+        * params.num_streams() as u64
+        * params.dim as u64
+        * ckpt_elem;
+    let lat_acc_bytes = moe_layer_indices.len() as u64
+        * cfg.seq_len as u64
+        * params.moe.expert_latent_dim as u64
+        * 4;
+    // Active forward/backward scratch scales with seq_len (hid_pack + x_pack/d_out/d_x + GDP/DSA + CCE).
+    let active_scratch_bytes = 512u64 * 1024 * 1024
+        + (cfg.seq_len as u64
+            * params.moe.num_experts_per_tok as u64
+            * params.moe.expert_hidden_dim as u64
+            * 4)
+        + (cfg.seq_len as u64 * params.dim as u64 * 96);
+    let train_overhead_est =
+        block_ckpt_bytes + lora_est_bytes + lat_acc_bytes + active_scratch_bytes;
     let total_experts = moe_layer_indices.len() * params.moe.num_experts;
     let expert_size_bytes = crate::weights::routed_expert_byte_size(
         params.moe.expert_latent_dim,
@@ -296,6 +460,36 @@ pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<Tr
         cfg.seed,
     )?;
 
+    let canonical_targets = cfg.target_modules.canonical_slot_names();
+    let make_resume_meta = |step: usize,
+                            epoch: usize,
+                            sample_cursor: usize,
+                            total_tokens_seen: u64,
+                            best_eval_loss: Option<f64>| {
+        TrainerResumeMeta {
+            step,
+            epoch,
+            sample_cursor,
+            total_tokens_seen,
+            best_eval_loss,
+            rank: Some(cfg.rank),
+            alpha: Some(cfg.alpha),
+            use_rslora: Some(cfg.use_rslora),
+            train_lm_head: Some(cfg.target_modules.includes_lm_head()),
+            target_modules: Some(canonical_targets.clone()),
+            seq_len: Some(cfg.seq_len),
+            pack: Some(cfg.pack),
+            train_on_inputs: Some(cfg.train_on_inputs),
+            seed: Some(cfg.seed),
+            grad_accum_steps: Some(cfg.grad_accum_steps),
+            lr: Some(cfg.lr),
+            min_lr: Some(cfg.min_lr),
+            warmup_ratio: Some(cfg.warmup_ratio),
+            planned_steps: Some(planned_steps),
+            dataset_blake3: Some(dataset_hash.clone()),
+        }
+    };
+
     let mut resume_meta = if let Some(ref ckpt_dir) = cfg.resume_from {
         let meta = load_resume_checkpoint(ckpt_dir, &mut lora)?;
         eprintln!(
@@ -305,25 +499,25 @@ pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<Tr
             meta.epoch,
             meta.total_tokens_seen
         );
-        meta
+        make_resume_meta(
+            meta.step,
+            meta.epoch,
+            meta.sample_cursor,
+            meta.total_tokens_seen,
+            meta.best_eval_loss,
+        )
     } else {
-        TrainerResumeMeta {
-            step: 0,
-            epoch: 0,
-            sample_cursor: 0,
-            total_tokens_seen: 0,
-            best_eval_loss: None,
+        if let Some(ref init_dir) = cfg.init_from {
+            load_init_adapter_weights(init_dir, &mut lora)?;
+            eprintln!(
+                "[mist-train] initialized LoRA weights from {} (fresh AdamW moments & schedule)",
+                init_dir.display()
+            );
         }
+        make_resume_meta(0, 0, 0, 0, None)
     };
 
-    // Compute total optimizer steps for LR schedule.
-    let first_epoch_batches =
-        build_epoch_batches(&train_examples, cfg.seq_len, cfg.pack, Some(cfg.seed));
-    let steps_per_epoch = first_epoch_batches.len().div_ceil(cfg.grad_accum_steps);
-    let planned_steps = cfg
-        .max_steps
-        .unwrap_or_else(|| (steps_per_epoch * cfg.epochs).max(1));
-    let warmup_steps = ((planned_steps as f32) * cfg.warmup_ratio.clamp(0.0, 0.5)).round() as usize;
+    let warmup_steps = LrSchedule::warmup_steps_for(planned_steps, cfg.warmup_ratio);
     let schedule = LrSchedule {
         peak_lr: cfg.lr,
         min_lr: cfg.min_lr,
@@ -336,11 +530,21 @@ pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<Tr
         ..AdamWConfig::default()
     };
 
+    let hr_desc = match auto_hr_details {
+        Some(det) => format!(
+            "{:.2} GiB (auto; avail={:.2} GiB, rec_ws={:.2} GiB)",
+            headroom as f64 / GIB,
+            det.available_bytes as f64 / GIB,
+            det.recommended_working_set_bytes as f64 / GIB
+        ),
+        None => format!("{:.2} GiB (explicit)", headroom as f64 / GIB),
+    };
     eprintln!(
-        "[mist-train] model={} | device={} | trunk={:.2} GiB | expert_budget={:.2} GiB ({}/{} exp)",
+        "[mist-train] model={} | device={} | trunk={:.2} GiB | headroom={} | expert_budget={:.2} GiB ({}/{} exp)",
         base_model_id,
         metal::device_name(),
         model.trunk_memory_bytes() as f64 / GIB,
+        hr_desc,
         mem_plan.expert_ram_budget_bytes as f64 / GIB,
         (mem_plan.expert_ram_budget_bytes / expert_size_bytes.max(1)).min(total_experts as u64),
         total_experts
@@ -366,14 +570,20 @@ pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<Tr
         cfg.max_grad_norm
     );
 
+    let start_global_step = resume_meta.step;
     let mut global_step = resume_meta.step;
     let mut total_tokens_seen = resume_meta.total_tokens_seen;
     let mut best_eval_loss = resume_meta.best_eval_loss;
     let mut final_train_loss: Option<f64> = None;
 
     let mut accum_count = 0usize;
-    let mut accum_loss_sum = 0.0f64;
+    let mut accum_loss_weighted_sum = 0.0f64;
     let mut accum_tokens = 0usize;
+    let mut accum_valid_tokens = 0usize;
+    let mut accum_fwd_secs = 0.0f64;
+    let mut accum_bwd_secs = 0.0f64;
+    let mut accum_cce_secs = 0.0f64;
+    let mut step_valid_tokens = 1usize;
     let mut step_t0 = Instant::now();
 
     'outer: for epoch in resume_meta.epoch..cfg.epochs {
@@ -402,6 +612,19 @@ pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<Tr
                 break 'outer;
             }
 
+            // Compute exact valid-token denominator across the entire accumulation window so
+            // microbatches with different assistant-token counts are weighted strictly by token.
+            if accum_count == 0 {
+                let win_end = (bi + cfg.grad_accum_steps).min(batches.len());
+                step_valid_tokens = batches[bi..win_end]
+                    .iter()
+                    .map(|b| b.valid_tokens)
+                    .sum::<usize>()
+                    .max(1);
+            }
+            let grad_scale = 1.0f32 / (step_valid_tokens as f32);
+
+            let fwd_t0 = Instant::now();
             let ckpt = forward_train(
                 &model,
                 &lora,
@@ -410,92 +633,181 @@ pub fn run_lora_training(cfg: TrainConfig, cancel: Arc<AtomicBool>) -> Result<Tr
                 cfg.act_dtype,
             )
             .with_context(|| format!("forward failed at step {global_step} batch {bi}"))?;
+            accum_fwd_secs += fwd_t0.elapsed().as_secs_f64();
 
-            let loss_res = backward_train(&model, &lora, &ckpt, &batch.targets)
-                .with_context(|| format!("backward failed at step {global_step} batch {bi}"))?;
+            let bwd_t0 = Instant::now();
+            let loss_res =
+                backward_train_with_scale(&model, &lora, &ckpt, &batch.targets, Some(grad_scale))
+                    .with_context(|| format!("backward failed at step {global_step} batch {bi}"))?;
+            accum_bwd_secs += bwd_t0.elapsed().as_secs_f64();
+            accum_cce_secs += loss_res.cce_secs;
             drop(ckpt);
 
+            ensure!(
+                loss_res.mean_loss.is_finite(),
+                "non-finite training loss ({}) at step {} batch {}; aborted before optimizer update",
+                loss_res.mean_loss,
+                global_step + 1,
+                bi
+            );
+
             accum_count += 1;
-            accum_loss_sum += loss_res.mean_loss;
+            accum_loss_weighted_sum += loss_res.mean_loss * (loss_res.valid_tokens as f64);
             accum_tokens += batch.input_ids.len();
-            total_tokens_seen += batch.input_ids.len() as u64;
+            accum_valid_tokens += loss_res.valid_tokens;
 
             let is_last_batch_of_epoch = bi + 1 == batches.len();
             if accum_count >= cfg.grad_accum_steps || is_last_batch_of_epoch {
                 let lr = schedule.lr_at(global_step);
-                let grad_norm = adamw_step(&mut lora, &adamw_cfg, lr, global_step, accum_count);
-                let step_loss = accum_loss_sum / (accum_count as f64);
+                let opt_t0 = Instant::now();
+                let grad_norm = adamw_step(&mut lora, &adamw_cfg, lr, global_step, 1)?;
+                let opt_secs = opt_t0.elapsed().as_secs_f64();
+                let step_loss = accum_loss_weighted_sum / (accum_valid_tokens.max(1) as f64);
                 let step_secs = step_t0.elapsed().as_secs_f64().max(1e-6);
                 let tok_s = accum_tokens as f64 / step_secs;
+                let valid_tok_s = accum_valid_tokens as f64 / step_secs;
 
                 global_step += 1;
+                total_tokens_seen += accum_tokens as u64;
                 final_train_loss = Some(step_loss);
-                resume_meta = TrainerResumeMeta {
-                    step: global_step,
-                    epoch,
-                    sample_cursor: bi + 1,
+                let (next_epoch, next_cursor) = if is_last_batch_of_epoch {
+                    (epoch + 1, 0)
+                } else {
+                    (epoch, bi + 1)
+                };
+                resume_meta = make_resume_meta(
+                    global_step,
+                    next_epoch,
+                    next_cursor,
                     total_tokens_seen,
                     best_eval_loss,
-                };
+                );
 
                 if cfg.log_steps > 0
                     && (global_step == 1
                         || global_step.is_multiple_of(cfg.log_steps)
                         || global_step == planned_steps)
                 {
-                    eprintln!(
-                        "[mist-train] step {global_step}/{planned_steps} (ep {}/{}) | loss={step_loss:.4} | grad_norm={grad_norm:.3} | lr={lr:.2e} | {tok_s:.1} tok/s | seen={total_tokens_seen}",
-                        epoch + 1,
-                        cfg.epochs
-                    );
+                    if cfg.profile {
+                        eprintln!(
+                            "[mist-train] step {global_step}/{planned_steps} (ep {}/{}) | loss={step_loss:.4} | grad_norm={grad_norm:.3} | lr={lr:.2e} | {tok_s:.1} tok/s ({valid_tok_s:.1} train tok/s) | seen={total_tokens_seen} | fwd={:.0}ms bwd={:.0}ms (cce={:.0}ms) opt={:.0}ms",
+                            epoch + 1,
+                            cfg.epochs,
+                            accum_fwd_secs * 1e3,
+                            accum_bwd_secs * 1e3,
+                            accum_cce_secs * 1e3,
+                            opt_secs * 1e3
+                        );
+                    } else {
+                        eprintln!(
+                            "[mist-train] step {global_step}/{planned_steps} (ep {}/{}) | loss={step_loss:.4} | grad_norm={grad_norm:.3} | lr={lr:.2e} | {tok_s:.1} tok/s ({valid_tok_s:.1} train tok/s) | seen={total_tokens_seen}",
+                            epoch + 1,
+                            cfg.epochs
+                        );
+                    }
                 }
 
                 if let Some(ref eval_b) = eval_batches {
-                    if cfg.eval_steps > 0
-                        && (global_step.is_multiple_of(cfg.eval_steps)
-                            || global_step == planned_steps)
+                    if (cfg.eval_steps > 0 && global_step.is_multiple_of(cfg.eval_steps))
+                        || global_step == planned_steps
                     {
+                        let eval_t0 = Instant::now();
                         let eval_loss = evaluate_loss(&model, &lora, eval_b, cfg.act_dtype)?;
+                        let eval_secs = eval_t0.elapsed().as_secs_f64();
+                        ensure!(
+                            eval_loss.is_finite(),
+                            "non-finite eval loss ({eval_loss}) at step {global_step}"
+                        );
                         let improved = best_eval_loss.is_none_or(|b| eval_loss < b);
                         if improved {
                             best_eval_loss = Some(eval_loss);
                             resume_meta.best_eval_loss = best_eval_loss;
                         }
-                        eprintln!(
-                            "[mist-train] eval @ step {global_step}: val_loss={eval_loss:.4}{}",
-                            if improved { " (new best!)" } else { "" }
-                        );
+                        if cfg.profile {
+                            eprintln!(
+                                "[mist-train] eval @ step {global_step}: val_loss={eval_loss:.4}{} ({:.0}ms)",
+                                if improved { " (new best!)" } else { "" },
+                                eval_secs * 1e3
+                            );
+                        } else {
+                            eprintln!(
+                                "[mist-train] eval @ step {global_step}: val_loss={eval_loss:.4}{}",
+                                if improved { " (new best!)" } else { "" }
+                            );
+                        }
+                        if improved && cfg.save_best {
+                            let best_dir = cfg.output_dir.join("best");
+                            save_peft_adapter(&best_dir, &base_model_id, &lora)?;
+                            save_trainer_state(&best_dir, &lora, &resume_meta)?;
+                            eprintln!(
+                                "[mist-train] saved new best adapter -> {}",
+                                best_dir.display()
+                            );
+                        }
                     }
                 }
 
-                if cfg.save_steps > 0 && global_step.is_multiple_of(cfg.save_steps) {
+                // Avoid duplicating the final checkpoint write: `cfg.output_dir` is saved
+                // unconditionally right after the loop completes.
+                if cfg.save_steps > 0
+                    && global_step < planned_steps
+                    && global_step.is_multiple_of(cfg.save_steps)
+                {
+                    let save_t0 = Instant::now();
                     let ckpt_dir = cfg.output_dir.join(format!("checkpoint-{global_step}"));
                     save_peft_adapter(&ckpt_dir, &base_model_id, &lora)?;
                     save_trainer_state(&ckpt_dir, &lora, &resume_meta)?;
-                    eprintln!("[mist-train] saved checkpoint -> {}", ckpt_dir.display());
+                    if cfg.profile {
+                        eprintln!(
+                            "[mist-train] saved checkpoint -> {} ({:.0}ms)",
+                            ckpt_dir.display(),
+                            save_t0.elapsed().as_secs_f64() * 1e3
+                        );
+                    } else {
+                        eprintln!("[mist-train] saved checkpoint -> {}", ckpt_dir.display());
+                    }
                 }
 
                 accum_count = 0;
-                accum_loss_sum = 0.0;
+                accum_loss_weighted_sum = 0.0;
                 accum_tokens = 0;
+                accum_valid_tokens = 0;
+                accum_fwd_secs = 0.0;
+                accum_bwd_secs = 0.0;
+                accum_cce_secs = 0.0;
                 step_t0 = Instant::now();
             }
         }
     }
 
-    // Save final PEFT adapter + resume state at `cfg.output_dir`.
-    save_peft_adapter(&cfg.output_dir, &base_model_id, &lora)?;
-    save_trainer_state(&cfg.output_dir, &lora, &resume_meta)?;
+    // Save final PEFT adapter + resume state at `cfg.output_dir` (skip if interrupted before step 1).
     let elapsed_secs = t_start.elapsed().as_secs_f64();
-    eprintln!(
-        "[mist-train] done in {:.1}s ({global_step} steps, {total_tokens_seen} tokens) -> PEFT adapter saved to {}",
-        elapsed_secs,
-        cfg.output_dir.display()
-    );
-    eprintln!(
-        "[mist-train] serve immediately with: mist serve --lora {}",
-        cfg.output_dir.display()
-    );
+    if global_step == 0 && start_global_step == 0 {
+        eprintln!(
+            "[mist-train] interrupted before completing step 1 ({elapsed_secs:.1}s); skipped writing untrained adapter to {}",
+            cfg.output_dir.display()
+        );
+    } else {
+        let save_t0 = Instant::now();
+        save_peft_adapter(&cfg.output_dir, &base_model_id, &lora)?;
+        save_trainer_state(&cfg.output_dir, &lora, &resume_meta)?;
+        if cfg.profile {
+            eprintln!(
+                "[mist-train] final save -> {} ({:.0}ms)",
+                cfg.output_dir.display(),
+                save_t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        eprintln!(
+            "[mist-train] done in {:.1}s ({global_step} steps, {total_tokens_seen} tokens) -> PEFT adapter saved to {}",
+            elapsed_secs,
+            cfg.output_dir.display()
+        );
+        eprintln!(
+            "[mist-train] serve immediately with: mist serve --lora {}",
+            cfg.output_dir.display()
+        );
+    }
 
     Ok(TrainReport {
         steps_completed: global_step,

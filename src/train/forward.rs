@@ -8,6 +8,8 @@
 //! - Per-DSA-block `LSE[T, nh]` for atomic-free FlashAttention-2 backward
 
 use anyhow::{bail, ensure, Context, Result};
+#[cfg(target_os = "macos")]
+use rayon::prelude::*;
 
 use crate::lora::LoraBlockSlot;
 use crate::memory;
@@ -452,6 +454,7 @@ pub fn forward_train<E: ExpertStore>(
                 slot_tok_m: MtlBuf,
                 slot_wt_m: MtlBuf,
                 tok_slots_m: MtlBuf,
+                tok_wts_m: MtlBuf,
                 active_all: Vec<(usize, usize, usize)>,
                 hit_active: Vec<(usize, usize, usize)>,
                 miss_active: Vec<(usize, usize, usize)>,
@@ -489,11 +492,25 @@ pub fn forward_train<E: ExpertStore>(
                     b.clear();
                 }
                 let rl_s = rlogits_m.as_f32();
-                for ti in 0..t_len {
-                    let (top_ids, weights, tk) =
-                        model.select_moe_topk(&rl_s[ti * ne..(ti + 1) * ne], &w.router_biases);
-                    for k in 0..tk {
-                        buckets[top_ids[k]].push((ti, k, weights[k]));
+                if t_len >= 16 {
+                    let routed: Vec<_> = (0..t_len)
+                        .into_par_iter()
+                        .map(|ti| {
+                            model.select_moe_topk(&rl_s[ti * ne..(ti + 1) * ne], &w.router_biases)
+                        })
+                        .collect();
+                    for (ti, (top_ids, weights, tk)) in routed.into_iter().enumerate() {
+                        for k in 0..tk {
+                            buckets[top_ids[k]].push((ti, k, weights[k]));
+                        }
+                    }
+                } else {
+                    for ti in 0..t_len {
+                        let (top_ids, weights, tk) =
+                            model.select_moe_topk(&rl_s[ti * ne..(ti + 1) * ne], &w.router_biases);
+                        for k in 0..tk {
+                            buckets[top_ids[k]].push((ti, k, weights[k]));
+                        }
                     }
                 }
 
@@ -502,7 +519,8 @@ pub fn forward_train<E: ExpertStore>(
                 let mut slot_wt_m = MtlBuf::alloc(total_routed * 4).context("MTL train slot_wt")?;
                 let mut tok_slots_m =
                     MtlBuf::alloc(total_routed * 4).context("MTL train tok_slots")?;
-                let mut tok_wts_host = vec![0.0f32; total_routed];
+                let mut tok_wts_m =
+                    MtlBuf::alloc_cached(total_routed * 4).context("MTL train tok_wts")?;
                 let mut active_all = Vec::new();
                 let mut hit_active = Vec::new();
                 let mut miss_active = Vec::new();
@@ -511,6 +529,7 @@ pub fn forward_train<E: ExpertStore>(
                     let st_u32 = slot_tok_m.as_u32_mut();
                     let sw_f32 = slot_wt_m.as_f32_mut();
                     let ts_u32 = tok_slots_m.as_u32_mut();
+                    let tw_f32 = tok_wts_m.as_f32_mut();
                     for (eid, items) in buckets.iter().enumerate() {
                         if items.is_empty() {
                             continue;
@@ -520,7 +539,7 @@ pub fn forward_train<E: ExpertStore>(
                             st_u32[cursor] = ti as u32;
                             sw_f32[cursor] = wt;
                             ts_u32[ti * topk_moe + k] = cursor as u32;
-                            tok_wts_host[ti * topk_moe + k] = wt;
+                            tw_f32[ti * topk_moe + k] = wt;
                             cursor += 1;
                         }
                         let entry = (eid, start_tok, items.len());
@@ -532,13 +551,11 @@ pub fn forward_train<E: ExpertStore>(
                         }
                     }
                 }
-                // Store tok_wts in slot_wt? We need BOTH slot_wt (for backward) and tok_wts (for forward accum).
-                // Let's keep tok_wts in a temporary MtlBuf for forward and persist slot_wt for backward!
-                let _ = tok_wts_host; // reconstructed below cleanly
                 moe_route_info = Some(MoeRouteInfo {
                     slot_tok_m,
                     slot_wt_m,
                     tok_slots_m,
+                    tok_wts_m,
                     active_all,
                     hit_active,
                     miss_active,
@@ -904,23 +921,12 @@ pub fn forward_train<E: ExpertStore>(
                         slot_tok_m,
                         slot_wt_m,
                         tok_slots_m,
+                        tok_wts_m,
                         active_all,
                         hit_active,
                         mut miss_active,
                         total_slots,
                     } = moe_route_info.take().unwrap();
-
-                    // Build tok_wts_m [T, topk] from slot_wt_m + tok_slots_m for moe_gather_accum_topk.
-                    let mut tok_wts_m =
-                        MtlBuf::alloc_cached(total_routed * 4).context("MTL train tok_wts")?;
-                    {
-                        let sw = slot_wt_m.as_f32();
-                        let ts = tok_slots_m.as_u32();
-                        let tw = tok_wts_m.as_f32_mut();
-                        for i in 0..total_routed {
-                            tw[i] = sw[ts[i] as usize];
-                        }
-                    }
 
                     // Pin cached hit blobs before encoding GPU pass.
                     let mut hit_blobs = Vec::with_capacity(hit_active.len());

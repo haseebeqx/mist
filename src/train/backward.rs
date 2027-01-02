@@ -16,7 +16,7 @@ use super::forward::{
 };
 use super::lora_state::{TrainableLora, TrainableLoraLinear};
 
-/// Optimal Cut Cross-Entropy token chunk size (64 MiB logit tile for V=262,144 -> stays in SLC).
+/// Cut Cross-Entropy token chunk size (64 MiB logit tile for V=262,144 vs 4.0 GiB full-sequence).
 const CCE_CHUNK_TOKENS: usize = 64;
 /// GDP chunk checkpoint stride for reverse-time BPTT (balances 24–40 MiB ckpt vs 72 MiB replay).
 const GDP_BWD_CHUNK: usize = 32;
@@ -26,6 +26,7 @@ const GDP_BWD_CHUNK: usize = 32;
 pub struct LossResult {
     pub mean_loss: f64,
     pub valid_tokens: usize,
+    pub cce_secs: f64,
 }
 
 #[cfg(target_os = "macos")]
@@ -74,8 +75,9 @@ unsafe fn encode_trainable_lora_bwd(
     );
 }
 
-/// Evaluate mean cross-entropy loss over `targets` using Chunked Cut Cross-Entropy (`< 64 MiB`),
-/// optionally computing `d_final_streams[T, 3, dim]` and `output` LoRA gradients when `backward = true`.
+/// Evaluate mean cross-entropy loss over `targets` using Chunked Cut Cross-Entropy (`64 MiB` peak
+/// logit tile for 262K vocab), optionally computing `d_final_streams[T, 3, dim]` and `output` LoRA
+/// gradients when `backward = true`.
 #[cfg(target_os = "macos")]
 pub fn compute_cut_cross_entropy<E: ExpertStore>(
     model: &NemoChonkModel<'_, E>,
@@ -84,8 +86,24 @@ pub fn compute_cut_cross_entropy<E: ExpertStore>(
     targets: &[i32],
     backward: bool,
 ) -> Result<(LossResult, Option<MtlBuf>)> {
+    compute_cut_cross_entropy_scaled(model, lora, ckpt, targets, backward, None)
+}
+
+/// Same as `compute_cut_cross_entropy`, with an optional explicit per-token gradient scale
+/// (`grad_scale = Some(1.0 / step_valid_tokens)` for token-weighted gradient accumulation;
+/// `None` defaults to `1.0 / microbatch_valid_tokens`).
+#[cfg(target_os = "macos")]
+pub fn compute_cut_cross_entropy_scaled<E: ExpertStore>(
+    model: &NemoChonkModel<'_, E>,
+    lora: &TrainableLora,
+    ckpt: &ForwardCheckpoint,
+    targets: &[i32],
+    backward: bool,
+    grad_scale: Option<f32>,
+) -> Result<(LossResult, Option<MtlBuf>)> {
     use crate::metal::*;
 
+    let cce_t0 = std::time::Instant::now();
     let t_len = ckpt.t_len;
     ensure!(
         targets.len() == t_len,
@@ -118,6 +136,7 @@ pub fn compute_cut_cross_entropy<E: ExpertStore>(
             LossResult {
                 mean_loss: 0.0,
                 valid_tokens: 0,
+                cce_secs: cce_t0.elapsed().as_secs_f64(),
             },
             ds,
         ));
@@ -160,7 +179,7 @@ pub fn compute_cut_cross_entropy<E: ExpertStore>(
         None
     };
 
-    let inv_n_valid = 1.0f32 / (n_valid as f32);
+    let inv_n_valid = grad_scale.unwrap_or_else(|| 1.0f32 / (n_valid as f32));
     let h_all_slice = h_all_m.as_f32();
     let mut loss_sum = 0.0f64;
 
@@ -282,6 +301,7 @@ pub fn compute_cut_cross_entropy<E: ExpertStore>(
         LossResult {
             mean_loss: loss_sum / (n_valid as f64),
             valid_tokens: n_valid,
+            cce_secs: cce_t0.elapsed().as_secs_f64(),
         },
         d_final_streams,
     ))
@@ -295,9 +315,21 @@ pub fn backward_train<E: ExpertStore>(
     ckpt: &ForwardCheckpoint,
     targets: &[i32],
 ) -> Result<LossResult> {
+    backward_train_with_scale(model, lora, ckpt, targets, None)
+}
+
+/// Same as `backward_train`, allowing an explicit per-token gradient scale
+/// (`Some(1.0 / step_valid_tokens)`) for exact valid-token-weighted gradient accumulation.
+pub fn backward_train_with_scale<E: ExpertStore>(
+    model: &NemoChonkModel<'_, E>,
+    lora: &TrainableLora,
+    ckpt: &ForwardCheckpoint,
+    targets: &[i32],
+    grad_scale: Option<f32>,
+) -> Result<LossResult> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (model, lora, ckpt, targets);
+        let _ = (model, lora, ckpt, targets, grad_scale);
         bail!("Direct Metal 3/4 training requires macOS on Apple Silicon");
     }
 
@@ -306,7 +338,7 @@ pub fn backward_train<E: ExpertStore>(
         use crate::metal::*;
 
         let (loss_res, d_streams_opt) =
-            compute_cut_cross_entropy(model, lora, ckpt, targets, true)?;
+            compute_cut_cross_entropy_scaled(model, lora, ckpt, targets, true, grad_scale)?;
         let Some(d_streams_m) = d_streams_opt else {
             return Ok(loss_res);
         };
@@ -377,15 +409,16 @@ pub fn backward_train<E: ExpertStore>(
         let x_pack_m = MtlBuf::alloc_cached(total_routed * lat * 4).context("MTL bwd x_pack")?;
         let d_out_pack_m =
             MtlBuf::alloc_cached(total_routed * lat * 4).context("MTL bwd d_out_pack")?;
-        let mut d_x_pack_m =
+        let d_x_pack_m =
             MtlBuf::alloc_cached(total_routed * lat * 4).context("MTL bwd d_x_pack")?;
 
         // Wave-local compacted MoE buffers: cap per-wave slots to keep peak `eh` scratch <= 128 MiB!
         let max_wave_slots = total_routed.clamp(1, 4096);
-        let mut w_x_m = MtlBuf::alloc_cached(max_wave_slots * lat * 4).context("MTL bwd w_x")?;
-        let mut w_dout_m =
-            MtlBuf::alloc_cached(max_wave_slots * lat * 4).context("MTL bwd w_dout")?;
+        let w_x_m = MtlBuf::alloc_cached(max_wave_slots * lat * 4).context("MTL bwd w_x")?;
+        let w_dout_m = MtlBuf::alloc_cached(max_wave_slots * lat * 4).context("MTL bwd w_dout")?;
         let w_dx_m = MtlBuf::alloc_cached(max_wave_slots * lat * 4).context("MTL bwd w_dx")?;
+        let mut w_slot_src_m =
+            MtlBuf::alloc_cached(max_wave_slots * 4).context("MTL bwd w_slot_src")?;
         let w_z1_m = MtlBuf::alloc_cached(max_wave_slots * eh * 4).context("MTL bwd w_z1")?;
         let w_dh1_m = MtlBuf::alloc_cached(max_wave_slots * eh * 4).context("MTL bwd w_dh1")?;
         let mut grp = TrainMoeGroupedBuf::new(ne);
@@ -625,9 +658,7 @@ pub fn backward_train<E: ExpertStore>(
                     let process_wave = |wave_items: &[(usize, usize, usize)],
                                         blobs: &[std::sync::Arc<crate::weights::ExpertBlob>],
                                         grp: &mut TrainMoeGroupedBuf,
-                                        w_x_m: &mut MtlBuf,
-                                        w_dout_m: &mut MtlBuf,
-                                        d_x_pack_m: &mut MtlBuf|
+                                        w_slot_src_m: &mut MtlBuf|
                      -> Result<()> {
                         // Sub-batch into `<= max_wave_slots` so `eh` buffers stay <= 128 MiB!
                         let mut idx = 0usize;
@@ -645,21 +676,16 @@ pub fn backward_train<E: ExpertStore>(
                             if sub_slots == 0 {
                                 break;
                             }
-                            // Pack this sub-wave's x_pack & d_out_pack contiguously into w_x_m / w_dout_m
+                            // Build tiny u32 slot index map (<= 16 KiB) and let GPU gather/scatter
+                            // at full UMA bandwidth inside the wave command buffer (zero CPU memcpy!).
                             let mut local_ranges = Vec::with_capacity(end - idx);
                             {
-                                let xp_src = x_pack_m.as_f32();
-                                let do_src = d_out_pack_m.as_f32();
-                                let wx_dst = w_x_m.as_f32_mut();
-                                let wd_dst = w_dout_m.as_f32_mut();
+                                let slot_src = w_slot_src_m.as_u32_mut();
                                 let mut loc = 0usize;
                                 for &(_, st, cnt) in &wave_items[idx..end] {
-                                    let s0 = st * lat;
-                                    let s1 = (st + cnt) * lat;
-                                    let d0 = loc * lat;
-                                    let d1 = (loc + cnt) * lat;
-                                    wx_dst[d0..d1].copy_from_slice(&xp_src[s0..s1]);
-                                    wd_dst[d0..d1].copy_from_slice(&do_src[s0..s1]);
+                                    for k in 0..cnt {
+                                        slot_src[loc + k] = (st + k) as u32;
+                                    }
                                     local_ranges.push((loc, cnt));
                                     loc += cnt;
                                 }
@@ -667,6 +693,15 @@ pub fn backward_train<E: ExpertStore>(
 
                             unsafe {
                                 mist_mtl_begin_batch();
+                                mist_mtl_enc_train_wave_gather_pair(
+                                    x_pack_m.raw(),
+                                    d_out_pack_m.raw(),
+                                    w_slot_src_m.raw(),
+                                    w_x_m.raw(),
+                                    w_dout_m.raw(),
+                                    lat as u32,
+                                    sub_slots as u32,
+                                );
                                 // W1 forward (pre-activation z1, relu_limit = 0.0!)
                                 grp.encode_fwd(
                                     blobs[idx..end]
@@ -674,7 +709,7 @@ pub fn backward_train<E: ExpertStore>(
                                         .zip(local_ranges.iter())
                                         .map(|(b, &(loc, cnt))| (b.as_ref(), loc, cnt)),
                                     true,
-                                    w_x_m,
+                                    &w_x_m,
                                     &w_z1_m,
                                     eh,
                                     lat,
@@ -687,7 +722,7 @@ pub fn backward_train<E: ExpertStore>(
                                         .zip(local_ranges.iter())
                                         .map(|(b, &(loc, cnt))| (b.as_ref(), loc, cnt)),
                                     false,
-                                    w_dout_m,
+                                    &w_dout_m,
                                     &w_dh1_m,
                                     lat,
                                     eh,
@@ -712,19 +747,14 @@ pub fn backward_train<E: ExpertStore>(
                                     eh,
                                     lat,
                                 )?;
+                                mist_mtl_enc_train_wave_scatter(
+                                    w_dx_m.raw(),
+                                    w_slot_src_m.raw(),
+                                    d_x_pack_m.raw(),
+                                    lat as u32,
+                                    sub_slots as u32,
+                                );
                                 mist_mtl_commit_and_wait();
-                            }
-
-                            // Copy local d_x back to d_x_pack_m[st..st+cnt]
-                            {
-                                let dx_src = w_dx_m.as_f32();
-                                let dx_dst = d_x_pack_m.as_f32_mut();
-                                for (&(_, st, cnt), &(loc, _)) in
-                                    wave_items[idx..end].iter().zip(local_ranges.iter())
-                                {
-                                    dx_dst[st * lat..(st + cnt) * lat]
-                                        .copy_from_slice(&dx_src[loc * lat..(loc + cnt) * lat]);
-                                }
                             }
                             idx = end;
                         }
@@ -739,14 +769,7 @@ pub fn backward_train<E: ExpertStore>(
                                 ew.blob().context("expected Metal ExpertBlob in training")?,
                             ));
                         }
-                        process_wave(
-                            &hit_list,
-                            &hit_blobs,
-                            &mut grp,
-                            &mut w_x_m,
-                            &mut w_dout_m,
-                            &mut d_x_pack_m,
-                        )?;
+                        process_wave(&hit_list, &hit_blobs, &mut grp, &mut w_slot_src_m)?;
                     }
                     let wave_sz = if lat * eh <= 6_000_000 { 128 } else { 64 };
                     for chunk in miss_list.chunks(wave_sz) {
@@ -755,14 +778,7 @@ pub fn backward_train<E: ExpertStore>(
                         let blobs = model
                             .expert_store
                             .fetch_prefill_misses_scan_resistant(w.moe_idx, &req)?;
-                        process_wave(
-                            chunk,
-                            &blobs,
-                            &mut grp,
-                            &mut w_x_m,
-                            &mut w_dout_m,
-                            &mut d_x_pack_m,
-                        )?;
+                        process_wave(chunk, &blobs, &mut grp, &mut w_slot_src_m)?;
                     }
 
                     // 1c. Gather-reduce d_x_pack -> d_lat_in -> down_proj backward -> dS_in_shortcut!

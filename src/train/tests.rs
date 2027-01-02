@@ -43,12 +43,257 @@ fn lr_schedule_warmup_and_cosine() {
         warmup_steps: 10,
         total_steps: 110,
     };
-    assert!((sched.lr_at(0) - 2e-5).abs() < 1e-7);
-    assert!((sched.lr_at(9) - 2e-4).abs() < 1e-7);
-    let mid = sched.lr_at(59);
+    // Warmup ramps strictly in (0, peak_lr) over steps 0..10 and hits peak_lr at step 10.
+    assert!((sched.lr_at(0) - (2e-4 / 11.0)).abs() < 1e-7);
+    assert!((sched.lr_at(9) - (2e-4 * 10.0 / 11.0)).abs() < 1e-7);
+    assert!((sched.lr_at(10) - 2e-4).abs() < 1e-7);
+    // Midpoint of 100 decay steps is step 60 (progress = 50/100 = 0.5).
+    let mid = sched.lr_at(60);
     assert!((mid - 1.1e-4).abs() < 1e-6, "midpoint lr={mid}");
-    let end = sched.lr_at(109);
-    assert!((end - 2e-5).abs() < 1e-7, "final lr={end}");
+    // Final step 109 has progress = 99/100 < 1.0 (approaches min_lr without hitting dead 0).
+    let last = sched.lr_at(109);
+    assert!(last > 2e-5 && last < 2.1e-5, "final lr={last}");
+    // Past total_steps clamps cleanly to min_lr.
+    assert!((sched.lr_at(110) - 2e-5).abs() < 1e-7);
+}
+
+#[test]
+fn lr_schedule_edge_cases_single_and_short_runs() {
+    // Single-step schedule with min_lr = 0.0 MUST run at peak_lr, never 0.0!
+    assert_eq!(LrSchedule::warmup_steps_for(1, 0.05), 0);
+    let one = LrSchedule {
+        peak_lr: 2e-4,
+        min_lr: 0.0,
+        warmup_steps: LrSchedule::warmup_steps_for(1, 0.05),
+        total_steps: 1,
+    };
+    assert!(
+        (one.lr_at(0) - 2e-4).abs() < 1e-7,
+        "1-step lr={}",
+        one.lr_at(0)
+    );
+
+    // 2-step schedule without warmup: step 0 = peak_lr, step 1 = 0.5 * peak_lr > 0.
+    let two_no_wu = LrSchedule {
+        peak_lr: 2e-4,
+        min_lr: 0.0,
+        warmup_steps: LrSchedule::warmup_steps_for(2, 0.0),
+        total_steps: 2,
+    };
+    assert_eq!(two_no_wu.warmup_steps, 0);
+    assert!((two_no_wu.lr_at(0) - 2e-4).abs() < 1e-7);
+    assert!((two_no_wu.lr_at(1) - 1e-4).abs() < 1e-7);
+
+    // 2-step schedule with warmup_ratio = 0.1: 1 warmup step (0.5 * peak), then peak.
+    assert_eq!(LrSchedule::warmup_steps_for(2, 0.1), 1);
+    let two_wu = LrSchedule {
+        peak_lr: 2e-4,
+        min_lr: 0.0,
+        warmup_steps: 1,
+        total_steps: 2,
+    };
+    assert!((two_wu.lr_at(0) - 1e-4).abs() < 1e-7);
+    assert!((two_wu.lr_at(1) - 2e-4).abs() < 1e-7);
+
+    // 6-step schedule with min_lr = 0.0: every single step is strictly positive!
+    let wu6 = LrSchedule::warmup_steps_for(6, 0.1);
+    assert_eq!(wu6, 1);
+    let six = LrSchedule {
+        peak_lr: 5e-4,
+        min_lr: 0.0,
+        warmup_steps: wu6,
+        total_steps: 6,
+    };
+    assert!((six.lr_at(0) - 2.5e-4).abs() < 1e-7);
+    assert!((six.lr_at(1) - 5e-4).abs() < 1e-7);
+    for s in 0..6 {
+        assert!(six.lr_at(s) > 0.0, "step {s} had zero lr!");
+    }
+    for s in 1..5 {
+        assert!(six.lr_at(s) > six.lr_at(s + 1));
+    }
+}
+
+#[test]
+fn planned_steps_clamps_max_steps_and_matches_batch_counts() {
+    let examples: Vec<TokenizedExample> = (0..7)
+        .map(|i| {
+            let len = 4 + (i % 3) * 2;
+            let mut targets = vec![IGNORE_INDEX; len];
+            targets[len - 2] = 10 + i as i32;
+            TokenizedExample {
+                input_ids: vec![1; len],
+                targets,
+            }
+        })
+        .collect();
+
+    for pack in [false, true] {
+        for seed in [1u64, 42, 999] {
+            let built = build_epoch_batches(&examples, 12, pack, Some(seed)).len();
+            let counted = count_epoch_batches(&examples, 12, pack, Some(seed));
+            assert_eq!(built, counted, "pack={pack} seed={seed}");
+        }
+    }
+
+    // 1 packed batch/epoch × 1 epoch = 1 total step; max_steps=5 MUST clamp to 1!
+    let tiny = vec![TokenizedExample {
+        input_ids: vec![1, 10, 11, 2],
+        targets: vec![IGNORE_INDEX, 11, 2, IGNORE_INDEX],
+    }];
+    let (planned, total) = compute_planned_steps(&tiny, 256, true, 42, 1, 1, Some(5));
+    assert_eq!(total, 1);
+    assert_eq!(planned, 1);
+
+    // max_steps below total_epoch_steps caps cleanly.
+    let (planned2, total2) = compute_planned_steps(&tiny, 256, true, 42, 4, 1, Some(2));
+    assert_eq!(total2, 4);
+    assert_eq!(planned2, 2);
+}
+
+#[test]
+fn validate_train_config_rejects_invalid_arguments() {
+    let tmp_dir = std::env::temp_dir().join(format!("mist_train_cfg_val_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let ds = tmp_dir.join("train.jsonl");
+    std::fs::write(&ds, "{\"text\": \"hello\"}\n").unwrap();
+
+    let base_cfg = || TrainConfig {
+        model_dir: None,
+        headroom_bytes: None,
+        dataset_path: ds.clone(),
+        eval_dataset_path: None,
+        output_dir: tmp_dir.join("out"),
+        resume_from: None,
+        init_from: None,
+        rank: 8,
+        alpha: 16.0,
+        use_rslora: true,
+        target_modules: TargetModules::AllTrunk,
+        seq_len: 128,
+        pack: true,
+        train_on_inputs: false,
+        act_dtype: ActivationDtype::F32,
+        epochs: 1,
+        max_steps: None,
+        grad_accum_steps: 1,
+        lr: 2e-4,
+        min_lr: 0.0,
+        warmup_ratio: 0.05,
+        weight_decay: 0.01,
+        max_grad_norm: 1.0,
+        save_steps: 0,
+        save_best: false,
+        eval_steps: 0,
+        log_steps: 1,
+        profile: false,
+        seed: 42,
+    };
+
+    assert!(validate_train_config(&base_cfg()).is_ok());
+
+    let mut c = base_cfg();
+    c.max_steps = Some(0);
+    assert!(validate_train_config(&c).is_err());
+
+    for bad_alpha in [0.0, -4.0, f32::NAN, f32::INFINITY] {
+        let mut c = base_cfg();
+        c.alpha = bad_alpha;
+        assert!(validate_train_config(&c).is_err());
+    }
+
+    let mut c = base_cfg();
+    c.min_lr = 3e-4; // > lr
+    assert!(validate_train_config(&c).is_err());
+
+    let mut c = base_cfg();
+    c.min_lr = -1e-5;
+    assert!(validate_train_config(&c).is_err());
+
+    for bad_wu in [-0.01, 0.51, f32::NAN] {
+        let mut c = base_cfg();
+        c.warmup_ratio = bad_wu;
+        assert!(validate_train_config(&c).is_err());
+    }
+
+    let mut c = base_cfg();
+    c.weight_decay = -0.01;
+    assert!(validate_train_config(&c).is_err());
+
+    let mut c = base_cfg();
+    c.max_grad_norm = -1.0;
+    assert!(validate_train_config(&c).is_err());
+
+    let mut c = base_cfg();
+    c.dataset_path = tmp_dir.join("nonexistent.jsonl");
+    assert!(validate_train_config(&c).is_err());
+
+    let mut c = base_cfg();
+    c.eval_dataset_path = Some(tmp_dir.join("nonexistent_eval.jsonl"));
+    assert!(validate_train_config(&c).is_err());
+
+    let mut c = base_cfg();
+    c.resume_from = Some(tmp_dir.join("nonexistent_ckpt"));
+    assert!(validate_train_config(&c).is_err());
+
+    let mut c = base_cfg();
+    c.init_from = Some(tmp_dir.join("nonexistent_init"));
+    assert!(validate_train_config(&c).is_err());
+
+    let mut c = base_cfg();
+    c.save_best = true;
+    assert!(
+        validate_train_config(&c).is_err(),
+        "--save-best without --eval-dataset must fail"
+    );
+
+    let mut c = base_cfg();
+    c.resume_from = Some(tmp_dir.clone());
+    c.init_from = Some(tmp_dir.clone());
+    assert!(
+        validate_train_config(&c).is_err(),
+        "--resume-from and --init-from together must fail"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn dataset_formats_truncation_and_dropped_stats() {
+    let tok = crate::tokenizer::TekkenTokenizer::for_unit_test();
+    let tmp_dir = std::env::temp_dir().join(format!("mist_train_ds_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let ds_path = tmp_dir.join("mixed.jsonl");
+    // 1. chat messages (short, kept)
+    // 2. prompt+completion (long prompt truncated so completion is dropped!)
+    // 3. instruction+input+output (kept, partially truncated)
+    // 4. text (kept)
+    // 5. chat messages with no assistant turn (skipped empty, NOT truncated)
+    let content = [
+        r#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]}"#,
+        r#"{"prompt":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","completion":"yes"}"#,
+        r#"{"instruction":"sum","input":"1+1","output":"0123456789abcdef"}"#,
+        r#"{"text":"hello world"}"#,
+        r#"{"messages":[{"role":"user","content":"no reply"}]}"#,
+    ]
+    .join("\n");
+    std::fs::write(&ds_path, content).unwrap();
+
+    let (examples, stats) = load_jsonl_dataset(&ds_path, &tok, 20, false).unwrap();
+    assert_eq!(examples.len(), 3);
+    assert_eq!(stats.num_examples, 3);
+    assert_eq!(stats.num_dropped_truncated, 1);
+    assert_eq!(stats.num_truncated, 2); // 1 kept truncated + 1 dropped truncated
+    assert_eq!(stats.num_skipped_empty, 1);
+    assert!(stats.trainable_tokens > 0 && stats.trainable_tokens < stats.total_tokens);
+
+    // With train_on_inputs=true, the long-prompt record retains trainable prompt tokens!
+    let (examples_all, stats_all) = load_jsonl_dataset(&ds_path, &tok, 20, true).unwrap();
+    assert_eq!(examples_all.len(), 5);
+    assert_eq!(stats_all.num_dropped_truncated, 0);
+    assert_eq!(stats_all.num_skipped_empty, 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
@@ -466,7 +711,7 @@ mod gpu_tests {
                 first_loss = lr_res.mean_loss;
             }
             last_loss = lr_res.mean_loss;
-            let gnorm = adamw_step(&mut train_lora, &adamw_cfg, 5e-3, step, 1);
+            let gnorm = adamw_step(&mut train_lora, &adamw_cfg, 5e-3, step, 1).unwrap();
             assert!(gnorm.is_finite(), "non-finite grad norm at step {step}");
         }
         assert!(
@@ -484,6 +729,21 @@ mod gpu_tests {
             sample_cursor: 7,
             total_tokens_seen: 420,
             best_eval_loss: Some(last_loss),
+            rank: Some(4),
+            alpha: Some(8.0),
+            use_rslora: Some(true),
+            train_lm_head: Some(true),
+            target_modules: Some(targets_sel.canonical_slot_names()),
+            seq_len: Some(12),
+            pack: Some(true),
+            train_on_inputs: Some(false),
+            seed: Some(999),
+            grad_accum_steps: Some(1),
+            lr: Some(5e-3),
+            min_lr: Some(0.0),
+            warmup_ratio: Some(0.05),
+            planned_steps: Some(50),
+            dataset_blake3: None,
         };
         save_trainer_state(&tmp_dir, &train_lora, &meta).unwrap();
 
@@ -543,5 +803,300 @@ mod gpu_tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn resume_validation_rejects_mismatched_lm_head_optim_and_config() {
+        let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+        if !metal::init_metal() || !metal::init_train_kernels() {
+            return;
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(4242);
+        let (model, blocks_spec) = build_synthetic_two_block_model(&mut rng);
+
+        // Save a trunk-only checkpoint (NO lm_head).
+        let trunk_only = TargetModules::parse("all-trunk", false).unwrap();
+        let with_lm = TargetModules::parse("all-trunk", true).unwrap();
+        let lora_trunk =
+            TrainableLora::new(&model.params, &blocks_spec, &trunk_only, 4, 8.0, true, 11).unwrap();
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mist_train_resume_val_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let ds_file = tmp_dir.join("dummy.jsonl");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(&ds_file, "{\"text\":\"hi\"}\n").unwrap();
+        let ds_hash = dataset_file_fingerprint(&ds_file).unwrap();
+
+        save_peft_adapter(&tmp_dir, "synthetic/nemochonk-2blk", &lora_trunk).unwrap();
+        let meta = TrainerResumeMeta {
+            step: 3,
+            epoch: 0,
+            sample_cursor: 3,
+            total_tokens_seen: 120,
+            best_eval_loss: None,
+            rank: Some(4),
+            alpha: Some(8.0),
+            use_rslora: Some(true),
+            train_lm_head: Some(false),
+            target_modules: Some(trunk_only.canonical_slot_names()),
+            seq_len: Some(128),
+            pack: Some(true),
+            train_on_inputs: Some(false),
+            seed: Some(42),
+            grad_accum_steps: Some(1),
+            lr: Some(5e-4),
+            min_lr: Some(0.0),
+            warmup_ratio: Some(0.1),
+            planned_steps: Some(6),
+            dataset_blake3: Some(ds_hash),
+        };
+        save_trainer_state(&tmp_dir, &lora_trunk, &meta).unwrap();
+
+        // Check `TrainableLora::estimate_bytes` matches actual allocated `total_bytes()`.
+        assert_eq!(
+            TrainableLora::estimate_bytes(&model.params, &blocks_spec, &trunk_only, 4),
+            lora_trunk.total_bytes()
+        );
+
+        // 1. Resuming a trunk-only checkpoint with `--train-lm-head` MUST fail!
+        let mut lora_with_lm =
+            TrainableLora::new(&model.params, &blocks_spec, &with_lm, 4, 8.0, true, 12).unwrap();
+        assert_eq!(
+            TrainableLora::estimate_bytes(&model.params, &blocks_spec, &with_lm, 4),
+            lora_with_lm.total_bytes()
+        );
+        assert!(
+            load_resume_checkpoint(&tmp_dir, &mut lora_with_lm).is_err(),
+            "expected resume to fail when checkpoint lacks lm_head"
+        );
+
+        // 2. Resuming with wrong alpha or rslora MUST fail!
+        let mut lora_bad_alpha =
+            TrainableLora::new(&model.params, &blocks_spec, &trunk_only, 4, 16.0, true, 13)
+                .unwrap();
+        assert!(load_resume_checkpoint(&tmp_dir, &mut lora_bad_alpha).is_err());
+
+        let mut lora_bad_rslora =
+            TrainableLora::new(&model.params, &blocks_spec, &trunk_only, 4, 8.0, false, 14)
+                .unwrap();
+        assert!(load_resume_checkpoint(&tmp_dir, &mut lora_bad_rslora).is_err());
+
+        // 3. Resuming with fewer target modules (attn-only vs all-trunk checkpoint) MUST fail!
+        let attn_only = TargetModules::parse("attn-only", false).unwrap();
+        let mut lora_attn =
+            TrainableLora::new(&model.params, &blocks_spec, &attn_only, 4, 8.0, true, 15).unwrap();
+        assert!(
+            load_resume_checkpoint(&tmp_dir, &mut lora_attn).is_err(),
+            "expected resume to fail when checkpoint has extra non-selected modules"
+        );
+
+        // 4. Upfront config directory validator catches lr / grad_accum / lm_head / target_modules / dataset swap!
+        let mk_cfg = || TrainConfig {
+            model_dir: None,
+            headroom_bytes: None,
+            dataset_path: ds_file.clone(),
+            eval_dataset_path: None,
+            output_dir: tmp_dir.join("out"),
+            resume_from: Some(tmp_dir.clone()),
+            init_from: None,
+            rank: 4,
+            alpha: 8.0,
+            use_rslora: true,
+            target_modules: trunk_only.clone(),
+            seq_len: 128,
+            pack: true,
+            train_on_inputs: false,
+            act_dtype: ActivationDtype::F32,
+            epochs: 2,
+            max_steps: None,
+            grad_accum_steps: 1,
+            lr: 5e-4,
+            min_lr: 0.0,
+            warmup_ratio: 0.1,
+            weight_decay: 0.01,
+            max_grad_norm: 1.0,
+            save_steps: 0,
+            save_best: false,
+            eval_steps: 0,
+            log_steps: 1,
+            profile: false,
+            seed: 42,
+        };
+        assert!(validate_resume_checkpoint_dir(&tmp_dir, &mk_cfg()).is_ok());
+
+        let mut bad = mk_cfg();
+        bad.target_modules = with_lm.clone();
+        assert!(validate_resume_checkpoint_dir(&tmp_dir, &bad).is_err());
+
+        // Upfront target_modules mismatch (all-trunk checkpoint vs attn-only request)!
+        let mut bad = mk_cfg();
+        bad.target_modules = attn_only.clone();
+        assert!(
+            validate_resume_checkpoint_dir(&tmp_dir, &bad).is_err(),
+            "expected upfront validation to catch all-trunk vs attn-only mismatch"
+        );
+
+        // Upfront dataset content swap detection!
+        let other_ds = tmp_dir.join("different.jsonl");
+        std::fs::write(&other_ds, "{\"text\":\"different\"}\n").unwrap();
+        let mut bad = mk_cfg();
+        bad.dataset_path = other_ds.clone();
+        assert!(
+            validate_resume_checkpoint_dir(&tmp_dir, &bad).is_err(),
+            "expected upfront validation to catch swapped dataset file"
+        );
+
+        let mut bad = mk_cfg();
+        bad.lr = 1e-4;
+        assert!(validate_resume_checkpoint_dir(&tmp_dir, &bad).is_err());
+
+        let mut bad = mk_cfg();
+        bad.grad_accum_steps = 2;
+        assert!(validate_resume_checkpoint_dir(&tmp_dir, &bad).is_err());
+
+        // 5. Missing trainer_optim.safetensors MUST fail `--resume-from`,
+        //    but `--init-from` succeeds with fresh zero AdamW moments & new LR/dataset!
+        std::fs::remove_file(tmp_dir.join("trainer_optim.safetensors")).unwrap();
+        let mut lora_ok =
+            TrainableLora::new(&model.params, &blocks_spec, &trunk_only, 4, 8.0, true, 16).unwrap();
+        assert!(load_resume_checkpoint(&tmp_dir, &mut lora_ok).is_err());
+
+        let mut init_cfg = mk_cfg();
+        init_cfg.resume_from = None;
+        init_cfg.init_from = Some(tmp_dir.clone());
+        init_cfg.lr = 1e-4;
+        init_cfg.dataset_path = other_ds;
+        assert!(validate_init_adapter_dir(&tmp_dir, &init_cfg).is_ok());
+        load_init_adapter_weights(&tmp_dir, &mut lora_ok).unwrap();
+        for (orig, loaded) in lora_trunk
+            .all_linears()
+            .into_iter()
+            .zip(lora_ok.all_linears())
+        {
+            assert_eq!(orig.a.as_f32(), loaded.a.as_f32());
+            assert_eq!(orig.bt.as_f32(), loaded.bt.as_f32());
+            assert!(loaded.ma.as_f32().iter().all(|&v| v == 0.0));
+            assert!(loaded.va.as_f32().iter().all(|&v| v == 0.0));
+        }
+
+        // 6. Runtime NaN/Inf gradient guard: adamw_step MUST reject non-finite grads without
+        //    mutating any weights or AdamW moments!
+        let snap_a: Vec<f32> = lora_ok.all_linears()[0].a.as_f32().to_vec();
+        let snap_ma: Vec<f32> = lora_ok.all_linears()[0].ma.as_f32().to_vec();
+        lora_ok.all_linears_mut()[0].da.as_f32_mut()[0] = f32::NAN;
+        assert!(
+            adamw_step(&mut lora_ok, &AdamWConfig::default(), 1e-3, 0, 1).is_err(),
+            "expected adamw_step to abort on NaN gradient"
+        );
+        assert_eq!(lora_ok.all_linears()[0].a.as_f32(), snap_a.as_slice());
+        assert_eq!(lora_ok.all_linears()[0].ma.as_f32(), snap_ma.as_slice());
+        assert!(lora_ok.all_linears()[0]
+            .da
+            .as_f32()
+            .iter()
+            .all(|&v| v == 0.0));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn token_weighted_grad_accum_matches_packed_multi_doc_batch() {
+        let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
+        if !metal::init_metal() || !metal::init_train_kernels() {
+            return;
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(2027);
+        let (model, blocks_spec) = build_synthetic_two_block_model(&mut rng);
+        let targets_sel = TargetModules::parse("all-trunk", true).unwrap();
+
+        let mut lora_packed =
+            TrainableLora::new(&model.params, &blocks_spec, &targets_sel, 4, 8.0, true, 55)
+                .unwrap();
+        let mut lora_accum =
+            TrainableLora::new(&model.params, &blocks_spec, &targets_sel, 4, 8.0, true, 55)
+                .unwrap();
+        for (lp, la) in lora_packed
+            .all_linears_mut()
+            .into_iter()
+            .zip(lora_accum.all_linears_mut())
+        {
+            for (vp, va) in lp
+                .bt
+                .as_f32_mut()
+                .iter_mut()
+                .zip(la.bt.as_f32_mut().iter_mut())
+            {
+                let v = rng.gen_range(-0.1f32..0.1);
+                *vp = v;
+                *va = v;
+            }
+        }
+
+        // Doc A has 2 valid tokens; Doc B has 6 valid tokens (3x imbalance!).
+        let tok_a: Vec<u32> = vec![1, 5, 12, 23, 2];
+        let tgt_a: Vec<i32> = vec![-100, -100, 23, 2, -100]; // 2 valid
+        let doc_a: Vec<u32> = vec![0; tok_a.len()];
+
+        let tok_b: Vec<u32> = vec![1, 7, 19, 41, 55, 14, 29, 2];
+        let tgt_b: Vec<i32> = vec![-100, 19, 41, 55, 14, 29, 2, -100]; // 6 valid
+        let doc_b: Vec<u32> = vec![0; tok_b.len()];
+
+        let mut tok_ab = tok_a.clone();
+        tok_ab.extend_from_slice(&tok_b);
+        let mut tgt_ab = tgt_a.clone();
+        tgt_ab.extend_from_slice(&tgt_b);
+        let mut doc_ab = vec![0u32; tok_a.len()];
+        doc_ab.extend(vec![1u32; tok_b.len()]);
+
+        // Reference: single doc-isolated packed batch with all 8 valid tokens.
+        let ckpt_ab =
+            forward_train(&model, &lora_packed, &tok_ab, &doc_ab, ActivationDtype::F32).unwrap();
+        let res_ab = backward_train(&model, &lora_packed, &ckpt_ab, &tgt_ab).unwrap();
+        assert_eq!(res_ab.valid_tokens, 8);
+
+        // Accumulated across 2 imbalanced microbatches with valid-token scale = 1 / 8.
+        let scale = 1.0f32 / 8.0f32;
+        let ckpt_a =
+            forward_train(&model, &lora_accum, &tok_a, &doc_a, ActivationDtype::F32).unwrap();
+        let res_a =
+            backward_train_with_scale(&model, &lora_accum, &ckpt_a, &tgt_a, Some(scale)).unwrap();
+        let ckpt_b =
+            forward_train(&model, &lora_accum, &tok_b, &doc_b, ActivationDtype::F32).unwrap();
+        let res_b =
+            backward_train_with_scale(&model, &lora_accum, &ckpt_b, &tgt_b, Some(scale)).unwrap();
+
+        let weighted_loss = (res_a.mean_loss * res_a.valid_tokens as f64
+            + res_b.mean_loss * res_b.valid_tokens as f64)
+            / (res_a.valid_tokens + res_b.valid_tokens) as f64;
+        assert!(
+            (weighted_loss - res_ab.mean_loss).abs() < 1e-5,
+            "weighted loss {weighted_loss} != packed loss {}",
+            res_ab.mean_loss
+        );
+
+        for (idx, (lp, la)) in lora_packed
+            .all_linears()
+            .into_iter()
+            .zip(lora_accum.all_linears())
+            .enumerate()
+        {
+            for (&gp, &ga) in lp.da.as_f32().iter().zip(la.da.as_f32().iter()) {
+                let err = (gp - ga).abs();
+                let tol = 1e-4 * gp.abs().max(1.0);
+                assert!(
+                    err < tol,
+                    "module {idx} dA mismatch: packed={gp} accum={ga}"
+                );
+            }
+            for (&gp, &ga) in lp.dbt.as_f32().iter().zip(la.dbt.as_f32().iter()) {
+                let err = (gp - ga).abs();
+                let tol = 1e-4 * gp.abs().max(1.0);
+                assert!(
+                    err < tol,
+                    "module {idx} dBT mismatch: packed={gp} accum={ga}"
+                );
+            }
+        }
     }
 }

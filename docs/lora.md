@@ -58,8 +58,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - **Single-pass MoE shortcut caching (`lat_acc`):** During forward, `mist` saves each MoE layer's compact latent accumulation tensor `lat_acc[T, lat]` (`168 MiB` total across all 28 Nano MoE layers at `T=2048`). In backward, every MXFP4 expert is fetched at most **once** (halving NVMe reads on 64 GiB Macs) and `W2` forward is skipped completely.
 - **Chunk-checkpointed Gated DeltaProduct (GDP) reverse BPTT:** Exact reverse-time backpropagation through all 32/40 GDP layers (`k=4` Conv1D + SiLU, L2-norm, 3-step Householder delta recurrence, mamba2 gate, and output RMSNorm) with chunk state checkpoints (`C=32`) and zero numerical drift.
 - **Atomic-free causal MQA FlashAttention-2 backward:** Exact backward (`dQ`, `dK`, `dV`) across all 8/12 DSA layers with `doc_id` boundary masking.
-- **SLC-resident Chunked Cut Cross-Entropy (`B_tok = 64`):** Over the `262,144`-token Tekken vocabulary, `mist` compacts active (non-ignored) tokens into `64`-token chunks (`64 MiB` peak logit tile instead of `4.0 GiB`), fitting inside Apple Silicon's System Level Cache (SLC) for maximum throughput.
-- **Fused GPU F32 AdamW:** Full-precision F32 master adapter weights and optimizer moments (`m`, `v`) with decoupled weight decay, linear warmup + cosine decay, and global L2 gradient clipping — matching best practices for MoE LoRA stability.
+- **Chunked Cut Cross-Entropy (`B_tok = 64`):** Over the `262,144`-token Tekken vocabulary, `mist` compacts active (non-ignored) tokens into `64`-token chunks (`64 MiB` peak logit tile instead of `4.0 GiB` full-sequence logits), keeping peak memory tiny and cache-friendly across Apple Silicon unified memory tiers.
+- **Fused GPU F32 AdamW:** Full-precision F32 master adapter weights and optimizer moments (`m`, `v`) with decoupled weight decay, valid-token-weighted gradient accumulation, linear warmup + open-ended cosine decay (no wasted zero-LR single/final steps), global L2 gradient clipping, and runtime NaN/Inf guards before weight updates — matching best practices for MoE LoRA stability.
 - **Standard PEFT export:** Writes `adapter_config.json` and `adapter_model.safetensors` (`FusedBlock` Hugging Face PEFT naming), immediately loadable by `mist serve --lora` as well as standard PEFT tooling.
 
 ---
@@ -123,12 +123,12 @@ Add `--train-lm-head` (or include `lm_head` in CSV) to also adapt the `262,144`-
 
 `mist train` automatically disables MTP-3 and `HiState v3` prefix caching so maximum unified memory goes to MXFP4 experts:
 
-| Model | Trainable Params (`r=16`) | LoRA + Grads + F32 AdamW | Checkpoints (`F32` / `BF16`) | Total Overhead Above Inference |
+| Model | Trainable Params (`r=16`) | LoRA + Grads + F32 AdamW | Checkpoints (`F32` / `BF16`, `T=2048`) | Total Overhead Above Inference (`T=2048`) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Nano-95B** | `37.4M` | `598 MiB` | `3.0 GiB` / `1.6 GiB` | **~4.4 GiB** (`f32`) / **~3.0 GiB** (`bf16`) |
-| **Flash-422B** | `84.3M` | `1.32 GiB` | `7.1 GiB` / `3.6 GiB` | **~9.5 GiB** (`f32`) / **~6.0 GiB** (`bf16`) |
+| **Nano-95B** (`376` modules) | `35.8M` | `546 MiB` | `2.8 GiB` / `1.4 GiB` | **~4.2 GiB** (`f32`) / **~2.8 GiB** (`bf16`) |
+| **Flash-422B** (`480` modules) | `80.8M` | `1.20 GiB` | `6.7 GiB` / `3.4 GiB` | **~8.9 GiB** (`f32`) / **~5.6 GiB** (`bf16`) |
 
-- **64 GiB Macs (Nano-95B):** Fits cleanly (~72–78% of experts resident in RAM; use `--activation-dtype bf16` to reclaim ~1.4 GiB for ~450 extra resident experts). Remaining experts stream from NVMe automatically.
+- **64 GiB Macs (Nano-95B):** Fits cleanly (~73–79% of experts resident in RAM; use `--activation-dtype bf16` at `--seq-len 2048` to reclaim ~1.4 GiB for ~450 extra resident experts — checkpoint savings scale linearly with `--seq-len`, e.g., ~90 MiB at `--seq-len 128`). Remaining experts stream from NVMe automatically. For repeatable expert residency across back-to-back runs (avoiding transient macOS available-memory dips in `--headroom auto`), pass an explicit `--headroom` such as `--headroom 16G`.
 - **96–128+ GiB Macs (Nano-95B):** **100% of all 14,336 MXFP4 experts stay resident in unified memory** (~58 GiB total footprint, zero SSD reads during training).
 - **384–512 GiB Ultra Macs (Flash-422B):** 100% resident in unified memory.
 
@@ -136,26 +136,35 @@ Add `--train-lm-head` (or include `lm_head` in CSV) to also adapt the `262,144`-
 
 ## 5. Checkpoints, Evaluation & Resuming
 
-Each saved checkpoint directory (`--output-dir` at completion, plus `<output-dir>/checkpoint-<step>` every `--save-steps`) contains:
+Each saved checkpoint directory (`--output-dir` at completion, `<output-dir>/checkpoint-<step>` every `--save-steps` before the final step, and `<output-dir>/best` when `--save-best` is enabled) contains:
 
 | File | Purpose |
 | :--- | :--- |
 | `adapter_config.json` | Standard Hugging Face PEFT LoRA config (`peft_type`, `r`, `lora_alpha`, `use_rslora`, `target_modules`, `base_model_name_or_path`) |
 | `adapter_model.safetensors` | Standard F32 PEFT weights (`lora_A.weight`, `lora_B.weight`) — directly loadable by `mist serve --lora` |
 | `trainer_optim.safetensors` | F32 AdamW first/second moments (`m`, `v`) for exact training resume |
-| `trainer_state.json` | Step, epoch, sample cursor, total tokens seen, and best eval loss |
+| `trainer_state.json` | Step, epoch, sample cursor, total tokens seen, best eval loss, training/schedule config, canonical target modules, and dataset BLAKE3 fingerprint (validated upfront on `--resume-from`) |
 
-### Graceful Interrupt & Resume
+### Graceful Interrupt, Exact Resume & Continued Training
 
-Pressing **`Ctrl-C`** finishes the current microbatch, saves the latest PEFT adapter and optimizer state to `--output-dir`, and exits cleanly. Resume from any checkpoint directory with:
+Pressing **`Ctrl-C`** finishes the current microbatch, saves the latest completed optimizer step's PEFT adapter and optimizer state to `--output-dir` (skipping the write if interrupted before step 1), and exits cleanly.
 
-```bash
-mist train \
-  --dataset ./train.jsonl \
-  --output-dir ./adapters/my-lora \
-  --resume-from ./adapters/my-lora/checkpoint-100 \
-  --rank 16 --rslora --epochs 3
-```
+- **Exact bit-identical resume (`--resume-from`):** Restores weights, AdamW moments, step/epoch cursor, and validates hyperparameters, target modules, and dataset BLAKE3 fingerprint upfront before loading base weights:
+  ```bash
+  mist train \
+    --dataset ./train.jsonl \
+    --output-dir ./adapters/my-lora \
+    --resume-from ./adapters/my-lora/checkpoint-100 \
+    --rank 16 --rslora --epochs 3
+  ```
+- **Weights-only continued training (`--init-from`):** Initializes LoRA weights from any finished `mist train` checkpoint or external F32 PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`) with fresh AdamW moments and a new LR schedule — use this to extend epochs, lower `--lr`, or train on a new dataset:
+  ```bash
+  mist train \
+    --dataset ./stage2.jsonl \
+    --output-dir ./adapters/my-lora-s2 \
+    --init-from ./adapters/my-lora \
+    --rank 16 --rslora --epochs 2 --lr 5e-5
+  ```
 
 ---
 
@@ -164,11 +173,12 @@ mist train \
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--model <MODEL_OR_PATH>` | Auto-detected | Hugging Face handle (`org/model` or `org/model@revision`, resolved from HF cache), official MXFP4 checkpoint dir, or native-MXFP4 NemoChonk `.gguf` |
-| `--headroom <SIZE>` | `auto` | Unified memory headroom reserved for macOS (`auto`, or e.g. `12G`, `16G`, `24G`) |
+| `--headroom <SIZE>` | `auto` | Unified memory headroom reserved for macOS (`auto`, or e.g. `12G`, `16G`, `24G`; pass an explicit value for reproducible expert residency across runs) |
 | `--dataset <PATH>` | *(required)* | Training JSONL file (`messages`, `prompt`+`completion`, `instruction`+`output`, or `text`) |
 | `--eval-dataset <PATH>` | Unset | Optional validation JSONL file |
 | `-o, --output-dir <DIR>` | *(required)* | Output directory for final PEFT adapter and periodic checkpoints |
-| `--resume-from <DIR>` | Unset | Resume adapter weights, AdamW moments, and step counter from an existing checkpoint dir |
+| `--resume-from <DIR>` | Unset | Strictly resume adapter weights, AdamW moments, and step counter from a full `mist train` checkpoint dir |
+| `--init-from <DIR>` | Unset | Initialize LoRA weights from any F32 PEFT adapter dir with fresh AdamW moments and schedule (mutually exclusive with `--resume-from`) |
 | `--rank <N>` | `16` | LoRA rank `r` |
 | `--alpha <F32>` | `2 * rank` | LoRA scaling `alpha` |
 | `--rslora` | Off | Enable Rank-Stabilized LoRA scaling (`alpha / sqrt(r)` instead of `alpha / r`) |
@@ -177,7 +187,7 @@ mist train \
 | `--seq-len <N>` | `2048` | Max tokens per packed sequence (`<= 2048` in v1) |
 | `--pack <true\|false>` | `true` | Greedy first-fit sequence packing with `doc_id` isolation in GDP & DSA |
 | `--train-on-inputs` | Off | Include prompt/user tokens in loss (default: assistant-only masking) |
-| `--activation-dtype <f32\|bf16>` | `f32` | Block-input checkpoint precision (`f32` exact, or `bf16` to save ~1.4 GiB on Nano-95B) |
+| `--activation-dtype <f32\|bf16>` | `f32` | Block-input checkpoint precision (`f32` exact, or `bf16` to save ~1.4 GiB on Nano-95B at `--seq-len 2048`; savings scale linearly with `--seq-len`) |
 | `--epochs <N>` | `3` | Number of epochs |
 | `--max-steps <N>` | Unset | Optional hard cap on optimizer steps |
 | `--grad-accum <N>` | `4` | Microbatches accumulated per optimizer step |
@@ -186,9 +196,11 @@ mist train \
 | `--warmup-ratio <F32>` | `0.05` | Linear warmup fraction of total steps (`0.0..0.5`) |
 | `--weight-decay <F32>` | `0.01` | Decoupled AdamW weight decay |
 | `--max-grad-norm <F32>` | `1.0` | Global L2 gradient clipping threshold (`0` disables) |
-| `--save-steps <N>` | `100` | Save intermediate checkpoint every N steps (`0` disables) |
-| `--eval-steps <N>` | `50` | Evaluate `--eval-dataset` every N steps (`0` disables) |
+| `--save-steps <N>` | `100` | Save an intermediate checkpoint every N steps (`0` disables intermediate saves) |
+| `--save-best` | Off | Also write `<output-dir>/best/` whenever validation loss reaches a new best (requires `--eval-dataset`) |
+| `--eval-steps <N>` | `50` | Evaluate `--eval-dataset` every N steps (`0` runs final eval only) |
 | `--log-steps <N>` | `1` | Print loss, grad norm, LR, and tok/s every N steps |
+| `--profile` | Off | Include per-step stage timings (`fwd`, `bwd`, `cce`, `opt`, `eval`, `save`) in training logs |
 | `--seed <U64>` | `42` | Deterministic seed for LoRA init and epoch shuffling |
 
 ---

@@ -154,6 +154,8 @@
     id<MTLComputePipelineState> pso_train_moe_gather_accum_bwd;
     id<MTLComputePipelineState> pso_train_moe_gather_bwd;
     id<MTLComputePipelineState> pso_train_vec_add_inplace;
+    id<MTLComputePipelineState> pso_train_wave_gather_pair;
+    id<MTLComputePipelineState> pso_train_wave_scatter;
     id<MTLComputePipelineState> pso_train_f32_to_bf16;
     id<MTLComputePipelineState> pso_train_bf16_to_f32;
     id<MTLComputePipelineState> pso_train_gdp_conv1d_fwd;
@@ -2946,6 +2948,8 @@ int mist_metal_init_train(void) {
         g_eng->pso_train_moe_gather_accum_bwd = make_pso(dev, lib, @"train_moe_gather_accum_bwd_k", &all_ok);
         g_eng->pso_train_moe_gather_bwd     = make_pso(dev, lib, @"train_moe_gather_bwd_k", &all_ok);
         g_eng->pso_train_vec_add_inplace    = make_pso(dev, lib, @"train_vec_add_inplace_k", &all_ok);
+        g_eng->pso_train_wave_gather_pair   = make_pso(dev, lib, @"train_wave_gather_pair_k", &all_ok);
+        g_eng->pso_train_wave_scatter       = make_pso(dev, lib, @"train_wave_scatter_k", &all_ok);
         g_eng->pso_train_f32_to_bf16        = make_pso(dev, lib, @"train_f32_to_bf16_k", &all_ok);
         g_eng->pso_train_bf16_to_f32        = make_pso(dev, lib, @"train_bf16_to_f32_k", &all_ok);
         g_eng->pso_train_gdp_conv1d_fwd     = make_pso(dev, lib, @"train_gdp_conv1d_fwd_k", &all_ok);
@@ -3223,6 +3227,31 @@ void mist_mtl_enc_train_vec_add_inplace(void *dst, void *src, uint32_t n) {
     mist_enc_buf(src, 0, 1);
     mist_enc_bytes(&n, 4, 2);
     mist_enc_dispatch(MTLSizeMake((n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_wave_gather_pair(void *x_src, void *dout_src, void *slot_src,
+                                         void *x_dst, void *dout_dst,
+                                         uint32_t lat, uint32_t sub_slots) {
+    if (sub_slots == 0 || lat == 0) return;
+    mist_enc_begin(g_eng->pso_train_wave_gather_pair);
+    mist_enc_buf(x_src, 0, 0);
+    mist_enc_buf(dout_src, 0, 1);
+    mist_enc_buf(slot_src, 0, 2);
+    mist_enc_buf(x_dst, 0, 3);
+    mist_enc_buf(dout_dst, 0, 4);
+    mist_enc_bytes(&lat, 4, 5);
+    mist_enc_dispatch(MTLSizeMake((lat + 255u) / 256u, sub_slots, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_wave_scatter(void *dx_src, void *slot_dst, void *dx_dst,
+                                     uint32_t lat, uint32_t sub_slots) {
+    if (sub_slots == 0 || lat == 0) return;
+    mist_enc_begin(g_eng->pso_train_wave_scatter);
+    mist_enc_buf(dx_src, 0, 0);
+    mist_enc_buf(slot_dst, 0, 1);
+    mist_enc_buf(dx_dst, 0, 2);
+    mist_enc_bytes(&lat, 4, 3);
+    mist_enc_dispatch(MTLSizeMake((lat + 255u) / 256u, sub_slots, 1), MTLSizeMake(256, 1, 1));
 }
 
 void mist_mtl_enc_train_f32_to_bf16(void *src, void *dst, uint32_t n) {

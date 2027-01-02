@@ -137,6 +137,27 @@ struct PeftAdapterConfig {
     target_modules: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ReadPeftAdapterConfig {
+    r: usize,
+    lora_alpha: f32,
+    #[serde(default)]
+    use_rslora: bool,
+    #[serde(default)]
+    target_modules: Vec<String>,
+}
+
+fn read_peft_adapter_config(ckpt_dir: &Path) -> Result<ReadPeftAdapterConfig> {
+    let cfg_path = ckpt_dir.join("adapter_config.json");
+    let text = fs::read_to_string(&cfg_path).with_context(|| {
+        format!(
+            "resume checkpoint missing or unreadable {}",
+            cfg_path.display()
+        )
+    })?;
+    serde_json::from_str(&text).with_context(|| format!("failed to parse {}", cfg_path.display()))
+}
+
 /// Save a `TrainableLora` as a standard PEFT checkpoint (`adapter_config.json` + `adapter_model.safetensors`).
 pub fn save_peft_adapter(out_dir: &Path, base_model_id: &str, lora: &TrainableLora) -> Result<()> {
     fs::create_dir_all(out_dir)
@@ -210,14 +231,261 @@ pub fn save_peft_adapter(out_dir: &Path, base_model_id: &str, lora: &TrainableLo
     Ok(())
 }
 
-/// Persisted trainer progress metadata for resuming interrupted runs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Compute a fast hex BLAKE3 fingerprint of a dataset file for resume verification.
+pub fn dataset_file_fingerprint(path: &Path) -> Result<String> {
+    let bytes =
+        fs::read(path).with_context(|| format!("failed to read dataset {}", path.display()))?;
+    let digest = crate::state::blake3_hash(&bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Persisted trainer progress & configuration metadata for resuming interrupted runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrainerResumeMeta {
     pub step: usize,
     pub epoch: usize,
     pub sample_cursor: usize,
     pub total_tokens_seen: u64,
     pub best_eval_loss: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_rslora: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_lm_head: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_modules: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_len: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_on_inputs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grad_accum_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lr: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_lr: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_ratio: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_blake3: Option<String>,
+}
+
+fn validate_peft_config_against_train_cfg(
+    dir: &Path,
+    flag: &str,
+    cfg: &super::TrainConfig,
+) -> Result<ReadPeftAdapterConfig> {
+    let ac = read_peft_adapter_config(dir)?;
+    ensure!(
+        ac.r == cfg.rank,
+        "{flag} checkpoint rank mismatch: checkpoint has r={}, requested --rank {}",
+        ac.r,
+        cfg.rank
+    );
+    ensure!(
+        (ac.lora_alpha - cfg.alpha).abs() <= 1e-5,
+        "{flag} checkpoint alpha mismatch: checkpoint has lora_alpha={}, requested --alpha {}",
+        ac.lora_alpha,
+        cfg.alpha
+    );
+    ensure!(
+        ac.use_rslora == cfg.use_rslora,
+        "{flag} checkpoint rslora mismatch: checkpoint has use_rslora={}, requested --rslora={}",
+        ac.use_rslora,
+        cfg.use_rslora
+    );
+    let ckpt_has_lm_head = ac.target_modules.iter().any(|m| m == "lm_head");
+    ensure!(
+        ckpt_has_lm_head == cfg.target_modules.includes_lm_head(),
+        "{flag} checkpoint lm_head mismatch: checkpoint has lm_head={ckpt_has_lm_head}, requested train_lm_head={}",
+        cfg.target_modules.includes_lm_head()
+    );
+    let allowed = cfg.target_modules.allowed_peft_short_names();
+    let unexpected: Vec<&str> = ac
+        .target_modules
+        .iter()
+        .map(String::as_str)
+        .filter(|m| !allowed.contains(*m))
+        .collect();
+    ensure!(
+        unexpected.is_empty(),
+        "{flag} checkpoint target_modules mismatch: checkpoint contains {:?} which is not selected by current --target-modules",
+        unexpected
+    );
+    Ok(ac)
+}
+
+/// Fast upfront validation of an `--init-from` weights-only PEFT directory before loading base weights.
+pub fn validate_init_adapter_dir(init_dir: &Path, cfg: &super::TrainConfig) -> Result<()> {
+    ensure!(
+        init_dir.is_dir(),
+        "--init-from '{}' does not exist or is not a directory",
+        init_dir.display()
+    );
+    for required in ["adapter_config.json", "adapter_model.safetensors"] {
+        let p = init_dir.join(required);
+        ensure!(
+            p.is_file(),
+            "--init-from '{}' is missing required PEFT file '{}'",
+            init_dir.display(),
+            required
+        );
+    }
+    let _ = validate_peft_config_against_train_cfg(init_dir, "init-from", cfg)?;
+    Ok(())
+}
+
+/// Fast upfront validation of a `--resume-from` checkpoint directory before loading base weights.
+pub fn validate_resume_checkpoint_dir(
+    ckpt_dir: &Path,
+    cfg: &super::TrainConfig,
+) -> Result<TrainerResumeMeta> {
+    ensure!(
+        ckpt_dir.is_dir(),
+        "--resume-from '{}' does not exist or is not a directory",
+        ckpt_dir.display()
+    );
+    for required in [
+        "adapter_config.json",
+        "adapter_model.safetensors",
+        "trainer_optim.safetensors",
+        "trainer_state.json",
+    ] {
+        let p = ckpt_dir.join(required);
+        ensure!(
+            p.is_file(),
+            "--resume-from '{}' is missing required checkpoint file '{}' (full mist train checkpoints contain adapter_config.json, adapter_model.safetensors, trainer_optim.safetensors, and trainer_state.json; use --init-from to start from weights-only PEFT adapters)",
+            ckpt_dir.display(),
+            required
+        );
+    }
+
+    let _ = validate_peft_config_against_train_cfg(ckpt_dir, "resume", cfg)?;
+
+    let meta_path = ckpt_dir.join("trainer_state.json");
+    let meta_text = fs::read_to_string(&meta_path)
+        .with_context(|| format!("failed to read {}", meta_path.display()))?;
+    let meta: TrainerResumeMeta = serde_json::from_str(&meta_text)
+        .with_context(|| format!("failed to parse {}", meta_path.display()))?;
+
+    if let Some(saved_rank) = meta.rank {
+        ensure!(
+            saved_rank == cfg.rank,
+            "resume trainer_state.json rank mismatch: saved {saved_rank}, requested {}",
+            cfg.rank
+        );
+    }
+    if let Some(saved_alpha) = meta.alpha {
+        ensure!(
+            (saved_alpha - cfg.alpha).abs() <= 1e-5,
+            "resume trainer_state.json alpha mismatch: saved {saved_alpha}, requested {}",
+            cfg.alpha
+        );
+    }
+    if let Some(saved_rslora) = meta.use_rslora {
+        ensure!(
+            saved_rslora == cfg.use_rslora,
+            "resume trainer_state.json use_rslora mismatch: saved {saved_rslora}, requested {}",
+            cfg.use_rslora
+        );
+    }
+    if let Some(saved_lm_head) = meta.train_lm_head {
+        ensure!(
+            saved_lm_head == cfg.target_modules.includes_lm_head(),
+            "resume trainer_state.json train_lm_head mismatch: saved {saved_lm_head}, requested {}",
+            cfg.target_modules.includes_lm_head()
+        );
+    }
+    if let Some(ref saved_targets) = meta.target_modules {
+        let cur_targets = cfg.target_modules.canonical_slot_names();
+        ensure!(
+            saved_targets == &cur_targets,
+            "resume trainer_state.json target_modules mismatch: saved {:?}, requested {:?}",
+            saved_targets,
+            cur_targets
+        );
+    }
+    if let Some(saved_seq_len) = meta.seq_len {
+        ensure!(
+            saved_seq_len == cfg.seq_len,
+            "resume trainer_state.json seq_len mismatch: saved {saved_seq_len}, requested --seq-len {}",
+            cfg.seq_len
+        );
+    }
+    if let Some(saved_pack) = meta.pack {
+        ensure!(
+            saved_pack == cfg.pack,
+            "resume trainer_state.json pack mismatch: saved {saved_pack}, requested --pack {}",
+            cfg.pack
+        );
+    }
+    if let Some(saved_toi) = meta.train_on_inputs {
+        ensure!(
+            saved_toi == cfg.train_on_inputs,
+            "resume trainer_state.json train_on_inputs mismatch: saved {saved_toi}, requested --train-on-inputs={}",
+            cfg.train_on_inputs
+        );
+    }
+    if let Some(saved_seed) = meta.seed {
+        ensure!(
+            saved_seed == cfg.seed,
+            "resume trainer_state.json seed mismatch: saved {saved_seed}, requested --seed {}",
+            cfg.seed
+        );
+    }
+    if let Some(saved_ga) = meta.grad_accum_steps {
+        ensure!(
+            saved_ga == cfg.grad_accum_steps,
+            "resume trainer_state.json grad_accum mismatch: saved {saved_ga}, requested --grad-accum {}",
+            cfg.grad_accum_steps
+        );
+    }
+    if let Some(saved_lr) = meta.lr {
+        ensure!(
+            (saved_lr - cfg.lr).abs() <= 1e-9,
+            "resume trainer_state.json lr mismatch: saved {saved_lr:.3e}, requested --lr {:.3e}",
+            cfg.lr
+        );
+    }
+    if let Some(saved_min_lr) = meta.min_lr {
+        ensure!(
+            (saved_min_lr - cfg.min_lr).abs() <= 1e-9,
+            "resume trainer_state.json min_lr mismatch: saved {saved_min_lr:.3e}, requested --min-lr {:.3e}",
+            cfg.min_lr
+        );
+    }
+    if let Some(saved_wr) = meta.warmup_ratio {
+        ensure!(
+            (saved_wr - cfg.warmup_ratio).abs() <= 1e-6,
+            "resume trainer_state.json warmup_ratio mismatch: saved {saved_wr}, requested --warmup-ratio {}",
+            cfg.warmup_ratio
+        );
+    }
+    if let Some(ref saved_hash) = meta.dataset_blake3 {
+        let cur_hash = dataset_file_fingerprint(&cfg.dataset_path)?;
+        ensure!(
+            saved_hash == &cur_hash,
+            "resume dataset content mismatch: checkpoint was trained on dataset blake3={}..., current --dataset has blake3={}... (use --init-from to continue on a different dataset)",
+            &saved_hash[..saved_hash.len().min(16)],
+            &cur_hash[..cur_hash.len().min(16)]
+        );
+    }
+
+    Ok(meta)
 }
 
 #[derive(Deserialize)]
@@ -342,21 +610,90 @@ pub fn save_trainer_state(
     Ok(())
 }
 
-/// Restore LoRA weights (from `adapter_model.safetensors`) and optional AdamW moments + metadata.
+/// Load weights-only PEFT adapter (`adapter_config.json` + `adapter_model.safetensors`) into
+/// `lora` (leaving AdamW moments freshly zeroed for a new schedule / continued training run).
+pub fn load_init_adapter_weights(init_dir: &Path, lora: &mut TrainableLora) -> Result<()> {
+    load_peft_weights_and_optional_optim(init_dir, lora, None, "init-from")
+}
+
+/// Restore LoRA weights (from `adapter_model.safetensors`), AdamW moments
+/// (from `trainer_optim.safetensors`), and metadata (`trainer_state.json`), failing loudly
+/// on any config mismatch, missing tensor, extra unexpected module, or shape mismatch.
 pub fn load_resume_checkpoint(
     ckpt_dir: &Path,
     lora: &mut TrainableLora,
 ) -> Result<TrainerResumeMeta> {
-    let weights_map = read_f32_safetensors(&ckpt_dir.join("adapter_model.safetensors"))?;
     let optim_path = ckpt_dir.join("trainer_optim.safetensors");
-    let optim_map = if optim_path.is_file() {
-        Some(read_f32_safetensors(&optim_path)?)
-    } else {
-        None
-    };
+    ensure!(
+        optim_path.is_file(),
+        "resume checkpoint missing optimizer state '{}' (cannot resume AdamW moments cleanly; use --init-from for weights-only PEFT adapters)",
+        optim_path.display()
+    );
+    let optim_map = read_f32_safetensors(&optim_path)?;
+
+    let meta_path = ckpt_dir.join("trainer_state.json");
+    ensure!(
+        meta_path.is_file(),
+        "resume checkpoint missing trainer metadata '{}'",
+        meta_path.display()
+    );
+    let meta_text = fs::read_to_string(&meta_path)
+        .with_context(|| format!("failed to read {}", meta_path.display()))?;
+    let meta: TrainerResumeMeta = serde_json::from_str(&meta_text)
+        .with_context(|| format!("failed to parse {}", meta_path.display()))?;
+
+    load_peft_weights_and_optional_optim(ckpt_dir, lora, Some(&optim_map), "resume")?;
+    Ok(meta)
+}
+
+fn load_peft_weights_and_optional_optim(
+    ckpt_dir: &Path,
+    lora: &mut TrainableLora,
+    optim_map: Option<&ReadSafetensorsMap>,
+    label: &str,
+) -> Result<()> {
+    let ac = read_peft_adapter_config(ckpt_dir)?;
+    ensure!(
+        ac.r == lora.rank,
+        "{label} checkpoint rank mismatch: checkpoint has r={}, LoRA has rank={}",
+        ac.r,
+        lora.rank
+    );
+    ensure!(
+        (ac.lora_alpha - lora.alpha).abs() <= 1e-5,
+        "{label} checkpoint alpha mismatch: checkpoint has lora_alpha={}, LoRA has alpha={}",
+        ac.lora_alpha,
+        lora.alpha
+    );
+    ensure!(
+        ac.use_rslora == lora.use_rslora,
+        "{label} checkpoint rslora mismatch: checkpoint has use_rslora={}, LoRA has use_rslora={}",
+        ac.use_rslora,
+        lora.use_rslora
+    );
+
+    let weights_map = read_f32_safetensors(&ckpt_dir.join("adapter_model.safetensors"))?;
 
     #[cfg(target_os = "macos")]
     {
+        let mut expected_weight_tensors = 0usize;
+        let mut expected_optim_tensors = 0usize;
+
+        let load_optim_tensor =
+            |om: &ReadSafetensorsMap, key: &str, dst: &mut [f32]| -> Result<()> {
+                let (_, vals) = om
+                    .get(key)
+                    .with_context(|| format!("{label} optimizer state missing tensor '{key}'"))?;
+                ensure!(
+                    vals.len() == dst.len(),
+                    "{label} optimizer shape mismatch for '{key}': got {} elems, expected {}",
+                    vals.len(),
+                    dst.len()
+                );
+                dst.copy_from_slice(vals);
+                Ok(())
+            };
+
         for (bi, blk) in lora.blocks.iter_mut().enumerate() {
             for slot in super::lora_state::TargetModules::all_trunk_slots() {
                 let Some(lin) = blk.get_mut(slot) else {
@@ -369,80 +706,92 @@ pub fn load_resume_checkpoint(
                 let kb = format!("base_model.model.model.layers.{bi}.{suffix}.lora_B.weight");
                 let (_, va) = weights_map
                     .get(&ka)
-                    .with_context(|| format!("resume checkpoint missing tensor '{ka}'"))?;
+                    .with_context(|| format!("{label} checkpoint missing tensor '{ka}'"))?;
                 let (_, vb) = weights_map
                     .get(&kb)
-                    .with_context(|| format!("resume checkpoint missing tensor '{kb}'"))?;
+                    .with_context(|| format!("{label} checkpoint missing tensor '{kb}'"))?;
                 ensure!(
                     va.len() == lin.rank * lin.in_features,
-                    "shape mismatch for '{ka}'"
+                    "shape mismatch for '{ka}': got {} elems, expected {}",
+                    va.len(),
+                    lin.rank * lin.in_features
                 );
                 ensure!(
                     vb.len() == lin.out_features * lin.rank,
-                    "shape mismatch for '{kb}'"
+                    "shape mismatch for '{kb}': got {} elems, expected {}",
+                    vb.len(),
+                    lin.out_features * lin.rank
                 );
                 lin.a.as_f32_mut().copy_from_slice(va);
                 let bt = transpose_f32(vb, lin.out_features, lin.rank);
                 lin.bt.as_f32_mut().copy_from_slice(&bt);
+                expected_weight_tensors += 2;
 
-                if let Some(ref om) = optim_map {
+                if let Some(om) = optim_map {
                     let p = format!("layers.{bi}.{suffix}");
-                    if let Some((_, v)) = om.get(&format!("{p}.ma")) {
-                        lin.ma.as_f32_mut().copy_from_slice(v);
-                    }
-                    if let Some((_, v)) = om.get(&format!("{p}.va")) {
-                        lin.va.as_f32_mut().copy_from_slice(v);
-                    }
-                    if let Some((_, v)) = om.get(&format!("{p}.mbt")) {
-                        lin.mbt.as_f32_mut().copy_from_slice(v);
-                    }
-                    if let Some((_, v)) = om.get(&format!("{p}.vbt")) {
-                        lin.vbt.as_f32_mut().copy_from_slice(v);
-                    }
+                    load_optim_tensor(om, &format!("{p}.ma"), lin.ma.as_f32_mut())?;
+                    load_optim_tensor(om, &format!("{p}.va"), lin.va.as_f32_mut())?;
+                    load_optim_tensor(om, &format!("{p}.mbt"), lin.mbt.as_f32_mut())?;
+                    load_optim_tensor(om, &format!("{p}.vbt"), lin.vbt.as_f32_mut())?;
+                    expected_optim_tensors += 4;
                 }
             }
         }
         if let Some(ref mut o) = lora.output {
             let ka = "base_model.model.lm_head.lora_A.weight";
             let kb = "base_model.model.lm_head.lora_B.weight";
-            if let (Some((_, va)), Some((_, vb))) = (weights_map.get(ka), weights_map.get(kb)) {
-                o.a.as_f32_mut().copy_from_slice(va);
-                let bt = transpose_f32(vb, o.out_features, o.rank);
-                o.bt.as_f32_mut().copy_from_slice(&bt);
+            let (_, va) = weights_map
+                .get(ka)
+                .with_context(|| format!("{label} checkpoint missing tensor '{ka}' (checkpoint was not trained with --train-lm-head)"))?;
+            let (_, vb) = weights_map
+                .get(kb)
+                .with_context(|| format!("{label} checkpoint missing tensor '{kb}' (checkpoint was not trained with --train-lm-head)"))?;
+            ensure!(
+                va.len() == o.rank * o.in_features,
+                "shape mismatch for '{ka}': got {} elems, expected {}",
+                va.len(),
+                o.rank * o.in_features
+            );
+            ensure!(
+                vb.len() == o.out_features * o.rank,
+                "shape mismatch for '{kb}': got {} elems, expected {}",
+                vb.len(),
+                o.out_features * o.rank
+            );
+            o.a.as_f32_mut().copy_from_slice(va);
+            let bt = transpose_f32(vb, o.out_features, o.rank);
+            o.bt.as_f32_mut().copy_from_slice(&bt);
+            expected_weight_tensors += 2;
+
+            if let Some(om) = optim_map {
+                load_optim_tensor(om, "lm_head.ma", o.ma.as_f32_mut())?;
+                load_optim_tensor(om, "lm_head.va", o.va.as_f32_mut())?;
+                load_optim_tensor(om, "lm_head.mbt", o.mbt.as_f32_mut())?;
+                load_optim_tensor(om, "lm_head.vbt", o.vbt.as_f32_mut())?;
+                expected_optim_tensors += 4;
             }
-            if let Some(ref om) = optim_map {
-                if let Some((_, v)) = om.get("lm_head.ma") {
-                    o.ma.as_f32_mut().copy_from_slice(v);
-                }
-                if let Some((_, v)) = om.get("lm_head.va") {
-                    o.va.as_f32_mut().copy_from_slice(v);
-                }
-                if let Some((_, v)) = om.get("lm_head.mbt") {
-                    o.mbt.as_f32_mut().copy_from_slice(v);
-                }
-                if let Some((_, v)) = om.get("lm_head.vbt") {
-                    o.vbt.as_f32_mut().copy_from_slice(v);
-                }
-            }
+        }
+
+        ensure!(
+            weights_map.len() == expected_weight_tensors,
+            "{label} checkpoint target-modules mismatch: checkpoint contains {} weight tensors, but current --target-modules expects {} (ensure --target-modules and --train-lm-head match the checkpoint)",
+            weights_map.len(),
+            expected_weight_tensors
+        );
+        if let Some(om) = optim_map {
+            ensure!(
+                om.len() == expected_optim_tensors,
+                "{label} optimizer state tensor-count mismatch: checkpoint contains {} optimizer tensors, expected {}",
+                om.len(),
+                expected_optim_tensors
+            );
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (weights_map, optim_map, lora);
-        bail!("resume checkpoint loading requires macOS");
+        let _ = (weights_map, optim_map, lora, label);
+        bail!("checkpoint loading requires macOS");
     }
 
-    let meta_path = ckpt_dir.join("trainer_state.json");
-    if meta_path.is_file() {
-        let text = fs::read_to_string(&meta_path)?;
-        Ok(serde_json::from_str(&text)?)
-    } else {
-        Ok(TrainerResumeMeta {
-            step: 0,
-            epoch: 0,
-            sample_cursor: 0,
-            total_tokens_seen: 0,
-            best_eval_loss: None,
-        })
-    }
+    Ok(())
 }

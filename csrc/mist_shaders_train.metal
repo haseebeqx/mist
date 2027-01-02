@@ -2028,3 +2028,39 @@ kernel void train_adamw_step_k(
     param[gid] = p;
     grad[gid] = 0.0f;
 }
+
+// Gather two [total_slots, lat] tensors (`x_pack`, `d_out_pack`) into contiguous wave-local
+// `[sub_slots, lat]` buffers (`w_x`, `w_dout`) using `slot_src[sub_slots]` inside the wave CB.
+kernel void train_wave_gather_pair_k(
+    device const float *x_src     [[buffer(0)]],
+    device const float *dout_src  [[buffer(1)]],
+    device const uint  *slot_src  [[buffer(2)]],
+    device float       *x_dst     [[buffer(3)]],
+    device float       *dout_dst  [[buffer(4)]],
+    constant uint      &lat       [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint loc = gid.y;
+    if (c >= lat) return;
+    uint src = slot_src[loc];
+    ulong s_idx = (ulong)src * lat + c;
+    ulong d_idx = (ulong)loc * lat + c;
+    x_dst[d_idx] = x_src[s_idx];
+    dout_dst[d_idx] = dout_src[s_idx];
+}
+
+// Scatter wave-local `[sub_slots, lat]` gradient `w_dx` back to `d_x_pack[slot_dst[loc], :]`.
+kernel void train_wave_scatter_k(
+    device const float *dx_src    [[buffer(0)]],
+    device const uint  *slot_dst  [[buffer(1)]],
+    device float       *dx_dst    [[buffer(2)]],
+    constant uint      &lat       [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint loc = gid.y;
+    if (c >= lat) return;
+    uint dst = slot_dst[loc];
+    dx_dst[(ulong)dst * lat + c] = dx_src[(ulong)loc * lat + c];
+}

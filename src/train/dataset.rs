@@ -42,6 +42,7 @@ pub struct PackedBatch {
 pub struct DatasetStats {
     pub num_examples: usize,
     pub num_truncated: usize,
+    pub num_dropped_truncated: usize,
     pub num_skipped_empty: usize,
     pub total_tokens: usize,
     pub trainable_tokens: usize,
@@ -345,17 +346,69 @@ pub fn load_jsonl_dataset(
                 examples.push(ex);
             }
             None => {
-                stats.num_skipped_empty += 1;
+                if trunc {
+                    stats.num_truncated += 1;
+                    stats.num_dropped_truncated += 1;
+                    if stats.num_dropped_truncated <= 5 {
+                        eprintln!(
+                            "[mist-train] warning: {}:{} dropped because --seq-len {} truncated all trainable target tokens",
+                            path.display(),
+                            line_idx + 1,
+                            max_seq_len
+                        );
+                    }
+                } else {
+                    stats.num_skipped_empty += 1;
+                }
             }
         }
     }
 
     ensure!(
         !examples.is_empty(),
-        "dataset {} produced 0 trainable examples",
-        path.display()
+        if stats.num_dropped_truncated > 0 {
+            format!(
+                "dataset {} produced 0 trainable examples ({} dropped because --seq-len {} truncated all assistant/target tokens; increase --seq-len or pass --train-on-inputs)",
+                path.display(),
+                stats.num_dropped_truncated,
+                max_seq_len
+            )
+        } else {
+            format!("dataset {} produced 0 trainable examples", path.display())
+        }
     );
     Ok((examples, stats))
+}
+
+/// Count how many `PackedBatch`es `build_epoch_batches` will produce for an epoch
+/// without cloning token vectors.
+pub fn count_epoch_batches(
+    examples: &[TokenizedExample],
+    max_seq_len: usize,
+    pack: bool,
+    shuffle_seed: Option<u64>,
+) -> usize {
+    if !pack {
+        return examples.len();
+    }
+    let mut order: Vec<usize> = (0..examples.len()).collect();
+    if let Some(seed) = shuffle_seed {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        order.shuffle(&mut rng);
+    }
+    let mut bin_lens: Vec<usize> = Vec::new();
+    for idx in order {
+        let ex_len = examples[idx].input_ids.len();
+        if let Some(len) = bin_lens
+            .iter_mut()
+            .find(|&&mut l| l + ex_len <= max_seq_len)
+        {
+            *len += ex_len;
+        } else {
+            bin_lens.push(ex_len);
+        }
+    }
+    bin_lens.len()
 }
 
 /// Pack tokenized examples into `PackedBatch`es with exact `doc_id` boundaries (no cross-doc leakage).

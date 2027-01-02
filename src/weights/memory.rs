@@ -87,8 +87,18 @@ pub fn macos_memory_pressure_level() -> u32 {
     0
 }
 
+/// Breakdown of auto-headroom calculation inputs for diagnostics and warnings.
+#[derive(Debug, Clone, Copy)]
+pub struct AutoHeadroomDetails {
+    pub headroom_bytes: u64,
+    pub available_bytes: u64,
+    pub recommended_working_set_bytes: u64,
+    pub os_cap_bytes: u64,
+    pub gpu_cap_bytes: u64,
+}
+
 #[cfg(target_os = "macos")]
-pub fn detect_auto_headroom_bytes(total_ram_bytes: u64) -> u64 {
+pub fn detect_auto_headroom_details(total_ram_bytes: u64) -> AutoHeadroomDetails {
     extern "C" {
         fn mist_macos_available_bytes() -> u64;
         fn mist_metal_recommended_working_set_bytes() -> u64;
@@ -96,15 +106,21 @@ pub fn detect_auto_headroom_bytes(total_ram_bytes: u64) -> u64 {
     let avail = unsafe { mist_macos_available_bytes() };
     let rec_ws = unsafe { mist_metal_recommended_working_set_bytes() };
     let min_hr = 8u64 * 1024 * 1024 * 1024;
+    let hard_cap = total_ram_bytes.saturating_sub(min_hr);
     if avail == 0 {
-        return min_hr;
+        return AutoHeadroomDetails {
+            headroom_bytes: min_hr,
+            available_bytes: 0,
+            recommended_working_set_bytes: rec_ws,
+            os_cap_bytes: hard_cap,
+            gpu_cap_bytes: hard_cap,
+        };
     }
     // Experiment 15: Empirically calibrated macOS UMA budget:
     // 1. Keep 6 GiB margin below true reclaimable RAM (including clean file-backed cache).
     // 2. Cap strictly below `MTLDevice.recommendedMaxWorkingSetSize - 4 GiB` (~47.84 GiB on
     //    64 GiB M1 Max -> empirically verified 201.5 tok/s peak with zero self-compression!).
     // 3. Paired with live `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` runtime budget shedding.
-    let hard_cap = total_ram_bytes.saturating_sub(min_hr);
     let os_cap = avail.saturating_sub(6u64 * 1024 * 1024 * 1024);
     let gpu_cap = if rec_ws > 5u64 * 1024 * 1024 * 1024 {
         rec_ws.saturating_sub(5u64 * 1024 * 1024 * 1024)
@@ -113,12 +129,31 @@ pub fn detect_auto_headroom_bytes(total_ram_bytes: u64) -> u64 {
     };
     let floor_budget = (20u64 * 1024 * 1024 * 1024).min(hard_cap);
     let safe_budget = os_cap.min(gpu_cap).min(hard_cap).max(floor_budget);
-    total_ram_bytes.saturating_sub(safe_budget).max(min_hr)
+    let headroom_bytes = total_ram_bytes.saturating_sub(safe_budget).max(min_hr);
+    AutoHeadroomDetails {
+        headroom_bytes,
+        available_bytes: avail,
+        recommended_working_set_bytes: rec_ws,
+        os_cap_bytes: os_cap,
+        gpu_cap_bytes: gpu_cap,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn detect_auto_headroom_bytes(_total_ram_bytes: u64) -> u64 {
-    8u64 * 1024 * 1024 * 1024
+pub fn detect_auto_headroom_details(total_ram_bytes: u64) -> AutoHeadroomDetails {
+    let min_hr = 8u64 * 1024 * 1024 * 1024;
+    let hard_cap = total_ram_bytes.saturating_sub(min_hr);
+    AutoHeadroomDetails {
+        headroom_bytes: min_hr,
+        available_bytes: 0,
+        recommended_working_set_bytes: 0,
+        os_cap_bytes: hard_cap,
+        gpu_cap_bytes: hard_cap,
+    }
+}
+
+pub fn detect_auto_headroom_bytes(total_ram_bytes: u64) -> u64 {
+    detect_auto_headroom_details(total_ram_bytes).headroom_bytes
 }
 
 /// Detect `(total_bytes, available_bytes)` on the volume containing `path` (walking up to the

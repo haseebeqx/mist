@@ -176,6 +176,38 @@ impl TargetModules {
             _ => false,
         }
     }
+
+    /// Canonical sorted slot identifiers persisted in `trainer_state.json` for upfront resume validation.
+    pub fn canonical_slot_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for slot in Self::all_trunk_slots() {
+            if self.includes_slot(slot) {
+                if let Some((suffix, _)) = super::export::peft_slot_name(slot) {
+                    names.insert(suffix.to_string());
+                }
+            }
+        }
+        if self.includes_lm_head() {
+            names.insert("lm_head".to_string());
+        }
+        names.into_iter().collect()
+    }
+
+    /// Set of PEFT short `target_modules` names (matching `adapter_config.json`) allowed by this selection.
+    pub fn allowed_peft_short_names(&self) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for slot in Self::all_trunk_slots() {
+            if self.includes_slot(slot) {
+                if let Some((_, short)) = super::export::peft_slot_name(slot) {
+                    names.insert(short.to_string());
+                }
+            }
+        }
+        if self.includes_lm_head() {
+            names.insert("lm_head".to_string());
+        }
+        names
+    }
 }
 
 /// One trainable low-rank linear adapter `y += scale * (x @ A^T) @ B^T` with its gradients & AdamW moments.
@@ -399,6 +431,70 @@ pub struct TrainableLora {
 }
 
 impl TrainableLora {
+    /// Estimate total unified memory bytes (weights + grads + F32 AdamW `m`/`v`) without allocating GPU buffers.
+    pub fn estimate_bytes(
+        params: &MistralParams,
+        blocks_spec: &[BlockSpec],
+        targets: &TargetModules,
+        rank: usize,
+    ) -> u64 {
+        let dim = params.dim;
+        let h = params.gdp.n_qk_heads;
+        let d = params.gdp.qk_head_dim;
+        let v = params.gdp.v_head_dim;
+        let r = params.gdp.num_householder;
+        let nh = params.n_heads;
+        let hd = params.head_dim;
+        let lat = params.moe.expert_latent_dim;
+        let eh = params.moe.expert_hidden_dim;
+
+        let mut total_params = 0u64;
+        for spec in blocks_spec {
+            let mut add = |slot: LoraBlockSlot, in_f: usize, out_f: usize| {
+                if targets.includes_slot(slot) {
+                    total_params =
+                        total_params.saturating_add((rank as u64) * ((in_f + out_f) as u64));
+                }
+            };
+            match spec.mixer {
+                MixerKind::Gdp => {
+                    add(LoraBlockSlot::GdpWq, dim, h * d);
+                    add(LoraBlockSlot::GdpWk, dim, h * r * d);
+                    add(LoraBlockSlot::GdpWv, dim, h * r * v);
+                    add(LoraBlockSlot::GdpWBeta, dim, h * r);
+                    add(LoraBlockSlot::GdpWDecay, dim, h);
+                    add(LoraBlockSlot::GdpWoGate, dim, h * v);
+                    add(LoraBlockSlot::GdpWo, h * v, dim);
+                }
+                MixerKind::Dsa => {
+                    add(LoraBlockSlot::DsaWq, dim, nh * hd);
+                    add(LoraBlockSlot::DsaWk, dim, hd);
+                    add(LoraBlockSlot::DsaWv, dim, hd);
+                    add(LoraBlockSlot::DsaWo, nh * hd, dim);
+                }
+            }
+            match spec.ffn {
+                FfnKind::None => {}
+                FfnKind::Dense => {
+                    add(LoraBlockSlot::DenseW1, dim, params.hidden_dim);
+                    add(LoraBlockSlot::DenseW2, params.hidden_dim, dim);
+                }
+                FfnKind::Moe => {
+                    add(LoraBlockSlot::MoeDownProj, dim, lat);
+                    add(LoraBlockSlot::MoeUpProj, lat, dim);
+                    add(LoraBlockSlot::MoeSharedW1, dim, eh);
+                    add(LoraBlockSlot::MoeSharedW2, eh, dim);
+                }
+            }
+        }
+        if targets.includes_lm_head() {
+            total_params =
+                total_params.saturating_add((rank as u64) * ((dim + params.vocab_size) as u64));
+        }
+        // 4 F32 buffers per factor (param, grad, m, v) = 16 bytes/param
+        total_params.saturating_mul(16)
+    }
+
     pub fn new(
         params: &MistralParams,
         blocks_spec: &[BlockSpec],

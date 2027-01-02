@@ -120,6 +120,27 @@ fn gguf_vocab_cache_path(gguf: &crate::weights::GgufStore) -> PathBuf {
 }
 
 impl TekkenTokenizer {
+    /// Minimal byte-level Tekken tokenizer for offline unit tests (1000 special slots + 256 bytes).
+    #[cfg(test)]
+    pub(crate) fn for_unit_test() -> Self {
+        let mut encoder: FxMap<Vec<u8>, u32> = HashMap::default();
+        let mut decoder = Vec::with_capacity(256);
+        for b in 0u8..=255 {
+            encoder.insert(vec![b], b as u32);
+            decoder.push(vec![b]);
+        }
+        let special_by_id = vec![(String::new(), true); 1000];
+        Self {
+            num_special_tokens: 1000,
+            vocab_size: 1256,
+            encoder,
+            decoder,
+            special_by_id,
+            special_by_str: HashMap::default(),
+            chunk_memo: RwLock::new(HashMap::default()),
+        }
+    }
+
     /// Load tokenizer from `tekken.json` when present (directory or sibling of a `.gguf` file),
     /// otherwise decode the embedded Tekken vocabulary from a GGUF checkpoint.
     pub fn from_source(source: &crate::weights::WeightSource, model_path: &Path) -> Result<Self> {

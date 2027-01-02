@@ -922,6 +922,22 @@ extern "C" {
         t: u32,
     );
     pub fn mist_mtl_enc_train_vec_add_inplace(dst: *mut c_void, src: *mut c_void, n: u32);
+    pub fn mist_mtl_enc_train_wave_gather_pair(
+        x_src: *mut c_void,
+        dout_src: *mut c_void,
+        slot_src: *mut c_void,
+        x_dst: *mut c_void,
+        dout_dst: *mut c_void,
+        lat: u32,
+        sub_slots: u32,
+    );
+    pub fn mist_mtl_enc_train_wave_scatter(
+        dx_src: *mut c_void,
+        slot_dst: *mut c_void,
+        dx_dst: *mut c_void,
+        lat: u32,
+        sub_slots: u32,
+    );
     pub fn mist_mtl_enc_train_f32_to_bf16(src: *mut c_void, dst: *mut c_void, n: u32);
     pub fn mist_mtl_enc_train_bf16_to_f32(src: *mut c_void, dst: *mut c_void, n: u32);
     #[allow(clippy::too_many_arguments)]
