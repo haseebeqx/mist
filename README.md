@@ -54,7 +54,7 @@ Other entry points:
 - **Native Direct Metal 3/4 LoRA training (`mist train`):** Zero-dependency Unsloth-style PEFT LoRA fine-tuning directly on official unmodified MXFP4 Mistral 5 checkpoints (`NemoChonk-Nano-95B` and `NemoChonk-Flash-422B`) via lazily compiled `csrc/mist_shaders_train.metal` (zero inference startup overhead), strict IEEE-754 F32 zero-atomic backward passes, chunk-checkpointed GDP BPTT, SLC-resident Cut Cross-Entropy (`< 64 MiB` logit scratch), fused GPU F32 AdamW, JSONL chat/completion/Alpaca/text dataset packing, Ctrl-C checkpoint/resume, and standard PEFT `adapter_model.safetensors` export directly loadable by `mist serve --lora` (see [docs/lora.md](docs/lora.md)).
 - **Zero-copy CoW shared prefix KV & concurrent batched speculative verification (`mtp_batch`):** Concurrent sessions sharing a system prompt or document prefix now bind directly to shared immutable `256`-token Metal KV slabs (`MIST_NO_COW_KV=1` opt-out) with in-RAM `1,024`-token CoW radix checkpoints (`-48%` per-session state RAM, `4.4×` faster max TTFT, `2.45×` E2E tok/s at `B=4` on 64 GiB M1 Max), paired with concurrent batched greedy `MTP-3 + SAM` verification (`MIST_NO_BATCH_MTP=1` opt-out) preserving 100% bit-exact parity with `B == 1`, plus `mist bench --concurrency <N> --shared-prefix <TOKENS>`.
 - **Stochastic `L-Dist`, grammar-aware, $O(1)$ 4-gram `SAM` drafter:** Upgraded `SamDrafter` to an $O(1)$ 4-gram index over a `16,384`-token window supporting penalized, logprobs, grammar-constrained, and exact `L-Dist` stochastic drafting (`temp <= 0.75`, adaptive acceptance gating, `MIST_NO_STOCHASTIC_SAM=1` opt-out), with fast-greedy `tool_choice: auto` parity protection and persistent solo `MTP-3` sync during interleaved concurrent prefill.
-- **Bit-exact Metal 3/4 verify, LM-head, DSA indexer & Flash-422B GDP optimizations:** 4-row/SG `bfloat4` batched FlashSampling LM head (`2.30×` faster at `T=4`), shape-adaptive 4-row/SG batched BF16 verify GEMM, dedicated 12 KiB 4-head DSA Lightning Indexer (`+27.1%` on Nano-95B), and 40-head Flash-422B GDP recurrence tuning (`+9.3%`) — pushing 64 GiB M1 Max Nano-95B `0 → 32K` decode from `29.7 / 34.2 / 38.1` to **34.3–41.4 tok/s** *(med 38.6, `+12.9%`)* with identical greedy token digest `3166074dbf09f184`. See [CHANGELOG.md](CHANGELOG.md) for the full list.
+- **Bit-exact Metal 3/4 verify, LM-head, DSA indexer & Flash-422B GDP optimizations:** 4-row/SG `bfloat4` batched FlashSampling LM head (`2.30×` faster at `T=4`), shape-adaptive 4-row/SG batched BF16 verify GEMM, dedicated 12 KiB 4-head DSA Lightning Indexer (`+27.1%` on Nano-95B), and 40-head Flash-422B GDP recurrence tuning (`+9.3%`) — pushing 64 GiB M1 Max Nano-95B `0 → 32K` decode from `29.7 / 34.2 / 38.1` to **33.8–41.1 tok/s** *(med 37.5, `+9.6%`)* with identical greedy token digest `3166074dbf09f184`. See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
 **Got a Mac with the checkpoint?** Run `mist bench --format markdown --reps 3 --json-out mymac.json` and share the output through the [benchmark issue template](https://github.com/haseebeqx/mist/issues/new?template=benchmark.md) — see [BENCHMARKS.md](BENCHMARKS.md) for the live community ledger (including the first M5 Max 128 GiB run in [#2](https://github.com/haseebeqx/mist/issues/2)).
 
@@ -425,16 +425,16 @@ On 64 GiB Macs, MTP-3 is disabled automatically to maximize expert cache (overri
 
 ## Performance & Community Benchmarks
 
-All owner-measured M1 Max `0 → 32K` sweep figures below were recorded with `mist bench` (`v0.6.0`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, strict IEEE-754 F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP + SAM enabled).
+All owner-measured M1 Max `0 → 32K` sweep figures below were recorded with `mist bench` (`v0.7.0`) running unmodified `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active MXFP4+BF16, 28 MoE layers × 512 experts = 14,336 routed experts) with default settings (`--headroom auto`, strict IEEE-754 F32 `L-Exact` KV cache, MTP-3 + Bayes-SVIP + SAM enabled).
 
 See **[BENCHMARKS.md](BENCHMARKS.md)** for the full community hardware ledger and hardware gaps wanted (`0 → 32K`, `pp=1024`, `tg=64`, `warmup=512`, `reps=3`, official unmodified Nano-95B):
 
 | Machine / SoC | Backend | Measured Version | Prefill (med / max) | Decode (med / max) | Provenance & Credit |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Apple M5 Max** (128 GiB, `Mac17,7`) | `metal4` (experimental) | `v0.4.2` | **694.5** / 746.8 tok/s | **60.9** / 63.4 tok/s | `community-submitted` · [@hokreb](https://github.com/hokreb) ([#2](https://github.com/haseebeqx/mist/issues/2)) |
-| **Apple M1 Max** (64 GiB, `MacBookPro18,2`) | `metal3` | `v0.6.0` | **373.5** / 396.7 tok/s | **34.2** / 38.1 tok/s | `owner-measured` · [@haseebeqx](https://github.com/haseebeqx) |
+| **Apple M1 Max** (64 GiB, `MacBookPro18,2`) | `metal3` | `v0.7.0` | **377.0** / 387.2 tok/s | **37.5** / 41.1 tok/s | `owner-measured` · [@haseebeqx](https://github.com/haseebeqx) |
 
-*Note: The M5 Max submission above was measured on `v0.4.2`, prior to `v0.6.0`'s Metal 3/4 decode/verify kernel upgrades, M5 NAX prefill kernels, and `SAM` drafter. Fresh `v0.6.0` M5 and high-RAM submissions are tracked in [BENCHMARKS.md](BENCHMARKS.md).*
+*Note: The M5 Max submission above was measured on `v0.4.2`, prior to `v0.6.0`–`v0.7.0`'s Metal 3/4 decode/verify kernel upgrades, M5 NAX prefill kernels, and `SAM` drafter. Fresh `v0.7.0` M5 and high-RAM submissions are tracked in [BENCHMARKS.md](BENCHMARKS.md).*
 
 ### Like-for-like comparisons & weight classes
 
@@ -462,27 +462,27 @@ If you benchmark `mist` side-by-side against another engine on the same Mac, kee
 | **Memory** | 64 GiB Unified Memory (~400 GB/s peak DRAM bandwidth) |
 | **Storage** | Internal Apple APFS NVMe SSD |
 | **OS / Metal** | macOS 27.3 (`26C62`) · Direct Metal 3 (`MTLMathModeSafe` + `Precise`) |
-| **Measured Version** | `mist v0.6.0` |
-| **Startup & Placement** | **`0.66 s`** load · `8.07 GiB` trunk · `36.88 GiB` MoE experts (**`11,847 / 14,336` = `82.6%` in RAM**) · `17.2 GiB` auto-headroom · **`1,048,576` max context** |
+| **Measured Version** | `mist v0.7.0` (`dac5c27821`) |
+| **Startup & Placement** | **`1.50 s`** load · `8.07 GiB` trunk · `36.88 GiB` MoE experts (**`11,847 / 14,336` = `82.6%` in RAM**) · `17.2 GiB` auto-headroom · **`1,048,576` max context** |
 
 ### Context-Length Scaling (`0 → 32K`, `mist bench --reps 3`)
 
-Of the 40 layers, 32 are $O(1)$-state Gated DeltaProduct linear mixers (`30.2 MiB` total at any context length) and only 8 use DeepSeek Sparse Attention (`topk = 2,048`) with strict-F32 Flash-MQA prefill, Split-K batched FlashDecoding, and a register-shared Lightning Indexer. Measured on `mist v0.6.0` with `mist bench --format markdown --reps 3` (`pp=1024`, `tg=64`, `temp=0.0`, `warmup=512`, `digest=3166074dbf09f184`):
+Of the 40 layers, 32 are $O(1)$-state Gated DeltaProduct linear mixers (`30.2 MiB` total at any context length) and only 8 use DeepSeek Sparse Attention (`topk = 2,048`) with strict-F32 Flash-MQA prefill, Split-K batched FlashDecoding, and a register-shared Lightning Indexer. Measured on `mist v0.7.0` with `mist bench --format markdown --reps 3` (`pp=1024`, `tg=64`, `temp=0.0`, `warmup=512`, `digest=3166074dbf09f184`):
 
 | Context | Instant Prefill | Instant Decode | ms/tok | MTP Acc | PF Hit | DC Hit | SSD (PF / DC) | State | Footprint |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `0` | **384.3 tok/s** | **38.1 tok/s** | 26.2 | 67.3% | 93.0% | 100.0% | 2.52 / 0.01 GiB | 80 MiB | 46.1 GiB |
-| `2K` | **396.7 tok/s** | **32.8 tok/s** | 30.5 | 56.4% | 89.1% | 100.0% | 3.82 / 0.01 GiB | 125 MiB | 45.7 GiB |
-| `4K` | **362.8 tok/s** | **33.6 tok/s** | 29.7 | 61.4% | 67.2% | 100.0% | 11.43 / 0.00 GiB | 215 MiB | 45.5 GiB |
-| `8K` | **305.1 tok/s** | **34.8 tok/s** | 28.7 | 67.3% | 59.4% | 100.0% | 13.88 / 0.00 GiB | 395 MiB | 44.5 GiB |
-| `16K` | **348.5 tok/s** | **29.7 tok/s** | 33.7 | 55.9% | 93.9% | 100.0% | 2.02 / 0.00 GiB | 755 MiB | 44.5 GiB |
-| `32K` | **388.2 tok/s** | **35.1 tok/s** | 28.5 | 66.7% | 95.0% | 100.0% | 1.59 / 0.01 GiB | 1.09 GiB | 44.6 GiB |
+| `0` | **371.6 tok/s** | **36.7 tok/s** | 27.2 | 68.6% | 93.0% | 100.0% | 2.51 / 0.33 GiB | 80 MiB | 45.6 GiB |
+| `2K` | **357.8 tok/s** | **33.8 tok/s** | 29.6 | 56.4% | 93.2% | 100.0% | 2.38 / 0.04 GiB | 125 MiB | 45.6 GiB |
+| `4K` | **387.2 tok/s** | **40.6 tok/s** | 24.6 | 67.9% | 92.8% | 100.0% | 2.51 / 0.00 GiB | 215 MiB | 45.6 GiB |
+| `8K` | **373.2 tok/s** | **41.1 tok/s** | 24.3 | 73.5% | 93.4% | 100.0% | 2.25 / 0.25 GiB | 395 MiB | 45.6 GiB |
+| `16K` | **383.9 tok/s** | **38.3 tok/s** | 26.1 | 64.2% | 93.6% | 100.0% | 2.11 / 0.00 GiB | 755 MiB | 45.6 GiB |
+| `32K` | **380.7 tok/s** | **35.0 tok/s** | 28.6 | 79.4% | 95.0% | 100.0% | 1.59 / 0.00 GiB | 1.09 GiB | 45.6 GiB |
 
-*Summary: Prefill min/med/max **305.1 / 373.5 / 396.7 tok/s** (up to **461.6 tok/s** during `16K → 32K` chunk fill, and **390.1 / 419.2 tok/s** on standalone cold / warm `pp=4096` probes) · Decode min/med/max **29.7 / 34.2 / 38.1 tok/s** · 100.0% decode expert RAM hit across every frontier.*
+*Summary: Prefill min/med/max **357.8 / 377.0 / 387.2 tok/s** (sustained **452.0 tok/s** during `16K → 32K` chunk fill) · Decode min/med/max **33.8 / 37.5 / 41.1 tok/s** (`+9.6%` median vs `v0.6.0`) · 100.0% decode expert RAM hit across every frontier.*
 
 ### Workload Breakdown & Feature Reference (`v0.2.0` M1 Max Baseline)
 
-Historical workload-specific reference numbers from the original `v0.2.0` M1 Max 64 GiB suite (recorded prior to `v0.6.0`'s Metal 3/4 kernel and `SAM` speedups) covering workloads outside `mist bench`: sampled `Bayes-SVIP L-Dist`, cold first-request latency, prose, Pixtral ViT vision, and `HiState v3` prefix-cache reuse:
+Historical workload-specific reference numbers from the original `v0.2.0` M1 Max 64 GiB suite (recorded prior to `v0.6.0`–`v0.7.0`'s Metal 3/4 kernel and `SAM` speedups) covering workloads outside `mist bench`: sampled `Bayes-SVIP L-Dist`, cold first-request latency, prose, Pixtral ViT vision, and `HiState v3` prefix-cache reuse:
 
 | Workload | Backend / Sampling | Prompt → Output | TTFT | Decode Speed | MTP-3 Accept | Expert RAM Hit |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
