@@ -55,7 +55,9 @@
     id<MTLComputePipelineState> pso_bf16_gemv;
     id<MTLComputePipelineState> pso_bf16_gemv_even;
     id<MTLComputePipelineState> pso_bf16_gemm;
-    id<MTLComputePipelineState> pso_bf16_gemm_b[5]; // [1..4] specialized FC_BATCH_B
+    id<MTLComputePipelineState> pso_bf16_gemm_b[5];    // [1..4] specialized FC_BATCH_B (2 rows/SG)
+    id<MTLComputePipelineState> pso_bf16_gemm_4r;      // dynamic FC_BATCH_B (4 rows/SG for T>=3, M>=1536)
+    id<MTLComputePipelineState> pso_bf16_gemm_4r_b[5]; // [3..4] specialized FC_BATCH_B (4 rows/SG)
     id<MTLComputePipelineState> pso_bf16_gemm_sg;
     id<MTLComputePipelineState> pso_bf16_gemm_sg64;
     id<MTLComputePipelineState> pso_bf16_gemm_nax;
@@ -307,7 +309,9 @@ static BOOL mist_compile_model_psos(MistMetalEngine *e, uint32_t gdp_heads,
     e->pso_dsa_mqa_batch_sg[1]      = make_pso_model_fc(dev, lib, @"dsa_mqa_batch_sg_cold_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_dsa_indexer              = make_pso_model_fc(dev, lib, @"dsa_indexer_score_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_dsa_indexer_batch        = make_pso_model_fc(dev, lib, @"dsa_indexer_score_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
-    e->pso_dsa_indexer_batch_sg     = make_pso_model_fc(dev, lib, @"dsa_indexer_score_batch_sg_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
+    e->pso_dsa_indexer_batch_sg     = make_pso_model_fc(dev, lib,
+        (dsa_idx_heads == 4u) ? @"dsa_indexer_score_batch_sg_h4_k" : @"dsa_indexer_score_batch_sg_k",
+        gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_gdp_recurrent_batch      = make_pso_model_fc(dev, lib, @"gdp_recurrent_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_gdp_recurrent_batch_split = make_pso_model_fc(dev, lib, @"gdp_recurrent_batch_split_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
     e->pso_gdp_prep_batch           = make_pso_model_fc(dev, lib, @"gdp_prep_batch_k", gdp_heads, dsa_q_heads, dsa_idx_heads, &ok);
@@ -644,8 +648,12 @@ int mist_metal_init_ex(int prefer_metal4) {
         e->pso_bf16_gemv           = make_pso_fc(dev, lib, @"bf16_gemv_k", NO, 0, NO, NO, &all_ok);
         e->pso_bf16_gemv_even      = make_pso_fc(dev, lib, @"bf16_gemv_k", YES, 0, NO, NO, &all_ok);
         e->pso_bf16_gemm           = make_pso_fc(dev, lib, @"bf16_gemm_batch_k", NO, 0, NO, NO, &all_ok);
+        e->pso_bf16_gemm_4r        = make_pso_fc(dev, lib, @"bf16_gemm_batch_4r_k", NO, 0, NO, NO, &all_ok);
         for (uint32_t b = 1; b <= 4; b++) {
             e->pso_bf16_gemm_b[b]  = make_pso_fc(dev, lib, @"bf16_gemm_batch_k", NO, b, NO, NO, &all_ok);
+            if (b >= 3) {
+                e->pso_bf16_gemm_4r_b[b] = make_pso_fc(dev, lib, @"bf16_gemm_batch_4r_k", NO, b, NO, NO, &all_ok);
+            }
         }
         e->pso_bf16_gemm_sg        = make_pso(dev, lib, @"bf16_gemm_sg_k", &all_ok);
         e->pso_bf16_gemm_sg64      = make_pso(dev, lib, @"bf16_gemm_sg64_k", &all_ok);
@@ -1275,6 +1283,16 @@ void mist_mtl_enc_bf16_gemm(void *W, void *X, void *out, uint32_t M, uint32_t K,
         mist_enc_bytes(&K, 4, 4);
         mist_enc_bytes(&T, 4, 5);
         mist_enc_dispatch(MTLSizeMake((M + 31) / 32, (T + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+    } else if (T >= 3 && M >= 1536 && g_eng->pso_bf16_gemm_4r) {
+        id<MTLComputePipelineState> pso = (T <= 4 && g_eng->pso_bf16_gemm_4r_b[T]) ? g_eng->pso_bf16_gemm_4r_b[T] : g_eng->pso_bf16_gemm_4r;
+        mist_enc_begin(pso);
+        mist_enc_buf(W,   0, 0);
+        mist_enc_buf(X,   0, 1);
+        mist_enc_buf(out, 0, 2);
+        mist_enc_bytes(&M, 4, 3);
+        mist_enc_bytes(&K, 4, 4);
+        mist_enc_bytes(&T, 4, 5);
+        mist_enc_dispatch(MTLSizeMake((M + 15) / 16, (T + 3) / 4, 1), MTLSizeMake(128, 1, 1));
     } else {
         id<MTLComputePipelineState> pso = (T >= 1 && T <= 4) ? g_eng->pso_bf16_gemm_b[T] : g_eng->pso_bf16_gemm;
         mist_enc_begin(pso);
@@ -2176,6 +2194,16 @@ void mist_mtl_enc_bf16_gemm_off(void *W, void *X, size_t x_off, void *out, size_
         mist_enc_bytes(&K, 4, 4);
         mist_enc_bytes(&T, 4, 5);
         mist_enc_dispatch(MTLSizeMake((M + 31) / 32, (T + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+    } else if (T >= 3 && M >= 1536 && g_eng->pso_bf16_gemm_4r) {
+        id<MTLComputePipelineState> pso = (T <= 4 && g_eng->pso_bf16_gemm_4r_b[T]) ? g_eng->pso_bf16_gemm_4r_b[T] : g_eng->pso_bf16_gemm_4r;
+        mist_enc_begin(pso);
+        mist_enc_buf(W,   0,       0);
+        mist_enc_buf(X,   x_off,   1);
+        mist_enc_buf(out, out_off, 2);
+        mist_enc_bytes(&M, 4, 3);
+        mist_enc_bytes(&K, 4, 4);
+        mist_enc_bytes(&T, 4, 5);
+        mist_enc_dispatch(MTLSizeMake((M + 15) / 16, (T + 3) / 4, 1), MTLSizeMake(128, 1, 1));
     } else {
         id<MTLComputePipelineState> pso = (T >= 1 && T <= 4) ? g_eng->pso_bf16_gemm_b[T] : g_eng->pso_bf16_gemm;
         mist_enc_begin(pso);
@@ -2193,6 +2221,16 @@ void mist_mtl_enc_bf16_gemm_decode_off(void *W, void *X, size_t x_off, void *out
                                        uint32_t M, uint32_t K, uint32_t T) {
     if (T == 1) {
         mist_mtl_enc_bf16_gemv(W, 0, X, x_off, out, out_off, M, K);
+    } else if (T >= 3 && M >= 1536 && g_eng->pso_bf16_gemm_4r) {
+        id<MTLComputePipelineState> pso = (T <= 4 && g_eng->pso_bf16_gemm_4r_b[T]) ? g_eng->pso_bf16_gemm_4r_b[T] : g_eng->pso_bf16_gemm_4r;
+        mist_enc_begin(pso);
+        mist_enc_buf(W,   0,       0);
+        mist_enc_buf(X,   x_off,   1);
+        mist_enc_buf(out, out_off, 2);
+        mist_enc_bytes(&M, 4, 3);
+        mist_enc_bytes(&K, 4, 4);
+        mist_enc_bytes(&T, 4, 5);
+        mist_enc_dispatch(MTLSizeMake((M + 15) / 16, (T + 3) / 4, 1), MTLSizeMake(128, 1, 1));
     } else {
         id<MTLComputePipelineState> pso = (T >= 1 && T <= 4) ? g_eng->pso_bf16_gemm_b[T] : g_eng->pso_bf16_gemm;
         mist_enc_begin(pso);
@@ -2384,7 +2422,7 @@ void mist_mtl_enc_gdp_recurrent_batch_nobarrier(
     mist_enc_bytes(&lower_bnd,    4, 10);
     mist_enc_dispatch(MTLSizeMake(g_eng->gdp_heads, T, 1), MTLSizeMake(128, 1, 1));
 
-    // Pass 2: Zero-barrier recurrence (8 TGs/head x 4 SGs/TG x 2 rows/SG = 64 v-rows)
+    // Pass 2: Zero-barrier recurrence (8 TGs/head x 2 rows/SG for H<32; 4 TGs/head x 4 rows/SG for H>=32)
     mist_enc_begin(g_eng->pso_gdp_recurrent_batch_nobarrier);
     mist_enc_buf(ssm,        0, 0);
     mist_enc_buf(q_conv,     0, 1);
@@ -2396,7 +2434,7 @@ void mist_mtl_enc_gdp_recurrent_batch_nobarrier(
     mist_enc_bytes(&T,            4, 7);
     mist_enc_bytes(&fused_stride, 4, 8);
     mist_enc_bytes(&gate_off,     4, 9);
-    mist_enc_dispatch(MTLSizeMake(8u, g_eng->gdp_heads, 1), MTLSizeMake(128, 1, 1));
+    mist_enc_dispatch(MTLSizeMake(g_eng->gdp_heads >= 32u ? 4u : 8u, g_eng->gdp_heads, 1), MTLSizeMake(128, 1, 1));
 }
 
 void mist_mtl_enc_copy_f32(void *src, size_t src_off, void *dst, size_t dst_off, uint32_t n) {

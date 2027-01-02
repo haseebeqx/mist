@@ -657,12 +657,20 @@ pub(super) fn execute_bench<E: ExpertStore>(
                 effective_cfg.seed.wrapping_add(rep as u64),
             );
             let mut emitted_tokens: Vec<u32> = Vec::with_capacity(effective_cfg.tg + 1);
+            // Seed SAM from prompt context when benchmarking a real user `--prompt-file`, while
+            // keeping the built-in template corpus unseeded (`&[]`) so repeating synthetic phrases
+            // do not artificially inflate SAM acceptance in cross-chip hardware comparisons.
+            let sam_prompt = if effective_cfg.prompt_file.is_some() {
+                &tokens[..probe_end]
+            } else {
+                &[]
+            };
             let outcome = run_decode_core(
                 model,
                 lora,
                 state,
                 &mut dc_sampler,
-                &[],
+                sam_prompt,
                 first_tok,
                 None,
                 effective_cfg.tg + 1,

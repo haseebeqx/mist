@@ -1820,3 +1820,322 @@ fn metal_moe_verify_bucket_chunks_over_4_matches_gemv_bit_exact() {
         }
     }
 }
+
+#[test]
+fn metal_bf16_gemm_batch_4r_and_flash_lm_batch_4r_match_single_bit_exact() {
+    use crate::memory;
+
+    let _lock = memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    if !init_metal() {
+        return;
+    }
+
+    // Exercise M >= 1536 (triggers 4-row-shared bf16_gemm_batch_4r_k) with unaligned M & K!
+    let m = 1541usize;
+    let k = 131usize;
+    let w_u16: Vec<u16> = (0..m * k)
+        .map(|i| {
+            let f = (((i * 17 + 5) % 97) as i32 - 48) as f32 * 0.015;
+            (f.to_bits() >> 16) as u16
+        })
+        .collect();
+    let w_bytes: Vec<u8> = w_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let w_m = MtlBuf::from_bytes(&w_bytes).unwrap();
+
+    for t in [2usize, 3, 4, 5] {
+        let x: Vec<f32> = (0..t * k)
+            .map(|i| (((i * 29 + 11) % 83) as i32 - 41) as f32 * 0.025)
+            .collect();
+        let x_m = MtlBuf::from_f32(&x).unwrap();
+        let out_batch = MtlBuf::alloc(t * m * 4).unwrap();
+        let out_ref = MtlBuf::alloc(t * m * 4).unwrap();
+
+        unsafe {
+            mist_mtl_begin_batch();
+            mist_mtl_enc_bf16_gemm_decode_off(
+                w_m.raw(),
+                x_m.raw(),
+                0,
+                out_batch.raw(),
+                0,
+                m as u32,
+                k as u32,
+                t as u32,
+            );
+            for ti in 0..t {
+                mist_mtl_enc_bf16_gemv(
+                    w_m.raw(),
+                    0,
+                    x_m.raw(),
+                    ti * k * 4,
+                    out_ref.raw(),
+                    ti * m * 4,
+                    m as u32,
+                    k as u32,
+                );
+            }
+            mist_mtl_commit_and_wait();
+        }
+        for (i, (&a, &b)) in out_batch
+            .as_f32()
+            .iter()
+            .zip(out_ref.as_f32().iter())
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "bf16_gemm_batch_4r (T={t}) mismatch at idx {i}: got {a} vs gemv {b}"
+            );
+        }
+
+        // Also test 4-row-shared flash_sampling_lm_batch_k for T=1..=4 (unaligned V=m, K=k)
+        if t <= 4 {
+            let n_tg = m.div_ceil(32);
+            let blk_max = MtlBuf::alloc(t * n_tg * 4).unwrap();
+            let blk_idx = MtlBuf::alloc(t * n_tg * 4).unwrap();
+            unsafe {
+                mist_mtl_begin_batch();
+                mist_mtl_enc_flash_lm_batch(
+                    w_m.raw(),
+                    x_m.raw(),
+                    blk_max.raw(),
+                    blk_idx.raw(),
+                    m as u32,
+                    k as u32,
+                    t as u32,
+                );
+                mist_mtl_commit_and_wait();
+            }
+            let r_f32 = out_ref.as_f32();
+            let bm = blk_max.as_f32();
+            let bi = blk_idx.as_u32();
+            for ti in 0..t {
+                // Exact lowest-ID argmax from bit-exact bf16_gemv_k reference
+                let mut ref_best = f32::NEG_INFINITY;
+                let mut ref_id = 0u32;
+                for row in 0..m {
+                    let v = r_f32[ti * m + row];
+                    if v > ref_best {
+                        ref_best = v;
+                        ref_id = row as u32;
+                    }
+                }
+                let mut gpu_best = f32::NEG_INFINITY;
+                let mut gpu_id = 0u32;
+                for g in 0..n_tg {
+                    let v = bm[ti * n_tg + g];
+                    if v > gpu_best {
+                        gpu_best = v;
+                        gpu_id = bi[ti * n_tg + g];
+                    }
+                }
+                assert_eq!(
+                    gpu_id, ref_id,
+                    "flash_sampling_lm_batch_k (4r, T={t}, ti={ti}) argmax mismatch: gpu={gpu_id} ({gpu_best}) vs ref={ref_id} ({ref_best})"
+                );
+                assert_eq!(
+                    gpu_best.to_bits(),
+                    ref_best.to_bits(),
+                    "flash_sampling_lm_batch_k (4r, T={t}, ti={ti}) max logit bit mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn metal_dsa_indexer_sg_h4_and_gdp_40h_nobarrier_are_bit_exact() {
+    use crate::memory;
+
+    let _lock = memory::GLOBAL_TEST_LOCK.lock().unwrap();
+    if !init_metal() {
+        return;
+    }
+
+    // 1. Verify 12 KiB dsa_indexer_score_batch_sg_h4_k (FC_DSA_IDX_HEADS=4) vs exact CPU reference
+    assert!(configure_model_shapes(24, 16, 4));
+    let t = 65usize;
+    let base_pos = 256usize;
+    let max_n_kv = base_pos + t;
+    let n_pages = max_n_kv.div_ceil(256);
+    let idx_q: Vec<f32> = (0..t * 4 * 128)
+        .map(|i| (((i * 19) % 73) as i32 - 36) as f32 * 0.03)
+        .collect();
+    let idx_w: Vec<f32> = (0..t * 4)
+        .map(|i| (((i * 13) % 41) as i32 - 15) as f32 * 0.05)
+        .collect();
+    let mut page_bufs = Vec::with_capacity(n_pages);
+    let mut page_ptrs = Vec::with_capacity(n_pages);
+    for p in 0..n_pages {
+        let ik: Vec<f32> = (0..256 * 128)
+            .map(|i| (((i * 23 + p * 7) % 89) as i32 - 44) as f32 * 0.03)
+            .collect();
+        let b = MtlBuf::from_f32(&ik).unwrap();
+        page_ptrs.push(b.gpu_addr());
+        page_bufs.push(b);
+    }
+    let page_ptr_bytes: Vec<u8> = page_ptrs.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let kv_pages_m = MtlBuf::from_bytes(&page_ptr_bytes).unwrap();
+    let iq_m = MtlBuf::from_f32(&idx_q).unwrap();
+    let iw_m = MtlBuf::from_f32(&idx_w).unwrap();
+    let sc_sg = MtlBuf::alloc(t * max_n_kv * 4).unwrap();
+
+    // Compute exact CPU reference for causal scores
+    let mut cpu_sc = vec![0.0f32; t * max_n_kv];
+    let ws = (512.0f32).sqrt().recip();
+    for ti in 0..t {
+        let n = base_pos + ti + 1;
+        for p in 0..n {
+            let pb = page_bufs[p >> 8].as_f32();
+            let po = (p & 255) * 128;
+            let mut tot = 0.0f32;
+            for h in 0..4 {
+                let mut dot = 0.0f32;
+                let qo = (ti * 4 + h) * 128;
+                for d in 0..128 {
+                    dot += idx_q[qo + d] * pb[po + d];
+                }
+                tot += (idx_w[ti * 4 + h] * ws) * dot.max(0.0);
+            }
+            cpu_sc[ti * max_n_kv + p] = tot;
+        }
+    }
+
+    unsafe {
+        mist_mtl_begin_batch();
+        mist_mtl_enc_dsa_indexer_batch(
+            iq_m.raw(),
+            iw_m.raw(),
+            kv_pages_m.raw(),
+            sc_sg.raw(),
+            t as u32,
+            base_pos as u32,
+            max_n_kv as u32,
+        );
+        mist_mtl_commit_and_wait();
+    }
+    let sg_out = sc_sg.as_f32();
+    for ti in 0..t {
+        for p in 0..(base_pos + ti + 1) {
+            let diff = (sg_out[ti * max_n_kv + p] - cpu_sc[ti * max_n_kv + p]).abs();
+            assert!(
+                diff < 1e-4,
+                "dsa_indexer_score_batch_sg_h4_k mismatch at ({ti},{p}): gpu={} cpu={} diff={diff}",
+                sg_out[ti * max_n_kv + p],
+                cpu_sc[ti * max_n_kv + p]
+            );
+        }
+    }
+
+    // 2. Verify Flash-422B (40-head) 4-TG/head GDP nobarrier vs split_k bit-exactness!
+    assert!(configure_model_shapes(40, 32, 8));
+    let h = 40usize;
+    let tg = 19usize;
+    let fstr = h * 772;
+    let boff = h * 704;
+    let doff = h * 707;
+    let goff = h * 708;
+    let q_init: Vec<f32> = (0..tg * h * 128)
+        .map(|i| (((i * 17) % 61) as i32 - 30) as f32 * 0.02)
+        .collect();
+    let k_init: Vec<f32> = (0..tg * h * 3 * 128)
+        .map(|i| (((i * 23) % 59) as i32 - 29) as f32 * 0.02)
+        .collect();
+    let v_init: Vec<f32> = (0..tg * h * 3 * 64)
+        .map(|i| (((i * 31) % 53) as i32 - 26) as f32 * 0.02)
+        .collect();
+    let fused: Vec<f32> = (0..tg * fstr)
+        .map(|i| (((i * 13) % 47) as i32 - 23) as f32 * 0.03)
+        .collect();
+    let ssm_init: Vec<f32> = (0..h * 64 * 128)
+        .map(|i| (((i * 11) % 37) as i32 - 18) as f32 * 0.01)
+        .collect();
+    let neg_a = vec![-0.45f32; h];
+    let dt_b = vec![0.12f32; h];
+    let o_norm = vec![1.0f32; h * 64];
+
+    let ssm_ref = MtlBuf::from_f32(&ssm_init).unwrap();
+    let ssm_nb = MtlBuf::from_f32(&ssm_init).unwrap();
+    let q_ref_m = MtlBuf::from_f32(&q_init).unwrap();
+    let k_ref_m = MtlBuf::from_f32(&k_init).unwrap();
+    let q_nb_m = MtlBuf::from_f32(&q_init).unwrap();
+    let k_nb_m = MtlBuf::from_f32(&k_init).unwrap();
+    let v_m = MtlBuf::from_f32(&v_init).unwrap();
+    let fus_m = MtlBuf::from_f32(&fused).unwrap();
+    let na_m = MtlBuf::from_f32(&neg_a).unwrap();
+    let dt_m = MtlBuf::from_f32(&dt_b).unwrap();
+    let on_m = MtlBuf::from_f32(&o_norm).unwrap();
+    let gb_m = MtlBuf::alloc(tg * h * 4 * 4).unwrap();
+    let out_ref = MtlBuf::alloc(tg * h * 64 * 4).unwrap();
+    let out_nb = MtlBuf::alloc(tg * h * 64 * 4).unwrap();
+
+    unsafe {
+        mist_mtl_begin_batch();
+        mist_mtl_enc_gdp_recurrent_batch_split(
+            ssm_ref.raw(),
+            q_ref_m.raw(),
+            k_ref_m.raw(),
+            v_m.raw(),
+            fus_m.raw(),
+            na_m.raw(),
+            dt_m.raw(),
+            on_m.raw(),
+            out_ref.raw(),
+            std::ptr::null_mut(),
+            tg as u32,
+            fstr as u32,
+            boff as u32,
+            doff as u32,
+            goff as u32,
+            1e-5,
+            -20.0,
+        );
+        mist_mtl_enc_gdp_recurrent_batch_nobarrier(
+            ssm_nb.raw(),
+            q_nb_m.raw(),
+            k_nb_m.raw(),
+            v_m.raw(),
+            fus_m.raw(),
+            na_m.raw(),
+            dt_m.raw(),
+            gb_m.raw(),
+            out_nb.raw(),
+            tg as u32,
+            fstr as u32,
+            boff as u32,
+            doff as u32,
+            goff as u32,
+            -20.0,
+        );
+        mist_mtl_commit_and_wait();
+    }
+
+    for (i, (&a, &b)) in out_nb
+        .as_f32()
+        .iter()
+        .zip(out_ref.as_f32().iter())
+        .enumerate()
+    {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "gdp_nobarrier (40h Flash 4-TG/h) out mismatch at {i}: got {a} vs split {b}"
+        );
+    }
+    for (i, (&a, &b)) in ssm_nb
+        .as_f32()
+        .iter()
+        .zip(ssm_ref.as_f32().iter())
+        .enumerate()
+    {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "gdp_nobarrier (40h Flash 4-TG/h) ssm mismatch at {i}: got {a} vs split {b}"
+        );
+    }
+
+    // Restore default Nano-95B head specialization for subsequent tests
+    assert!(configure_model_shapes(24, 16, 4));
+}

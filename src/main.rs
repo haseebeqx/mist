@@ -1205,23 +1205,9 @@ async fn run_concurrent_bench_cli(
         .await?;
     }
 
-    let mut ref_hashes: Vec<String> = Vec::new();
-    let mut ref_texts: Vec<String> = Vec::new();
-    let mut solo_decode_tps = Vec::new();
-    if check_parity {
-        eprintln!("[mist bench] capturing B=1 reference digests for {concurrency} prompts...");
-        for (i, p) in prompts.iter().enumerate() {
-            let (txt, st) =
-                run_one(handle.clone(), make_req(p.clone(), seed + i as u64, tg)).await?;
-            let bytes_u32: Vec<u32> = txt.as_bytes().iter().map(|&b| b as u32).collect();
-            ref_hashes.push(hash_token_ids_hex(&bytes_u32));
-            ref_texts.push(txt);
-            if st.decode_secs > 0.0 {
-                solo_decode_tps.push(st.completion_tokens as f64 / st.decode_secs);
-            }
-        }
-    }
-
+    // Run the B=concurrency burst FIRST (on a fresh cold prefix cache after the unrelated
+    // warmup prompt) so B=1 parity checks do not pre-populate HiState v3 / CoW prefix cache
+    // and contaminate concurrent TTFT, cache-hit, and E2E throughput measurements.
     eprintln!(
         "[mist bench] running B={concurrency} concurrent sessions (shared_prefix~{shared_prefix}, tg={tg}, temp={temp:.2})..."
     );
@@ -1242,23 +1228,26 @@ async fn run_concurrent_bench_cli(
     }
     let wall_secs = t_wall.elapsed().as_secs_f64();
 
+    let mut ref_hashes: Vec<String> = Vec::new();
+    let mut ref_texts: Vec<String> = Vec::new();
+    let mut solo_decode_tps = Vec::new();
+    if check_parity {
+        eprintln!("[mist bench] capturing B=1 reference digests for {concurrency} prompts...");
+        for (i, p) in prompts.iter().enumerate() {
+            let (txt, st) =
+                run_one(handle.clone(), make_req(p.clone(), seed + i as u64, tg)).await?;
+            let bytes_u32: Vec<u32> = txt.as_bytes().iter().map(|&b| b as u32).collect();
+            ref_hashes.push(hash_token_ids_hex(&bytes_u32));
+            ref_texts.push(txt);
+            if st.decode_secs > 0.0 {
+                solo_decode_tps.push(st.completion_tokens as f64 / st.decode_secs);
+            }
+        }
+    }
+
     let total_prompt_toks: usize = stats_all.iter().map(|s| s.prompt_tokens).sum();
     let total_cached_toks: usize = stats_all.iter().map(|s| s.cached_prompt_tokens).sum();
     let total_gen_toks: usize = stats_all.iter().map(|s| s.completion_tokens).sum();
-    let max_decode_secs = stats_all
-        .iter()
-        .map(|s| s.decode_secs)
-        .fold(0.0f64, f64::max)
-        .max(1e-9);
-    let agg_decode_tps = total_gen_toks as f64 / max_decode_secs;
-    let agg_e2e_tps = total_gen_toks as f64 / wall_secs.max(1e-9);
-    let per_sess_tps: Vec<f64> = stats_all
-        .iter()
-        .map(|s| s.completion_tokens as f64 / s.decode_secs.max(1e-9))
-        .collect();
-    let min_sess_tps = per_sess_tps.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_sess_tps = per_sess_tps.iter().copied().fold(0.0f64, f64::max);
-    let med_sess_tps = mist::bench::median(&per_sess_tps);
     let min_ttft = stats_all
         .iter()
         .map(|s| s.prefill_secs)
@@ -1267,6 +1256,23 @@ async fn run_concurrent_bench_cli(
         .iter()
         .map(|s| s.prefill_secs)
         .fold(0.0f64, f64::max);
+    let max_decode_secs = stats_all
+        .iter()
+        .map(|s| s.decode_secs)
+        .fold(0.0f64, f64::max)
+        .max(1e-9);
+    // True concurrent decode wall window (earliest decode start to final token completion),
+    // preventing staggered TTFTs from over-reporting aggregate decode throughput.
+    let decode_window_secs = (wall_secs - min_ttft).max(max_decode_secs).max(1e-9);
+    let agg_decode_tps = total_gen_toks as f64 / decode_window_secs;
+    let agg_e2e_tps = total_gen_toks as f64 / wall_secs.max(1e-9);
+    let per_sess_tps: Vec<f64> = stats_all
+        .iter()
+        .map(|s| s.completion_tokens as f64 / s.decode_secs.max(1e-9))
+        .collect();
+    let min_sess_tps = per_sess_tps.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_sess_tps = per_sess_tps.iter().copied().fold(0.0f64, f64::max);
+    let med_sess_tps = mist::bench::median(&per_sess_tps);
     let mtp_drafted: u64 = stats_all.iter().map(|s| s.mtp_drafted).sum();
     let mtp_accepted: u64 = stats_all.iter().map(|s| s.mtp_accepted).sum();
     let mtp_acc_pct = if mtp_drafted > 0 {
@@ -1314,7 +1320,9 @@ async fn run_concurrent_bench_cli(
         "\nConcurrent Benchmark Summary (B={concurrency}, tg={tg}, temp={temp:.2}, batch_mtp={batch_mtp_mode}, cow_kv={cow_mode})"
     );
     println!("  Prompt tokens    : {total_prompt_toks} total ({total_cached_toks} cached)");
-    println!("  Generated tokens : {total_gen_toks} total in {wall_secs:.2}s wall (max decode {max_decode_secs:.2}s)");
+    println!(
+        "  Generated tokens : {total_gen_toks} total in {wall_secs:.2}s wall (decode window {decode_window_secs:.2}s, max sess {max_decode_secs:.2}s)"
+    );
     println!("  Aggregate decode : {agg_decode_tps:.1} tok/s (e2e {agg_e2e_tps:.1} tok/s)");
     println!(
         "  Per-session dec  : min {min_sess_tps:.1} / med {med_sess_tps:.1} / max {max_sess_tps:.1} tok/s"

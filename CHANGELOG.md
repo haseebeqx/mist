@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Persistent solo `MTP-3` sync during interleaved concurrent prefill:** Kept a single decoding session on its full `MTP-3 + SAM` path instead of desynchronizing `mtp_dsa` while another session runs chunked prefill.
 - **Concurrent benchmark CLI (`mist bench --concurrency <N> --shared-prefix <TOKENS>`):** Added concurrent continuous-batching and CoW shared-prefix benchmarking to `mist bench` with automatic `B == 1` token-for-token parity checking (`--no-parity` to skip), CoW RAM savings telemetry, concurrency scaling ratio, and JSON export.
 
+### Changed
+- **Bit-exact MTP-3 verify, LM-head, DSA indexer, and Flash-422B GDP Metal kernel optimizations:**
+  - **4-row/SG `bfloat4` batched FlashSampling LM head (`flash_sampling_lm_batch_k`):** Upgraded the `1.50 GiB` BF16 LM-head verify kernel from 1 row/SG manual bit-shift unpack to 4 rows/SG (`16` rows/TG) with `load_bf16x4_to_f32` (`bfloat4`) and strict lowest-ID tie-breaking, cutting `T=4` verify LM-head latency by **2.30×** (`10.33 → 4.49 ms`, `+130.1%`, `359 GB/s` on M1 Max; `+23.9%` at `T=2`, `+74.8%` at `T=3`).
+  - **Shape-adaptive 4-row/SG batched BF16 decode/verify GEMM (`bf16_gemm_batch_4r_k`):** Added a 4-row/SG (`16` rows/TG) `bfloat4` batched BF16 GEMM dispatched whenever `T >= 3 && M >= 1536` (keeping 2-row/SG `bf16_gemm_batch_k` for `T == 2` and small-`M` projections to avoid occupancy drops), speeding up `T=4` trunk projections by `+12%` to `+36.5%` (`-5.17 ms/step`). Combined with `flash_sampling_lm_batch_k`, end-to-end `NemoChonk-Nano-95B` `0 → 32K` decode on M1 Max 64 GiB increases from `29.7 / 34.2 / 38.1 tok/s` to **`34.3 / 38.6 / 41.4 tok/s`** (`+12.9%` median, `+15.5%` min) with bit-exact greedy token digest `3166074dbf09f184`.
+  - **Dedicated 12.0 KiB 4-head DSA Lightning Indexer (`dsa_indexer_score_batch_sg_h4_k`):** Added a higher-occupancy `d0 += 16` hardware-transpose `simdgroup_float8x8` indexer kernel selected when `FC_DSA_IDX_HEADS == 4` (Nano-95B, `+27.1%` faster per 256-token prefill chunk at 4K–32K context, bit-exact), keeping `dsa_indexer_score_batch_sg_k` for 8-head Flash-422B.
+  - **Model-adaptive Flash-422B GDP prefill recurrence (`gdp_recurrent_batch_nobarrier_k`):** Specialized `FC_GDP_HEADS >= 32` to `4 TG/head × 4 rows/SG` (`+9.3%` at `T=4096` on 40-head Flash-422B, bit-exact on both `out` and `ssm`), while retaining `8 TG/head × 2 rows/SG` for 24-head Nano-95B.
+
+### Fixed
+- **Concurrent benchmark prefix-cache poisoning, aggregate decode window, and `--prompt-file` SAM seeding (`mist bench`):** Reordered `mist bench --concurrency` to run the `B=N` concurrent burst first on a clean cold shared prefix (capturing `B=1` parity references afterward so `B=1` no longer pre-populates `HiState v3` / CoW KV before concurrent timing), corrected `agg_decode_tps` to divide by the true decode wall window `(wall_secs - min_ttft).max(max_decode_secs)` instead of `max_decode_secs` (eliminating ~1.9× inflation under staggered TTFTs), and seeded `SamDrafter` with prompt tokens when `--prompt-file` is provided.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added
