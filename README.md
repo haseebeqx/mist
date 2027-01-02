@@ -36,6 +36,7 @@ Other entry points:
 
 - One-shot CLI: `mist run --stats --reasoning-effort low "Write a thread-safe LRU cache in Rust."`
 - Interactive REPL: `mist chat --stats`
+- Native LoRA fine-tuning: `mist train --dataset train.jsonl --output-dir ./adapters/my-lora` *(see [docs/lora.md](docs/lora.md))*
 - Benchmarks: `mist bench --format markdown --json-out mymac.json`
 
 > If you find `mist` useful and want to support the project, you can [buy me a coffee](https://buymeacoffee.com/haseeb).
@@ -340,11 +341,11 @@ curl -s http://127.0.0.1:8080/v1/completions \
   }'
 ```
 
-**Runtime LoRA / Multi-LoRA Adapters:**
+**Runtime LoRA / Multi-LoRA Adapters** *(see [docs/lora.md](docs/lora.md) for full training & serving guide)*:
 
 ```bash
-# Preload multiple adapters at startup (PEFT safetensors directory/file or GGUF LoRA, optional @SCALE)
-mist serve --lora sql=/path/to/sql-lora --lora coder=/path/to/coder.gguf@0.8
+# Preload adapters at startup (NAME= is optional and inferred from folder/file name; optional @SCALE)
+mist serve --lora ./adapters/sql --lora coder=/path/to/coder.gguf@0.8
 
 # Select an adapter per request via `model` (`"<adapter>"` or `"<base>:<adapter>"`) on any endpoint
 curl -s http://127.0.0.1:8080/v1/chat/completions \
@@ -547,6 +548,7 @@ Measured on `mist v0.2.0`: on a 64 GiB M1 Max, `mist` runs the full unmodified `
 - **`mist run <PROMPT>`:** `-i, --image <PATH>` (repeatable, file path or data URI; interleave with `<image>`), `--system <TEXT>`, `-n, --max-tokens <N>` (default `1024`), `--temp <F32>` (default `0.0`), `--reasoning-effort <low|high|max|none>` (default `low`), `--hide-thinking`, `--stats`.
 - **`mist chat`:** `--system <TEXT>`, `-n, --max-tokens <N>`, `--temp <F32>`, `--reasoning-effort <low|high|max|none>`, `--hide-thinking`, `--stats`.
 - **`mist bench`:** `--lora <SPEC>`, `--frontiers <LIST>` (default `0,2k,4k,8k,16k,32k`, supports `K`/`M` binary suffixes), `--1m` / `--full-context` (sweeps the full power-of-two ladder `0, 2K, 4K, ..., 512K, ~1M` up to `max_context`), `--pp <N>` (default `1024`), `--tg <N>` (default `64`), `--warmup <N>` (default `512`, `0` = cold), `--reps <N>` (default `1`), `--temp <F32>` (default `0.0`), `--seed <U64>` (default `42`), `--prompt-file <PATH>`, `--concurrency <N>` (default `1`; `>= 2` benchmarks concurrent continuous batching / `mtp_batch` / CoW shared prefix with automatic `B == 1` bit-exact parity checking), `--shared-prefix <TOKENS>` (default `0`; shared prefix length for `--concurrency >= 2`), `--no-parity` (skip `B == 1` parity reference run when `--concurrency >= 2`), `--format <table|markdown|json>` (default `table`), `--json-out <PATH>`, `--compare <BASELINE.json>`.
+- **`mist train`:** Native Unsloth-style Direct Metal 3/4 PEFT LoRA fine-tuning on official MXFP4 checkpoints (zero Python/PyTorch/MLX dependencies): `--model <MODEL_OR_PATH>`, `--headroom <SIZE>`, `--dataset <PATH>` (JSONL: `messages`, `prompt`+`completion`, `instruction`+`output`, or `text`), `--eval-dataset <PATH>`, `-o, --output-dir <DIR>`, `--resume-from <DIR>`, `--rank <N>` (default `16`), `--alpha <F32>` (default `2 * rank`), `--rslora`, `--target-modules <all-trunk|attn-only|moe-trunk|CSV>` (default `all-trunk`), `--train-lm-head`, `--seq-len <N>` (default `2048`, v1 `<= 2048`), `--pack <bool>` (default `true`, `doc_id`-isolated packing in GDP & DSA), `--train-on-inputs` (default: assistant-only loss masking), `--activation-dtype <f32|bf16>` (default `f32`), `--epochs <N>` (default `3`), `--max-steps <N>`, `--grad-accum <N>` (default `4`), `--lr <F32>` (default `2e-4`), `--min-lr <F32>`, `--warmup-ratio <F32>` (default `0.05`), `--weight-decay <F32>` (default `0.01`), `--max-grad-norm <F32>` (default `1.0`), `--save-steps <N>` (default `100`), `--eval-steps <N>` (default `50`), `--log-steps <N>`, `--seed <U64>`. Exports standard PEFT `adapter_model.safetensors` + `adapter_config.json` directly loadable with `mist serve --lora`.
 
 ### Environment Variables
 
@@ -600,6 +602,7 @@ Measured on `mist v0.2.0`: on a 64 GiB M1 Max, `mist` runs the full unmodified `
 | `src/memory/` | Central RAM accounting, reservations, pressure watchdog and fallible allocation helpers |
 | `src/kernels/` | Scalar/NEON math helpers, exact Top-K, and AMX BF16 GEMM (vision `patch_conv`) |
 | `src/lora/` | Runtime PEFT safetensors & GGUF LoRA loader, multi-LoRA Metal dispatch, and adapter registry |
+| `src/train/` | Native Direct Metal 3/4 LoRA trainer (`mist train`): checkpointed forward/backward, Cut Cross-Entropy, F32 AdamW, JSONL dataset/packing, and PEFT export/resume |
 | `src/mtp/` | Native MTP-3 expert cache and Direct Metal 3/4 draft/prefill path |
 | `src/server/` | Axum router, OpenAI Chat/Completions/Responses & Anthropic Messages handlers, LoRA endpoints, auth/CORS/Host middleware, and SSE streaming |
 | `src/vision/` | Pixtral preprocessing, image decoding, token grid and Direct Metal 3/4 ViT encoder |
@@ -607,8 +610,10 @@ Measured on `mist v0.2.0`: on a 64 GiB M1 Max, `mist` runs the full unmodified `
 | `src/metal/` | Rust wrapper for Metal buffers, FFI declarations and scratch-buffer pool |
 | `csrc/mist_apple.m` | macOS QoS, 16 KiB RAM/pressure probes, AMX GEMM wrappers and ImageIO decoding |
 | `csrc/mist_metal.m` | Objective-C Metal 3/4 engine: pipelines, command buffers, residency sets, NAX/MTL4 dispatch, and kernel encoders |
-| `csrc/mist_shaders.metal` | Metal Shading Language kernel source (embedded at build time) |
+| `csrc/mist_shaders.metal` | Metal Shading Language inference kernel source (embedded at build time) |
+| `csrc/mist_shaders_train.metal` | Lazily compiled Metal Shading Language LoRA training & backward kernels (strict IEEE-754 F32, zero atomics) |
 | `install.sh` | Zero-dependency `curl \| sh` installer for Apple Silicon macOS |
+| `docs/lora.md` | Complete native LoRA training (`mist train`) and runtime multi-LoRA serving guide |
 | `docs/assets/` | README hero banner (`mist-banner.png`) |
 
 ---

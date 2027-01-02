@@ -17,8 +17,9 @@
 #import <stdlib.h>
 #import <string.h>
 
-// Shader source generated into the build directory by `build.rs`.
+// Shader sources generated into the build directory by `build.rs`.
 #include "mist_shaders.inc"
+#include "mist_shaders_train.inc"
 
 // Compile-time SDK feature guards so `mist` builds cleanly across macOS 14 / 15 / 26+ SDKs.
 #ifndef MIST_HAS_RESIDENCY_SET_SDK
@@ -137,6 +138,39 @@
     id<MTLComputePipelineState> pso_lora_b_add;
     id<MTLComputePipelineState> pso_lora_a_proj_multi;
     id<MTLComputePipelineState> pso_lora_b_add_multi;
+
+    // Lazy-initialized native LoRA training library & PSOs
+    id<MTLLibrary> train_library;
+    id<MTLComputePipelineState> pso_train_bf16_gemm_nt;
+    id<MTLComputePipelineState> pso_train_lora_bwd_dy_b;
+    id<MTLComputePipelineState> pso_train_lora_bwd_dx_add;
+    id<MTLComputePipelineState> pso_train_lora_bwd_grad_mat;
+    id<MTLComputePipelineState> pso_train_mxfp4_grouped_nt64;
+    id<MTLComputePipelineState> pso_train_mxfp4_grouped_nt32;
+    id<MTLComputePipelineState> pso_train_clamped_sq_relu_bwd;
+    id<MTLComputePipelineState> pso_train_rms_norm_bwd;
+    id<MTLComputePipelineState> pso_train_wide_read_bwd;
+    id<MTLComputePipelineState> pso_train_wide_write_bwd;
+    id<MTLComputePipelineState> pso_train_moe_gather_accum_bwd;
+    id<MTLComputePipelineState> pso_train_moe_gather_bwd;
+    id<MTLComputePipelineState> pso_train_vec_add_inplace;
+    id<MTLComputePipelineState> pso_train_f32_to_bf16;
+    id<MTLComputePipelineState> pso_train_bf16_to_f32;
+    id<MTLComputePipelineState> pso_train_gdp_conv1d_fwd;
+    id<MTLComputePipelineState> pso_train_gdp_conv1d_bwd;
+    id<MTLComputePipelineState> pso_train_gdp_prep_fwd;
+    id<MTLComputePipelineState> pso_train_gdp_prep_bwd;
+    id<MTLComputePipelineState> pso_train_gdp_rec_fwd_ckpt;
+    id<MTLComputePipelineState> pso_train_gdp_gate_norm_fwd;
+    id<MTLComputePipelineState> pso_train_gdp_gate_norm_bwd;
+    id<MTLComputePipelineState> pso_train_gdp_chunk_replay;
+    id<MTLComputePipelineState> pso_train_gdp_chunk_bwd;
+    id<MTLComputePipelineState> pso_train_dsa_mqa_fwd_lse;
+    id<MTLComputePipelineState> pso_train_dsa_mqa_bwd_pre;
+    id<MTLComputePipelineState> pso_train_dsa_mqa_bwd_dq;
+    id<MTLComputePipelineState> pso_train_dsa_mqa_bwd_dkv;
+    id<MTLComputePipelineState> pso_train_ce_loss_grad;
+    id<MTLComputePipelineState> pso_train_adamw_step;
 
     id<MTLCommandBuffer> cur_cb;
     id<MTLComputeCommandEncoder> cur_enc;
@@ -2855,4 +2889,600 @@ void mist_mtl_enc_lora_add_multi(
     mist_enc_bytes(&y_stride, 4, 6);
     mist_enc_bytes(&y_col_off, 4, 7);
     mist_enc_dispatch(MTLSizeMake((M + 127) / 128, n, 1), MTLSizeMake(128, 1, 1));
+}
+
+// ============================================================================
+// Lazy-Initialized Native LoRA Training Kernel Backend
+// ============================================================================
+
+int mist_metal_init_train(void) {
+    if (!g_eng) {
+        if (mist_metal_init() != 0) return -1;
+    }
+    if (g_eng->train_library) return 0;
+    @autoreleasepool {
+        NSError *err = nil;
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+#if MIST_HAS_RESIDENCY_SET_SDK
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeSafe;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else {
+            opts.fastMathEnabled = NO;
+        }
+#else
+        opts.fastMathEnabled = NO;
+#endif
+        id<MTLLibrary> lib = [g_eng->device newLibraryWithSource:kMistTrainShaders options:opts error:&err];
+        if (!lib) {
+            fprintf(stderr, "[mist-train] shader compile error: %s\n", [[err localizedDescription] UTF8String]);
+            return -2;
+        }
+        BOOL all_ok = YES;
+        id<MTLDevice> dev = g_eng->device;
+        g_eng->pso_train_bf16_gemm_nt       = make_pso(dev, lib, @"train_bf16_gemm_nt_sg64_k", &all_ok);
+        g_eng->pso_train_lora_bwd_dy_b      = make_pso(dev, lib, @"train_lora_bwd_dy_b_k", &all_ok);
+        g_eng->pso_train_lora_bwd_dx_add    = make_pso(dev, lib, @"train_lora_bwd_dx_add_k", &all_ok);
+        g_eng->pso_train_lora_bwd_grad_mat  = make_pso(dev, lib, @"train_lora_bwd_grad_mat_k", &all_ok);
+        g_eng->pso_train_mxfp4_grouped_nt64 = make_pso(dev, lib, @"train_mxfp4_grouped_nt_sg64_k", &all_ok);
+        g_eng->pso_train_mxfp4_grouped_nt32 = make_pso(dev, lib, @"train_mxfp4_grouped_nt_sg32_k", &all_ok);
+        g_eng->pso_train_clamped_sq_relu_bwd= make_pso(dev, lib, @"train_clamped_sq_relu_bwd_k", &all_ok);
+        g_eng->pso_train_rms_norm_bwd       = make_pso(dev, lib, @"train_rms_norm_bwd_k", &all_ok);
+        g_eng->pso_train_wide_read_bwd      = make_pso(dev, lib, @"train_wide_read_rmsnorm_bwd_k", &all_ok);
+        g_eng->pso_train_wide_write_bwd     = make_pso(dev, lib, @"train_wide_write_bwd_k", &all_ok);
+        g_eng->pso_train_moe_gather_accum_bwd = make_pso(dev, lib, @"train_moe_gather_accum_bwd_k", &all_ok);
+        g_eng->pso_train_moe_gather_bwd     = make_pso(dev, lib, @"train_moe_gather_bwd_k", &all_ok);
+        g_eng->pso_train_vec_add_inplace    = make_pso(dev, lib, @"train_vec_add_inplace_k", &all_ok);
+        g_eng->pso_train_f32_to_bf16        = make_pso(dev, lib, @"train_f32_to_bf16_k", &all_ok);
+        g_eng->pso_train_bf16_to_f32        = make_pso(dev, lib, @"train_bf16_to_f32_k", &all_ok);
+        g_eng->pso_train_gdp_conv1d_fwd     = make_pso(dev, lib, @"train_gdp_conv1d_fwd_k", &all_ok);
+        g_eng->pso_train_gdp_conv1d_bwd     = make_pso(dev, lib, @"train_gdp_conv1d_bwd_k", &all_ok);
+        g_eng->pso_train_gdp_prep_fwd       = make_pso(dev, lib, @"train_gdp_prep_fwd_k", &all_ok);
+        g_eng->pso_train_gdp_prep_bwd       = make_pso(dev, lib, @"train_gdp_prep_bwd_k", &all_ok);
+        g_eng->pso_train_gdp_rec_fwd_ckpt   = make_pso(dev, lib, @"train_gdp_recurrent_fwd_ckpt_k", &all_ok);
+        g_eng->pso_train_gdp_gate_norm_fwd  = make_pso(dev, lib, @"train_gdp_gate_norm_fwd_k", &all_ok);
+        g_eng->pso_train_gdp_gate_norm_bwd  = make_pso(dev, lib, @"train_gdp_gate_norm_bwd_k", &all_ok);
+        g_eng->pso_train_gdp_chunk_replay   = make_pso(dev, lib, @"train_gdp_chunk_replay_fwd_k", &all_ok);
+        g_eng->pso_train_gdp_chunk_bwd      = make_pso(dev, lib, @"train_gdp_chunk_bwd_k", &all_ok);
+        g_eng->pso_train_dsa_mqa_fwd_lse    = make_pso(dev, lib, @"train_dsa_mqa_fwd_lse_k", &all_ok);
+        g_eng->pso_train_dsa_mqa_bwd_pre    = make_pso(dev, lib, @"train_dsa_mqa_bwd_pre_k", &all_ok);
+        g_eng->pso_train_dsa_mqa_bwd_dq     = make_pso(dev, lib, @"train_dsa_mqa_bwd_dq_k", &all_ok);
+        g_eng->pso_train_dsa_mqa_bwd_dkv    = make_pso(dev, lib, @"train_dsa_mqa_bwd_dkv_k", &all_ok);
+        g_eng->pso_train_ce_loss_grad       = make_pso(dev, lib, @"train_ce_loss_grad_k", &all_ok);
+        g_eng->pso_train_adamw_step         = make_pso(dev, lib, @"train_adamw_step_k", &all_ok);
+        if (!all_ok) return -3;
+        g_eng->train_library = lib;
+        return 0;
+    }
+}
+
+void mist_mtl_enc_train_bf16_gemm_nt_off(void *W, void *dY, size_t dy_off, void *dX, size_t dx_off,
+                                         uint32_t M, uint32_t K, uint32_t T) {
+    if (M == 0 || K == 0 || T == 0) return;
+    mist_enc_begin(g_eng->pso_train_bf16_gemm_nt);
+    mist_enc_buf(W,  0,      0);
+    mist_enc_buf(dY, dy_off, 1);
+    mist_enc_buf(dX, dx_off, 2);
+    mist_enc_bytes(&M, 4, 3);
+    mist_enc_bytes(&K, 4, 4);
+    mist_enc_bytes(&T, 4, 5);
+    mist_enc_dispatch(MTLSizeMake((K + 63u) / 64u, (T + 63u) / 64u, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_lora_bwd(
+    void *A, void *Bt, void *dA, void *dBt,
+    void *X, size_t x_off,
+    void *dY, size_t dy_off,
+    void *dX, size_t dx_off,
+    void *H_scratch, void *dH_scratch,
+    uint32_t M, uint32_t K, uint32_t R, uint32_t T,
+    uint32_t dy_stride, uint32_t dy_col_off,
+    float scale
+) {
+    if (R == 0 || T == 0 || M == 0 || K == 0) return;
+    float one = 1.0f;
+    // 1. Recompute H[T, R] = X[T, K] @ A[R, K]^T (unscaled)
+    mist_enc_begin(g_eng->pso_lora_a_proj);
+    mist_enc_buf(A, 0, 0);
+    mist_enc_buf(X, x_off, 1);
+    mist_enc_buf(H_scratch, 0, 2);
+    mist_enc_bytes(&R, 4, 3);
+    mist_enc_bytes(&K, 4, 4);
+    mist_enc_bytes(&T, 4, 5);
+    mist_enc_bytes(&K, 4, 6);
+    mist_enc_bytes(&one, 4, 7);
+    mist_enc_dispatch(MTLSizeMake((R + 3u) / 4u, T, 1), MTLSizeMake(128, 1, 1));
+
+    // 2. dBt[R, M] += scale * (H^T @ dY_slice)
+    mist_enc_begin(g_eng->pso_train_lora_bwd_grad_mat);
+    mist_enc_buf(H_scratch, 0, 0);
+    mist_enc_buf(dY, dy_off, 1);
+    mist_enc_buf(dBt, 0, 2);
+    mist_enc_bytes(&T, 4, 3);
+    mist_enc_bytes(&R, 4, 4);
+    mist_enc_bytes(&M, 4, 5);
+    mist_enc_bytes(&dy_stride, 4, 6);
+    mist_enc_bytes(&dy_col_off, 4, 7);
+    mist_enc_bytes(&scale, 4, 8);
+    mist_enc_dispatch(MTLSizeMake((M + 63u) / 64u, (R + 15u) / 16u, 1), MTLSizeMake(256, 1, 1));
+
+    // 3. dH[T, R] = scale * (dY_slice @ B)
+    mist_enc_begin(g_eng->pso_train_lora_bwd_dy_b);
+    mist_enc_buf(dY, dy_off, 0);
+    mist_enc_buf(Bt, 0, 1);
+    mist_enc_buf(dH_scratch, 0, 2);
+    mist_enc_bytes(&M, 4, 3);
+    mist_enc_bytes(&R, 4, 4);
+    mist_enc_bytes(&dy_stride, 4, 5);
+    mist_enc_bytes(&dy_col_off, 4, 6);
+    mist_enc_bytes(&scale, 4, 7);
+    mist_enc_dispatch(MTLSizeMake(R, T, 1), MTLSizeMake(256, 1, 1));
+
+    // 4. dA[R, K] += dH^T @ X
+    uint32_t zero_col = 0u;
+    mist_enc_begin(g_eng->pso_train_lora_bwd_grad_mat);
+    mist_enc_buf(dH_scratch, 0, 0);
+    mist_enc_buf(X, x_off, 1);
+    mist_enc_buf(dA, 0, 2);
+    mist_enc_bytes(&T, 4, 3);
+    mist_enc_bytes(&R, 4, 4);
+    mist_enc_bytes(&K, 4, 5);
+    mist_enc_bytes(&K, 4, 6);
+    mist_enc_bytes(&zero_col, 4, 7);
+    mist_enc_bytes(&one, 4, 8);
+    mist_enc_dispatch(MTLSizeMake((K + 63u) / 64u, (R + 15u) / 16u, 1), MTLSizeMake(256, 1, 1));
+
+    // 5. dX[T, K] += dH @ A
+    mist_enc_begin(g_eng->pso_train_lora_bwd_dx_add);
+    mist_enc_buf(dH_scratch, 0, 0);
+    mist_enc_buf(A, 0, 1);
+    mist_enc_buf(dX, dx_off, 2);
+    mist_enc_bytes(&K, 4, 3);
+    mist_enc_bytes(&R, 4, 4);
+    mist_enc_dispatch(MTLSizeMake((K + 255u) / 256u, T, 1), MTLSizeMake(256, 1, 1));
+}
+
+static void dispatch_grouped_nt_tier(id<MTLComputePipelineState> pso,
+                                     const MistMoePrefillTileHost *tiles, uint32_t n_tiles,
+                                     void *dY, void *dX, uint32_t M, uint32_t K) {
+    if (n_tiles == 0) return;
+    const uint32_t MAX_PER_CHUNK = 170u;
+    mist_enc_begin(pso);
+    mist_enc_buf(dY, 0, 1);
+    mist_enc_buf(dX, 0, 2);
+    mist_enc_bytes(&M, 4, 3);
+    mist_enc_bytes(&K, 4, 4);
+    for (uint32_t off = 0; off < n_tiles; off += MAX_PER_CHUNK) {
+        uint32_t chunk = (n_tiles - off > MAX_PER_CHUNK) ? MAX_PER_CHUNK : (n_tiles - off);
+        mist_enc_bytes(tiles + off, chunk * sizeof(MistMoePrefillTileHost), 0);
+        mist_enc_dispatch(MTLSizeMake((K + 63u) / 64u, chunk, 1), MTLSizeMake(256, 1, 1));
+    }
+}
+
+void mist_mtl_enc_train_mxfp4_grouped_nt(
+    void *const *w_bufs, const uint32_t *w_offs,
+    void *const *s_bufs, const uint32_t *s_offs,
+    const uint32_t *start_toks, const uint32_t *cnts,
+    uint32_t n_experts,
+    void *dY, void *dX,
+    uint32_t M, uint32_t K
+) {
+    if (n_experts == 0) return;
+    uint32_t n64 = 0, n32 = 0;
+    for (uint32_t i = 0; i < n_experts; i++) {
+        uint32_t rem = cnts[i];
+        while (rem > 0u) {
+            if (rem > 32u) { n64++; rem = (rem > 64u) ? (rem - 64u) : 0u; }
+            else           { n32++; rem = 0u; }
+        }
+    }
+    uint32_t total = n64 + n32;
+    if (total == 0u) return;
+
+    MistMoePrefillTileHost stack_tiles[512];
+    MistMoePrefillTileHost *buf = (total <= 512u)
+        ? stack_tiles
+        : (MistMoePrefillTileHost *)malloc((size_t)total * sizeof(MistMoePrefillTileHost));
+    if (!buf) return;
+    MistMoePrefillTileHost *t64 = buf;
+    MistMoePrefillTileHost *t32 = t64 + n64;
+    uint32_t i64 = 0, i32 = 0;
+
+#if MIST_HAS_RESIDENCY_SET_SDK
+    BOOL need_use = (!g_eng->use_metal4 && !g_eng->residency_set);
+#else
+    BOOL need_use = !g_eng->use_metal4;
+#endif
+    for (uint32_t i = 0; i < n_experts; i++) {
+        uint32_t rem = cnts[i];
+        if (rem == 0u) continue;
+        id<MTLBuffer> wb = (__bridge id<MTLBuffer>)w_bufs[i];
+        id<MTLBuffer> sb = (__bridge id<MTLBuffer>)s_bufs[i];
+        uint64_t wa = [wb gpuAddress] + (uint64_t)w_offs[i];
+        uint64_t sa = [sb gpuAddress] + (uint64_t)s_offs[i];
+        if (need_use) {
+            [g_eng->cur_enc useResource:wb usage:MTLResourceUsageRead];
+            if (sb != wb) [g_eng->cur_enc useResource:sb usage:MTLResourceUsageRead];
+        }
+        uint32_t cur = start_toks[i];
+        while (rem > 0u) {
+            if (rem > 32u) {
+                uint32_t tc = (rem > 64u) ? 64u : rem;
+                t64[i64++] = (MistMoePrefillTileHost){ wa, sa, cur, tc };
+                cur += tc;
+                rem -= tc;
+            } else {
+                t32[i32++] = (MistMoePrefillTileHost){ wa, sa, cur, rem };
+                rem = 0u;
+            }
+        }
+    }
+
+    dispatch_grouped_nt_tier(g_eng->pso_train_mxfp4_grouped_nt64, t64, i64, dY, dX, M, K);
+    dispatch_grouped_nt_tier(g_eng->pso_train_mxfp4_grouped_nt32, t32, i32, dY, dX, M, K);
+    if (buf != stack_tiles) free(buf);
+}
+
+void mist_mtl_enc_train_clamped_sq_relu_bwd(void *z, void *dy, void *dz, uint32_t n, float limit) {
+    if (n == 0) return;
+    mist_enc_begin(g_eng->pso_train_clamped_sq_relu_bwd);
+    mist_enc_buf(z, 0, 0);
+    mist_enc_buf(dy, 0, 1);
+    mist_enc_buf(dz, 0, 2);
+    mist_enc_bytes(&n, 4, 3);
+    mist_enc_bytes(&limit, 4, 4);
+    mist_enc_dispatch(MTLSizeMake((n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_rms_norm_bwd(void *x, void *w, void *dy, void *dx, float eps, uint32_t dim, uint32_t T) {
+    if (T == 0 || dim == 0) return;
+    mist_enc_begin(g_eng->pso_train_rms_norm_bwd);
+    mist_enc_buf(x, 0, 0);
+    mist_enc_buf(w, 0, 1);
+    mist_enc_buf(dy, 0, 2);
+    mist_enc_buf(dx, 0, 3);
+    mist_enc_bytes(&eps, 4, 4);
+    mist_enc_bytes(&dim, 4, 5);
+    mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_wide_read_bwd(void *streams, void *norm_w, void *d_cur, void *d_streams,
+                                      float r0, float r1, float r2, float eps, uint32_t dim, uint32_t T) {
+    if (T == 0 || dim == 0) return;
+    mist_enc_begin(g_eng->pso_train_wide_read_bwd);
+    mist_enc_buf(streams, 0, 0);
+    mist_enc_buf(norm_w, 0, 1);
+    mist_enc_buf(d_cur, 0, 2);
+    mist_enc_buf(d_streams, 0, 3);
+    mist_enc_bytes(&r0, 4, 4);
+    mist_enc_bytes(&r1, 4, 5);
+    mist_enc_bytes(&r2, 4, 6);
+    mist_enc_bytes(&eps, 4, 7);
+    mist_enc_bytes(&dim, 4, 8);
+    mist_enc_dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_wide_write_bwd(void *d_streams, void *d_update,
+                                       float ret0, float ret1, float ret2,
+                                       float w0, float w1, float w2, uint32_t dim, uint32_t T) {
+    if (T == 0 || dim == 0) return;
+    mist_enc_begin(g_eng->pso_train_wide_write_bwd);
+    mist_enc_buf(d_streams, 0, 0);
+    mist_enc_buf(d_update, 0, 1);
+    mist_enc_bytes(&ret0, 4, 2);
+    mist_enc_bytes(&ret1, 4, 3);
+    mist_enc_bytes(&ret2, 4, 4);
+    mist_enc_bytes(&w0, 4, 5);
+    mist_enc_bytes(&w1, 4, 6);
+    mist_enc_bytes(&w2, 4, 7);
+    mist_enc_bytes(&dim, 4, 8);
+    mist_enc_dispatch(MTLSizeMake((dim + 255u) / 256u, T, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_moe_gather_accum_bwd(void *d_lat_acc, void *slot_tok, void *slot_wt,
+                                             void *d_out_pack, uint32_t lat, uint32_t total_slots) {
+    if (total_slots == 0 || lat == 0) return;
+    mist_enc_begin(g_eng->pso_train_moe_gather_accum_bwd);
+    mist_enc_buf(d_lat_acc, 0, 0);
+    mist_enc_buf(slot_tok, 0, 1);
+    mist_enc_buf(slot_wt, 0, 2);
+    mist_enc_buf(d_out_pack, 0, 3);
+    mist_enc_bytes(&lat, 4, 4);
+    mist_enc_dispatch(MTLSizeMake((lat + 255u) / 256u, total_slots, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_moe_gather_bwd(void *d_x_pack, void *tok_slots, void *d_lat_in,
+                                       uint32_t lat, uint32_t topk, uint32_t T) {
+    if (T == 0 || lat == 0) return;
+    mist_enc_begin(g_eng->pso_train_moe_gather_bwd);
+    mist_enc_buf(d_x_pack, 0, 0);
+    mist_enc_buf(tok_slots, 0, 1);
+    mist_enc_buf(d_lat_in, 0, 2);
+    mist_enc_bytes(&lat, 4, 3);
+    mist_enc_bytes(&topk, 4, 4);
+    mist_enc_dispatch(MTLSizeMake((lat + 255u) / 256u, T, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_vec_add_inplace(void *dst, void *src, uint32_t n) {
+    if (n == 0) return;
+    mist_enc_begin(g_eng->pso_train_vec_add_inplace);
+    mist_enc_buf(dst, 0, 0);
+    mist_enc_buf(src, 0, 1);
+    mist_enc_bytes(&n, 4, 2);
+    mist_enc_dispatch(MTLSizeMake((n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_f32_to_bf16(void *src, void *dst, uint32_t n) {
+    if (n == 0) return;
+    mist_enc_begin(g_eng->pso_train_f32_to_bf16);
+    mist_enc_buf(src, 0, 0);
+    mist_enc_buf(dst, 0, 1);
+    mist_enc_bytes(&n, 4, 2);
+    mist_enc_dispatch(MTLSizeMake((n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_bf16_to_f32(void *src, void *dst, uint32_t n) {
+    if (n == 0) return;
+    mist_enc_begin(g_eng->pso_train_bf16_to_f32);
+    mist_enc_buf(src, 0, 0);
+    mist_enc_buf(dst, 0, 1);
+    mist_enc_bytes(&n, 4, 2);
+    mist_enc_dispatch(MTLSizeMake((n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_gdp_conv1d_fwd(void *fused, void *w_t, void *doc_id, void *out,
+                                       uint32_t ch, uint32_t T, uint32_t fused_stride, uint32_t src_off) {
+    mist_enc_begin(g_eng->pso_train_gdp_conv1d_fwd);
+    mist_enc_buf(fused, 0, 0);
+    mist_enc_buf(w_t, 0, 1);
+    mist_enc_buf(doc_id, 0, 2);
+    mist_enc_buf(out, 0, 3);
+    mist_enc_bytes(&ch, 4, 4);
+    mist_enc_bytes(&T, 4, 5);
+    mist_enc_bytes(&fused_stride, 4, 6);
+    mist_enc_bytes(&src_off, 4, 7);
+    mist_enc_dispatch(MTLSizeMake((ch + 255u) / 256u, T, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_gdp_conv1d_bwd(void *fused, void *w_t, void *doc_id, void *d_out, void *d_fused,
+                                       uint32_t ch, uint32_t T, uint32_t fused_stride, uint32_t src_off) {
+    mist_enc_begin(g_eng->pso_train_gdp_conv1d_bwd);
+    mist_enc_buf(fused, 0, 0);
+    mist_enc_buf(w_t, 0, 1);
+    mist_enc_buf(doc_id, 0, 2);
+    mist_enc_buf(d_out, 0, 3);
+    mist_enc_buf(d_fused, 0, 4);
+    mist_enc_bytes(&ch, 4, 5);
+    mist_enc_bytes(&T, 4, 6);
+    mist_enc_bytes(&fused_stride, 4, 7);
+    mist_enc_bytes(&src_off, 4, 8);
+    mist_enc_dispatch(MTLSizeMake((ch + 255u) / 256u, T, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_gdp_prep_fwd(void *q_conv, void *k_conv, void *fused_all,
+                                     void *neg_exp_a, void *dt_bias,
+                                     void *q_norm, void *k_norm, void *inv_norms, void *gb_out,
+                                     uint32_t H, uint32_t T, uint32_t fused_stride,
+                                     uint32_t beta_off, uint32_t decay_off, float lower_bnd) {
+    mist_enc_begin(g_eng->pso_train_gdp_prep_fwd);
+    mist_enc_buf(q_conv, 0, 0);
+    mist_enc_buf(k_conv, 0, 1);
+    mist_enc_buf(fused_all, 0, 2);
+    mist_enc_buf(neg_exp_a, 0, 3);
+    mist_enc_buf(dt_bias, 0, 4);
+    mist_enc_buf(q_norm, 0, 5);
+    mist_enc_buf(k_norm, 0, 6);
+    mist_enc_buf(inv_norms, 0, 7);
+    mist_enc_buf(gb_out, 0, 8);
+    mist_enc_bytes(&H, 4, 9);
+    mist_enc_bytes(&T, 4, 10);
+    mist_enc_bytes(&fused_stride, 4, 11);
+    mist_enc_bytes(&beta_off, 4, 12);
+    mist_enc_bytes(&decay_off, 4, 13);
+    mist_enc_bytes(&lower_bnd, 4, 14);
+    mist_enc_dispatch(MTLSizeMake(H, T, 1), MTLSizeMake(128, 1, 1));
+}
+
+void mist_mtl_enc_train_gdp_prep_bwd(void *q_norm, void *k_norm, void *inv_norms, void *gb_in,
+                                     void *fused_all, void *neg_exp_a, void *dt_bias,
+                                     void *d_q_norm, void *d_k_norm, void *d_gb,
+                                     void *d_q_conv, void *d_k_conv, void *d_fused,
+                                     uint32_t H, uint32_t T, uint32_t fused_stride,
+                                     uint32_t beta_off, uint32_t decay_off, float lower_bnd) {
+    mist_enc_begin(g_eng->pso_train_gdp_prep_bwd);
+    mist_enc_buf(q_norm, 0, 0);
+    mist_enc_buf(k_norm, 0, 1);
+    mist_enc_buf(inv_norms, 0, 2);
+    mist_enc_buf(gb_in, 0, 3);
+    mist_enc_buf(fused_all, 0, 4);
+    mist_enc_buf(neg_exp_a, 0, 5);
+    mist_enc_buf(dt_bias, 0, 6);
+    mist_enc_buf(d_q_norm, 0, 7);
+    mist_enc_buf(d_k_norm, 0, 8);
+    mist_enc_buf(d_gb, 0, 9);
+    mist_enc_buf(d_q_conv, 0, 10);
+    mist_enc_buf(d_k_conv, 0, 11);
+    mist_enc_buf(d_fused, 0, 12);
+    mist_enc_bytes(&H, 4, 13);
+    mist_enc_bytes(&T, 4, 14);
+    mist_enc_bytes(&fused_stride, 4, 15);
+    mist_enc_bytes(&beta_off, 4, 16);
+    mist_enc_bytes(&decay_off, 4, 17);
+    mist_enc_bytes(&lower_bnd, 4, 18);
+    mist_enc_dispatch(MTLSizeMake(H, T, 1), MTLSizeMake(128, 1, 1));
+}
+
+void mist_mtl_enc_train_gdp_rec_fwd_ckpt(void *q_norm, void *k_norm, void *v_conv, void *gb_in,
+                                         void *doc_id, void *o_raw, void *s_ckpt,
+                                         uint32_t H, uint32_t T, uint32_t chunk_sz, uint32_t save_ck) {
+    mist_enc_begin(g_eng->pso_train_gdp_rec_fwd_ckpt);
+    mist_enc_buf(q_norm, 0, 0);
+    mist_enc_buf(k_norm, 0, 1);
+    mist_enc_buf(v_conv, 0, 2);
+    mist_enc_buf(gb_in, 0, 3);
+    mist_enc_buf(doc_id, 0, 4);
+    mist_enc_buf(o_raw, 0, 5);
+    mist_enc_buf(s_ckpt ? s_ckpt : o_raw, 0, 6);
+    mist_enc_bytes(&H, 4, 7);
+    mist_enc_bytes(&T, 4, 8);
+    mist_enc_bytes(&chunk_sz, 4, 9);
+    mist_enc_bytes(&save_ck, 4, 10);
+    mist_enc_dispatch(MTLSizeMake(8, H, 1), MTLSizeMake(128, 1, 1));
+}
+
+void mist_mtl_enc_train_gdp_gate_norm_fwd(void *o_raw, void *fused_all, void *o_norm, void *out_all,
+                                          uint32_t H, uint32_t T, uint32_t fused_stride,
+                                          uint32_t gate_off, float eps) {
+    mist_enc_begin(g_eng->pso_train_gdp_gate_norm_fwd);
+    mist_enc_buf(o_raw, 0, 0);
+    mist_enc_buf(fused_all, 0, 1);
+    mist_enc_buf(o_norm, 0, 2);
+    mist_enc_buf(out_all, 0, 3);
+    mist_enc_bytes(&H, 4, 4);
+    mist_enc_bytes(&fused_stride, 4, 5);
+    mist_enc_bytes(&gate_off, 4, 6);
+    mist_enc_bytes(&eps, 4, 7);
+    mist_enc_dispatch(MTLSizeMake(H, T, 1), MTLSizeMake(64, 1, 1));
+}
+
+void mist_mtl_enc_train_gdp_gate_norm_bwd(void *o_raw, void *fused_all, void *o_norm, void *d_out,
+                                          void *d_o_raw, void *d_fused,
+                                          uint32_t H, uint32_t T, uint32_t fused_stride,
+                                          uint32_t gate_off, float eps) {
+    mist_enc_begin(g_eng->pso_train_gdp_gate_norm_bwd);
+    mist_enc_buf(o_raw, 0, 0);
+    mist_enc_buf(fused_all, 0, 1);
+    mist_enc_buf(o_norm, 0, 2);
+    mist_enc_buf(d_out, 0, 3);
+    mist_enc_buf(d_o_raw, 0, 4);
+    mist_enc_buf(d_fused, 0, 5);
+    mist_enc_bytes(&H, 4, 6);
+    mist_enc_bytes(&fused_stride, 4, 7);
+    mist_enc_bytes(&gate_off, 4, 8);
+    mist_enc_bytes(&eps, 4, 9);
+    mist_enc_dispatch(MTLSizeMake(H, T, 1), MTLSizeMake(64, 1, 1));
+}
+
+void mist_mtl_enc_train_gdp_chunk_replay(void *s_ckpt, void *k_norm, void *v_conv, void *gb_in,
+                                         void *doc_id, void *s_chunk,
+                                         uint32_t H, uint32_t chunk_idx, uint32_t t_start, uint32_t t_end) {
+    mist_enc_begin(g_eng->pso_train_gdp_chunk_replay);
+    mist_enc_buf(s_ckpt, 0, 0);
+    mist_enc_buf(k_norm, 0, 1);
+    mist_enc_buf(v_conv, 0, 2);
+    mist_enc_buf(gb_in, 0, 3);
+    mist_enc_buf(doc_id, 0, 4);
+    mist_enc_buf(s_chunk, 0, 5);
+    mist_enc_bytes(&H, 4, 6);
+    mist_enc_bytes(&chunk_idx, 4, 7);
+    mist_enc_bytes(&t_start, 4, 8);
+    mist_enc_bytes(&t_end, 4, 9);
+    mist_enc_dispatch(MTLSizeMake(8, H, 1), MTLSizeMake(128, 1, 1));
+}
+
+void mist_mtl_enc_train_gdp_chunk_bwd(void *dS_carry, void *s_chunk, void *q_norm, void *k_norm,
+                                      void *v_conv, void *gb_in, void *doc_id, void *d_o_raw,
+                                      void *d_q_norm, void *d_k_norm, void *d_v_conv, void *d_gb,
+                                      uint32_t H, uint32_t t_start, uint32_t t_end) {
+    mist_enc_begin(g_eng->pso_train_gdp_chunk_bwd);
+    mist_enc_buf(dS_carry, 0, 0);
+    mist_enc_buf(s_chunk, 0, 1);
+    mist_enc_buf(q_norm, 0, 2);
+    mist_enc_buf(k_norm, 0, 3);
+    mist_enc_buf(v_conv, 0, 4);
+    mist_enc_buf(gb_in, 0, 5);
+    mist_enc_buf(doc_id, 0, 6);
+    mist_enc_buf(d_o_raw, 0, 7);
+    mist_enc_buf(d_q_norm, 0, 8);
+    mist_enc_buf(d_k_norm, 0, 9);
+    mist_enc_buf(d_v_conv, 0, 10);
+    mist_enc_buf(d_gb, 0, 11);
+    mist_enc_bytes(&H, 4, 12);
+    mist_enc_bytes(&t_start, 4, 13);
+    mist_enc_bytes(&t_end, 4, 14);
+    mist_enc_dispatch(MTLSizeMake(H, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_dsa_mqa_fwd_lse(void *Q, void *K, void *V, void *doc_id, void *O, void *LSE,
+                                        uint32_t T, uint32_t nh) {
+    mist_enc_begin(g_eng->pso_train_dsa_mqa_fwd_lse);
+    mist_enc_buf(Q, 0, 0);
+    mist_enc_buf(K, 0, 1);
+    mist_enc_buf(V, 0, 2);
+    mist_enc_buf(doc_id, 0, 3);
+    mist_enc_buf(O, 0, 4);
+    mist_enc_buf(LSE, 0, 5);
+    mist_enc_bytes(&nh, 4, 6);
+    mist_enc_dispatch(MTLSizeMake(T, (nh + 15u) / 16u, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_dsa_mqa_bwd(void *Q, void *K, void *V, void *O, void *dO, void *LSE,
+                                    void *D_scratch, void *doc_id, void *dQ, void *dK, void *dV,
+                                    uint32_t T, uint32_t nh) {
+    mist_enc_begin(g_eng->pso_train_dsa_mqa_bwd_pre);
+    mist_enc_buf(O, 0, 0);
+    mist_enc_buf(dO, 0, 1);
+    mist_enc_buf(D_scratch, 0, 2);
+    mist_enc_bytes(&nh, 4, 3);
+    mist_enc_dispatch(MTLSizeMake(nh, T, 1), MTLSizeMake(32, 1, 1));
+
+    mist_enc_begin(g_eng->pso_train_dsa_mqa_bwd_dq);
+    mist_enc_buf(Q, 0, 0);
+    mist_enc_buf(K, 0, 1);
+    mist_enc_buf(V, 0, 2);
+    mist_enc_buf(dO, 0, 3);
+    mist_enc_buf(LSE, 0, 4);
+    mist_enc_buf(D_scratch, 0, 5);
+    mist_enc_buf(doc_id, 0, 6);
+    mist_enc_buf(dQ, 0, 7);
+    mist_enc_bytes(&nh, 4, 8);
+    mist_enc_dispatch(MTLSizeMake(T, (nh + 15u) / 16u, 1), MTLSizeMake(256, 1, 1));
+
+    mist_enc_begin(g_eng->pso_train_dsa_mqa_bwd_dkv);
+    mist_enc_buf(Q, 0, 0);
+    mist_enc_buf(K, 0, 1);
+    mist_enc_buf(V, 0, 2);
+    mist_enc_buf(dO, 0, 3);
+    mist_enc_buf(LSE, 0, 4);
+    mist_enc_buf(D_scratch, 0, 5);
+    mist_enc_buf(doc_id, 0, 6);
+    mist_enc_buf(dK, 0, 7);
+    mist_enc_buf(dV, 0, 8);
+    mist_enc_bytes(&T, 4, 9);
+    mist_enc_bytes(&nh, 4, 10);
+    mist_enc_dispatch(MTLSizeMake((T + 15u) / 16u, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_ce_loss_grad(void *logits, void *targets, size_t targets_off,
+                                     void *losses, size_t losses_off,
+                                     uint32_t B_tok, uint32_t V, float inv_n_valid) {
+    if (B_tok == 0 || V == 0) return;
+    mist_enc_begin(g_eng->pso_train_ce_loss_grad);
+    mist_enc_buf(logits, 0, 0);
+    mist_enc_buf(targets, targets_off, 1);
+    mist_enc_buf(losses, losses_off, 2);
+    mist_enc_bytes(&V, 4, 3);
+    mist_enc_bytes(&inv_n_valid, 4, 4);
+    mist_enc_dispatch(MTLSizeMake(B_tok, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+void mist_mtl_enc_train_adamw_step(void *param, void *grad, void *m_buf, void *v_buf,
+                                   uint32_t n, float lr, float beta1, float beta2, float eps,
+                                   float wd, float bc1_inv, float bc2_inv, float grad_scale) {
+    if (n == 0) return;
+    mist_enc_begin(g_eng->pso_train_adamw_step);
+    mist_enc_buf(param, 0, 0);
+    mist_enc_buf(grad, 0, 1);
+    mist_enc_buf(m_buf, 0, 2);
+    mist_enc_buf(v_buf, 0, 3);
+    mist_enc_bytes(&n, 4, 4);
+    mist_enc_bytes(&lr, 4, 5);
+    mist_enc_bytes(&beta1, 4, 6);
+    mist_enc_bytes(&beta2, 4, 7);
+    mist_enc_bytes(&eps, 4, 8);
+    mist_enc_bytes(&wd, 4, 9);
+    mist_enc_bytes(&bc1_inv, 4, 10);
+    mist_enc_bytes(&bc2_inv, 4, 11);
+    mist_enc_bytes(&grad_scale, 4, 12);
+    mist_enc_dispatch(MTLSizeMake((n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
 }

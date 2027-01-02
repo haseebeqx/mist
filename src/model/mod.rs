@@ -31,10 +31,10 @@ use crate::state::ModelState;
 use crate::weights::{Bf16Matrix, EmbeddingTable, ExpertBlobFile, ExpertStore, WeightSource};
 
 /// Pre-transformed wide-residual branch weights (`num_streams` = 3).
-struct WideConnection {
-    read: Vec<f32>,
-    write: Vec<f32>,
-    retain: Vec<f32>,
+pub(crate) struct WideConnection {
+    pub(crate) read: Vec<f32>,
+    pub(crate) write: Vec<f32>,
+    pub(crate) retain: Vec<f32>,
 }
 
 impl WideConnection {
@@ -49,59 +49,59 @@ impl WideConnection {
     }
 }
 
-struct GdpWeights<'a> {
+pub(crate) struct GdpWeights<'a> {
     /// Fused 6-way input projection `[wq; wk; wv; w_beta; w_decay; wo_gate]`.
-    w_fused: Bf16Matrix<'a>,
-    wo: Bf16Matrix<'a>,
+    pub(crate) w_fused: Bf16Matrix<'a>,
+    pub(crate) wo: Bf16Matrix<'a>,
     // Zero-copy Metal F32 buffers (transposed `[4, ch]` conv1d weights for coalesced loads).
-    m_q_conv_t: Option<MtlBuf>,
-    m_k_conv_t: Option<MtlBuf>,
-    m_v_conv_t: Option<MtlBuf>,
-    m_neg_exp_a: Option<MtlBuf>,
-    m_dt_bias: Option<MtlBuf>,
-    m_o_norm: Option<MtlBuf>,
+    pub(crate) m_q_conv_t: Option<MtlBuf>,
+    pub(crate) m_k_conv_t: Option<MtlBuf>,
+    pub(crate) m_v_conv_t: Option<MtlBuf>,
+    pub(crate) m_neg_exp_a: Option<MtlBuf>,
+    pub(crate) m_dt_bias: Option<MtlBuf>,
+    pub(crate) m_o_norm: Option<MtlBuf>,
 }
 
-struct DsaWeights<'a> {
-    wq: Bf16Matrix<'a>,
-    wk: Bf16Matrix<'a>,
-    wv: Bf16Matrix<'a>,
-    wo: Bf16Matrix<'a>,
-    idx_wq_b: Bf16Matrix<'a>,
-    idx_wk: Bf16Matrix<'a>,
-    idx_weights_proj: Bf16Matrix<'a>,
-    m_idx_q_norm_w: Option<MtlBuf>,
-    m_idx_q_norm_b: Option<MtlBuf>,
-    m_idx_k_norm_w: Option<MtlBuf>,
-    m_idx_k_norm_b: Option<MtlBuf>,
+pub(crate) struct DsaWeights<'a> {
+    pub(crate) wq: Bf16Matrix<'a>,
+    pub(crate) wk: Bf16Matrix<'a>,
+    pub(crate) wv: Bf16Matrix<'a>,
+    pub(crate) wo: Bf16Matrix<'a>,
+    pub(crate) idx_wq_b: Bf16Matrix<'a>,
+    pub(crate) idx_wk: Bf16Matrix<'a>,
+    pub(crate) idx_weights_proj: Bf16Matrix<'a>,
+    pub(crate) m_idx_q_norm_w: Option<MtlBuf>,
+    pub(crate) m_idx_q_norm_b: Option<MtlBuf>,
+    pub(crate) m_idx_k_norm_w: Option<MtlBuf>,
+    pub(crate) m_idx_k_norm_b: Option<MtlBuf>,
 }
 
-enum MixerWeights<'a> {
+pub(crate) enum MixerWeights<'a> {
     Gdp { gdp_idx: usize, w: GdpWeights<'a> },
     Dsa { dsa_idx: usize, w: DsaWeights<'a> },
 }
 
-struct DenseFfnWeights<'a> {
-    w1: Bf16Matrix<'a>,
-    w2: Bf16Matrix<'a>,
+pub(crate) struct DenseFfnWeights<'a> {
+    pub(crate) w1: Bf16Matrix<'a>,
+    pub(crate) w2: Bf16Matrix<'a>,
 }
 
-struct MoeWeights<'a> {
-    moe_idx: usize,
-    shortcut_read: Vec<f32>,
-    m_shortcut_pre_norm: Option<MtlBuf>,
-    gate: Bf16Matrix<'a>,
-    router_biases: Vec<f32>,
-    m_router_biases: Option<MtlBuf>,
-    down_proj: Bf16Matrix<'a>,
-    m_routed_norm: Option<MtlBuf>,
-    up_proj: Bf16Matrix<'a>,
-    shared_w1: Bf16Matrix<'a>,
-    shared_w2: Bf16Matrix<'a>,
+pub(crate) struct MoeWeights<'a> {
+    pub(crate) moe_idx: usize,
+    pub(crate) shortcut_read: Vec<f32>,
+    pub(crate) m_shortcut_pre_norm: Option<MtlBuf>,
+    pub(crate) gate: Bf16Matrix<'a>,
+    pub(crate) router_biases: Vec<f32>,
+    pub(crate) m_router_biases: Option<MtlBuf>,
+    pub(crate) down_proj: Bf16Matrix<'a>,
+    pub(crate) m_routed_norm: Option<MtlBuf>,
+    pub(crate) up_proj: Bf16Matrix<'a>,
+    pub(crate) shared_w1: Bf16Matrix<'a>,
+    pub(crate) shared_w2: Bf16Matrix<'a>,
 }
 
 #[allow(clippy::large_enum_variant)]
-enum FfnWeights<'a> {
+pub(crate) enum FfnWeights<'a> {
     None,
     Dense {
         conn: WideConnection,
@@ -115,11 +115,11 @@ enum FfnWeights<'a> {
     },
 }
 
-struct BlockWeights<'a> {
-    attn_conn: WideConnection,
-    m_attn_norm: Option<MtlBuf>,
-    mixer: MixerWeights<'a>,
-    ffn: FfnWeights<'a>,
+pub(crate) struct BlockWeights<'a> {
+    pub(crate) attn_conn: WideConnection,
+    pub(crate) m_attn_norm: Option<MtlBuf>,
+    pub(crate) mixer: MixerWeights<'a>,
+    pub(crate) ffn: FfnWeights<'a>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -199,15 +199,15 @@ pub struct NemoChonkModel<'a, E: ExpertStore> {
     pub n_dsa: usize,
     #[allow(dead_code)]
     pub n_moe: usize,
-    mtp_pre_norm: bool,
-    prof_verify: bool,
-    prof_prefill: bool,
+    pub(crate) mtp_pre_norm: bool,
+    pub(crate) prof_verify: bool,
+    pub(crate) prof_prefill: bool,
 
     pub tok_embeddings: EmbeddingTable<'a>,
-    blocks: Vec<BlockWeights<'a>>,
-    readout_read: Vec<f32>,
-    output_norm: Vec<f32>,
-    m_output_norm: Option<MtlBuf>,
+    pub(crate) blocks: Vec<BlockWeights<'a>>,
+    pub(crate) readout_read: Vec<f32>,
+    pub(crate) output_norm: Vec<f32>,
+    pub(crate) m_output_norm: Option<MtlBuf>,
     pub output: Bf16Matrix<'a>,
     pub mtp: Option<MtpHead<'a>>,
     pub expert_store: E,
@@ -417,7 +417,7 @@ impl<'a, E: ExpertStore> NemoChonkModel<'a, E> {
 
     /// Select top-k experts & normalized weights from router logits (shared by CPU & Metal).
     #[inline]
-    pub(super) fn select_moe_topk(
+    pub(crate) fn select_moe_topk(
         &self,
         router_logits: &[f32],
         biases: &[f32],

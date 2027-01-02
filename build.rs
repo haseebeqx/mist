@@ -11,17 +11,28 @@ fn main() {
             "csrc/mist_apple.m",
             "csrc/mist_metal.m",
             "csrc/mist_shaders.metal",
+            "csrc/mist_shaders_train.metal",
         ] {
             println!("cargo:rerun-if-changed={file}");
         }
 
-        // Embed the MSL shader source into an Objective-C raw string include.
+        // Embed the MSL shader sources into Objective-C raw string includes.
         let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
         let shaders = fs::read_to_string("csrc/mist_shaders.metal")
             .expect("failed to read csrc/mist_shaders.metal");
         let generated = format!("static NSString *kMistShaders = @R\"MSL(\n{shaders}\n)MSL\";\n");
         fs::write(Path::new(&out_dir).join("mist_shaders.inc"), generated)
             .expect("failed to write generated shader include");
+
+        let train_shaders = fs::read_to_string("csrc/mist_shaders_train.metal")
+            .expect("failed to read csrc/mist_shaders_train.metal");
+        let generated_train =
+            format!("static NSString *kMistTrainShaders = @R\"MSL(\n{train_shaders}\n)MSL\";\n");
+        fs::write(
+            Path::new(&out_dir).join("mist_shaders_train.inc"),
+            generated_train,
+        )
+        .expect("failed to write generated training shader include");
 
         let deployment_target =
             env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "13.0".to_string());

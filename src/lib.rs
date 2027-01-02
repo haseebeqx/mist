@@ -18,6 +18,7 @@ pub mod sampler;
 pub mod server;
 pub mod state;
 pub mod tokenizer;
+pub mod train;
 pub mod vision;
 pub mod weights;
 

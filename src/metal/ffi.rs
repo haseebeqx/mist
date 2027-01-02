@@ -812,4 +812,303 @@ extern "C" {
         out_rgb: *mut *mut u8,
     ) -> i32;
     pub fn mist_free_bytes(ptr: *mut u8);
+
+    // ---------- Native LoRA Training Kernels ----------
+    pub(super) fn mist_metal_init_train() -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_bf16_gemm_nt_off(
+        w: *mut c_void,
+        dy: *mut c_void,
+        dy_off: usize,
+        dx: *mut c_void,
+        dx_off: usize,
+        m: u32,
+        k: u32,
+        t: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_lora_bwd(
+        a: *mut c_void,
+        bt: *mut c_void,
+        da: *mut c_void,
+        dbt: *mut c_void,
+        x: *mut c_void,
+        x_off: usize,
+        dy: *mut c_void,
+        dy_off: usize,
+        dx: *mut c_void,
+        dx_off: usize,
+        h_scratch: *mut c_void,
+        dh_scratch: *mut c_void,
+        m: u32,
+        k: u32,
+        r: u32,
+        t: u32,
+        dy_stride: u32,
+        dy_col_off: u32,
+        scale: f32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_mxfp4_grouped_nt(
+        w_bufs: *const *mut c_void,
+        w_offs: *const u32,
+        s_bufs: *const *mut c_void,
+        s_offs: *const u32,
+        start_toks: *const u32,
+        cnts: *const u32,
+        n_experts: u32,
+        dy: *mut c_void,
+        dx: *mut c_void,
+        m: u32,
+        k: u32,
+    );
+    pub fn mist_mtl_enc_train_clamped_sq_relu_bwd(
+        z: *mut c_void,
+        dy: *mut c_void,
+        dz: *mut c_void,
+        n: u32,
+        limit: f32,
+    );
+    pub fn mist_mtl_enc_train_rms_norm_bwd(
+        x: *mut c_void,
+        w: *mut c_void,
+        dy: *mut c_void,
+        dx: *mut c_void,
+        eps: f32,
+        dim: u32,
+        t: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_wide_read_bwd(
+        streams: *mut c_void,
+        norm_w: *mut c_void,
+        d_cur: *mut c_void,
+        d_streams: *mut c_void,
+        r0: f32,
+        r1: f32,
+        r2: f32,
+        eps: f32,
+        dim: u32,
+        t: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_wide_write_bwd(
+        d_streams: *mut c_void,
+        d_update: *mut c_void,
+        ret0: f32,
+        ret1: f32,
+        ret2: f32,
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        dim: u32,
+        t: u32,
+    );
+    pub fn mist_mtl_enc_train_moe_gather_accum_bwd(
+        d_lat_acc: *mut c_void,
+        slot_tok: *mut c_void,
+        slot_wt: *mut c_void,
+        d_out_pack: *mut c_void,
+        lat: u32,
+        total_slots: u32,
+    );
+    pub fn mist_mtl_enc_train_moe_gather_bwd(
+        d_x_pack: *mut c_void,
+        tok_slots: *mut c_void,
+        d_lat_in: *mut c_void,
+        lat: u32,
+        topk: u32,
+        t: u32,
+    );
+    pub fn mist_mtl_enc_train_vec_add_inplace(dst: *mut c_void, src: *mut c_void, n: u32);
+    pub fn mist_mtl_enc_train_f32_to_bf16(src: *mut c_void, dst: *mut c_void, n: u32);
+    pub fn mist_mtl_enc_train_bf16_to_f32(src: *mut c_void, dst: *mut c_void, n: u32);
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_gdp_conv1d_fwd(
+        fused: *mut c_void,
+        w_t: *mut c_void,
+        doc_id: *mut c_void,
+        out: *mut c_void,
+        ch: u32,
+        t: u32,
+        fused_stride: u32,
+        src_off: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_gdp_conv1d_bwd(
+        fused: *mut c_void,
+        w_t: *mut c_void,
+        doc_id: *mut c_void,
+        d_out: *mut c_void,
+        d_fused: *mut c_void,
+        ch: u32,
+        t: u32,
+        fused_stride: u32,
+        src_off: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_gdp_prep_fwd(
+        q_conv: *mut c_void,
+        k_conv: *mut c_void,
+        fused_all: *mut c_void,
+        neg_exp_a: *mut c_void,
+        dt_bias: *mut c_void,
+        q_norm: *mut c_void,
+        k_norm: *mut c_void,
+        inv_norms: *mut c_void,
+        gb_out: *mut c_void,
+        h: u32,
+        t: u32,
+        fused_stride: u32,
+        beta_off: u32,
+        decay_off: u32,
+        lower_bnd: f32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_gdp_prep_bwd(
+        q_norm: *mut c_void,
+        k_norm: *mut c_void,
+        inv_norms: *mut c_void,
+        gb_in: *mut c_void,
+        fused_all: *mut c_void,
+        neg_exp_a: *mut c_void,
+        dt_bias: *mut c_void,
+        d_q_norm: *mut c_void,
+        d_k_norm: *mut c_void,
+        d_gb: *mut c_void,
+        d_q_conv: *mut c_void,
+        d_k_conv: *mut c_void,
+        d_fused: *mut c_void,
+        h: u32,
+        t: u32,
+        fused_stride: u32,
+        beta_off: u32,
+        decay_off: u32,
+        lower_bnd: f32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_gdp_rec_fwd_ckpt(
+        q_norm: *mut c_void,
+        k_norm: *mut c_void,
+        v_conv: *mut c_void,
+        gb_in: *mut c_void,
+        doc_id: *mut c_void,
+        o_raw: *mut c_void,
+        s_ckpt: *mut c_void,
+        h: u32,
+        t: u32,
+        chunk_sz: u32,
+        save_ck: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_gdp_gate_norm_fwd(
+        o_raw: *mut c_void,
+        fused_all: *mut c_void,
+        o_norm: *mut c_void,
+        out_all: *mut c_void,
+        h: u32,
+        t: u32,
+        fused_stride: u32,
+        gate_off: u32,
+        eps: f32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_gdp_gate_norm_bwd(
+        o_raw: *mut c_void,
+        fused_all: *mut c_void,
+        o_norm: *mut c_void,
+        d_out: *mut c_void,
+        d_o_raw: *mut c_void,
+        d_fused: *mut c_void,
+        h: u32,
+        t: u32,
+        fused_stride: u32,
+        gate_off: u32,
+        eps: f32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_gdp_chunk_replay(
+        s_ckpt: *mut c_void,
+        k_norm: *mut c_void,
+        v_conv: *mut c_void,
+        gb_in: *mut c_void,
+        doc_id: *mut c_void,
+        s_chunk: *mut c_void,
+        h: u32,
+        chunk_idx: u32,
+        t_start: u32,
+        t_end: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_gdp_chunk_bwd(
+        ds_carry: *mut c_void,
+        s_chunk: *mut c_void,
+        q_norm: *mut c_void,
+        k_norm: *mut c_void,
+        v_conv: *mut c_void,
+        gb_in: *mut c_void,
+        doc_id: *mut c_void,
+        d_o_raw: *mut c_void,
+        d_q_norm: *mut c_void,
+        d_k_norm: *mut c_void,
+        d_v_conv: *mut c_void,
+        d_gb: *mut c_void,
+        h: u32,
+        t_start: u32,
+        t_end: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_dsa_mqa_fwd_lse(
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        doc_id: *mut c_void,
+        o: *mut c_void,
+        lse: *mut c_void,
+        t: u32,
+        nh: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_dsa_mqa_bwd(
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        o: *mut c_void,
+        do_buf: *mut c_void,
+        lse: *mut c_void,
+        d_scratch: *mut c_void,
+        doc_id: *mut c_void,
+        dq: *mut c_void,
+        dk: *mut c_void,
+        dv: *mut c_void,
+        t: u32,
+        nh: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_ce_loss_grad(
+        logits: *mut c_void,
+        targets: *mut c_void,
+        targets_off: usize,
+        losses: *mut c_void,
+        losses_off: usize,
+        b_tok: u32,
+        v: u32,
+        inv_n_valid: f32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub fn mist_mtl_enc_train_adamw_step(
+        param: *mut c_void,
+        grad: *mut c_void,
+        m_buf: *mut c_void,
+        v_buf: *mut c_void,
+        n: u32,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        wd: f32,
+        bc1_inv: f32,
+        bc2_inv: f32,
+        grad_scale: f32,
+    );
 }

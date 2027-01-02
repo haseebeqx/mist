@@ -25,6 +25,7 @@ use mist::prompt::{split_prompt_with_images, RawChatMessage};
 use mist::server::{serve, CorsConfig, HostConfig, ModelAliasSpec, ServerConfig};
 use mist::state::{PrefixCacheDiskConfig, PrefixCacheWritePolicy};
 use mist::tokenizer::{ModelSettings, ReasoningEffort};
+use mist::train::{run_lora_training, ActivationDtype, TargetModules, TrainConfig};
 use mist::weights::parse_byte_size;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -54,6 +55,21 @@ enum BenchFormatArg {
     Table,
     Markdown,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ActivationDtypeArg {
+    F32,
+    Bf16,
+}
+
+impl From<ActivationDtypeArg> for ActivationDtype {
+    fn from(value: ActivationDtypeArg) -> Self {
+        match value {
+            ActivationDtypeArg::F32 => ActivationDtype::F32,
+            ActivationDtypeArg::Bf16 => ActivationDtype::Bf16,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -424,6 +440,117 @@ enum Command {
         #[arg(long)]
         compare: Option<PathBuf>,
     },
+
+    /// Fine-tune a PEFT LoRA adapter natively on Apple Silicon Metal 3/4 (Unsloth-style manual backward + Cut Cross-Entropy).
+    Train {
+        /// Hugging Face handle (`org/model` or `org/model@revision`, resolved from HF cache) or checkpoint path (auto-detected if omitted).
+        #[arg(long, value_name = "MODEL_OR_PATH")]
+        model: Option<PathBuf>,
+
+        /// RAM headroom reserved for macOS & other apps (`auto`, or e.g. `12G`, `16G`, `24G`).
+        #[arg(long, default_value = "auto")]
+        headroom: String,
+
+        /// Training JSONL dataset (`messages`, `prompt`+`completion`, `instruction`+`output`, or `text`).
+        #[arg(long, value_name = "PATH")]
+        dataset: PathBuf,
+
+        /// Optional validation JSONL dataset.
+        #[arg(long, value_name = "PATH")]
+        eval_dataset: Option<PathBuf>,
+
+        /// Output directory for PEFT `adapter_model.safetensors`, `adapter_config.json`, and checkpoints.
+        #[arg(short = 'o', long, value_name = "DIR")]
+        output_dir: PathBuf,
+
+        /// Optional checkpoint directory to resume weights, AdamW moments, and step counter from.
+        #[arg(long, value_name = "DIR")]
+        resume_from: Option<PathBuf>,
+
+        /// LoRA rank `r`.
+        #[arg(long, default_value_t = 16)]
+        rank: usize,
+
+        /// LoRA scaling `alpha` (defaults to `2 * rank` if omitted).
+        #[arg(long)]
+        alpha: Option<f32>,
+
+        /// Use Rank-Stabilized LoRA scaling (`alpha / sqrt(r)` instead of `alpha / r`).
+        #[arg(long)]
+        rslora: bool,
+
+        /// Target module preset (`all-trunk`, `attn-only`, `moe-trunk`) or comma-separated list (`q_proj,k_proj,v_proj,o_proj,b_proj,a_proj,g_proj,dense_w1,dense_w2,down_proj,up_proj,shared_w1,shared_w2,lm_head`).
+        #[arg(long, default_value = "all-trunk")]
+        target_modules: String,
+
+        /// Also attach a trainable LoRA adapter to the output LM head (`262,144` vocab).
+        #[arg(long)]
+        train_lm_head: bool,
+
+        /// Maximum sequence length per packed microbatch (v1 supports `<= 2048`).
+        #[arg(long, default_value_t = 2048)]
+        seq_len: usize,
+
+        /// Pack multiple examples into each sequence with strict `doc_id` boundary isolation in GDP & DSA.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        pack: bool,
+
+        /// Compute loss on prompt/user tokens in addition to assistant turns (default: assistant-only masking).
+        #[arg(long)]
+        train_on_inputs: bool,
+
+        /// Precision for checkpointed block-input activations (`f32` exact, or `bf16` to save ~1.4 GiB on Nano-95B).
+        #[arg(long, value_enum, default_value_t = ActivationDtypeArg::F32)]
+        activation_dtype: ActivationDtypeArg,
+
+        /// Number of training epochs.
+        #[arg(long, default_value_t = 3)]
+        epochs: usize,
+
+        /// Optional hard cap on optimizer steps (overrides `--epochs` if reached sooner).
+        #[arg(long)]
+        max_steps: Option<usize>,
+
+        /// Gradient accumulation microbatches per optimizer step.
+        #[arg(long, default_value_t = 4)]
+        grad_accum: usize,
+
+        /// Peak AdamW learning rate.
+        #[arg(long, default_value_t = 2e-4)]
+        lr: f32,
+
+        /// Minimum cosine-annealed learning rate.
+        #[arg(long, default_value_t = 0.0)]
+        min_lr: f32,
+
+        /// Linear warmup fraction of total steps (`0.0..0.5`).
+        #[arg(long, default_value_t = 0.05)]
+        warmup_ratio: f32,
+
+        /// Decoupled AdamW weight decay.
+        #[arg(long, default_value_t = 0.01)]
+        weight_decay: f32,
+
+        /// Global L2 gradient clipping threshold (`0` disables clipping).
+        #[arg(long, default_value_t = 1.0)]
+        max_grad_norm: f32,
+
+        /// Save an intermediate PEFT + optimizer checkpoint every N optimizer steps (`0` disables intermediate saves).
+        #[arg(long, default_value_t = 100)]
+        save_steps: usize,
+
+        /// Run validation every N optimizer steps when `--eval-dataset` is provided (`0` disables intermediate eval).
+        #[arg(long, default_value_t = 50)]
+        eval_steps: usize,
+
+        /// Log training progress every N optimizer steps.
+        #[arg(long, default_value_t = 1)]
+        log_steps: usize,
+
+        /// Deterministic RNG seed for LoRA init and epoch shuffling.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
 }
 
 #[tokio::main]
@@ -569,6 +696,85 @@ async fn main() -> Result<()> {
             )
             .await?;
             handle.shutdown();
+            Ok(())
+        }
+        Command::Train {
+            model,
+            headroom,
+            dataset,
+            eval_dataset,
+            output_dir,
+            resume_from,
+            rank,
+            alpha,
+            rslora,
+            target_modules,
+            train_lm_head,
+            seq_len,
+            pack,
+            train_on_inputs,
+            activation_dtype,
+            epochs,
+            max_steps,
+            grad_accum,
+            lr,
+            min_lr,
+            warmup_ratio,
+            weight_decay,
+            max_grad_norm,
+            save_steps,
+            eval_steps,
+            log_steps,
+            seed,
+        } => {
+            let headroom_bytes = if headroom.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(
+                    parse_byte_size(&headroom)
+                        .with_context(|| format!("invalid --headroom '{headroom}'"))?,
+                )
+            };
+            let targets = TargetModules::parse(&target_modules, train_lm_head)?;
+            let eff_alpha = alpha.unwrap_or((rank * 2) as f32);
+            let cfg = TrainConfig {
+                model_dir: model,
+                headroom_bytes,
+                dataset_path: dataset,
+                eval_dataset_path: eval_dataset,
+                output_dir,
+                resume_from,
+                rank,
+                alpha: eff_alpha,
+                use_rslora: rslora,
+                target_modules: targets,
+                seq_len,
+                pack,
+                train_on_inputs,
+                act_dtype: activation_dtype.into(),
+                epochs,
+                max_steps,
+                grad_accum_steps: grad_accum,
+                lr,
+                min_lr,
+                warmup_ratio,
+                weight_decay,
+                max_grad_norm,
+                save_steps,
+                eval_steps,
+                log_steps,
+                seed,
+            };
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_sig = std::sync::Arc::clone(&cancel);
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    cancel_sig.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            let _report = tokio::task::spawn_blocking(move || run_lora_training(cfg, cancel))
+                .await
+                .context("training task panicked")??;
             Ok(())
         }
         Command::Bench {
@@ -1726,6 +1932,63 @@ mod tests {
                 assert!(!cipher.is_ephemeral());
             }
             other => panic!("expected Run subcommand, got {other:?}"),
+        }
+
+        // `mist train` CLI flags parse cleanly with expected defaults and overrides.
+        let cli = Cli::try_parse_from([
+            "mist",
+            "train",
+            "--dataset",
+            "/tmp/train.jsonl",
+            "--output-dir",
+            "/tmp/my-lora",
+            "--rank",
+            "32",
+            "--rslora",
+            "--target-modules",
+            "all-trunk",
+            "--seq-len",
+            "1024",
+            "--activation-dtype",
+            "bf16",
+            "--grad-accum",
+            "8",
+            "--lr",
+            "1e-4",
+            "--max-steps",
+            "50",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Train {
+                dataset,
+                output_dir,
+                rank,
+                alpha,
+                rslora,
+                target_modules,
+                seq_len,
+                pack,
+                activation_dtype,
+                grad_accum,
+                lr,
+                max_steps,
+                ..
+            } => {
+                assert_eq!(dataset, PathBuf::from("/tmp/train.jsonl"));
+                assert_eq!(output_dir, PathBuf::from("/tmp/my-lora"));
+                assert_eq!(rank, 32);
+                assert!(alpha.is_none());
+                assert!(rslora);
+                assert_eq!(target_modules, "all-trunk");
+                assert_eq!(seq_len, 1024);
+                assert!(pack);
+                assert_eq!(activation_dtype, ActivationDtypeArg::Bf16);
+                assert_eq!(grad_accum, 8);
+                assert!((lr - 1e-4).abs() < 1e-8);
+                assert_eq!(max_steps, Some(50));
+            }
+            other => panic!("expected Train subcommand, got {other:?}"),
         }
     }
 }

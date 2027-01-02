@@ -132,6 +132,23 @@ thread_local! {
 }
 
 impl<'a> EmbeddingTable<'a> {
+    #[cfg(test)]
+    pub(crate) fn from_raw_bf16_for_test(data: Vec<u8>, vocab_size: usize, cols: usize) -> Self {
+        let bytes = data.len() as u64;
+        Self {
+            raw: Some(Bf16Matrix {
+                backing: Bf16Backing::Cow(Cow::Owned(data)),
+                rows: vocab_size,
+                cols,
+            }),
+            blocks: Vec::new(),
+            rows_per_block: 0,
+            tiered: None,
+            cols,
+            stored_bytes: bytes,
+        }
+    }
+
     pub const HOT_PREFIX_ROWS: usize = 16_384;
     pub const RARE_CACHE_CAP: usize = 2_048;
 

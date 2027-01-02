@@ -44,6 +44,42 @@ impl Drop for ExpertBlob {
 }
 
 impl ExpertBlob {
+    #[cfg(test)]
+    pub(crate) fn from_raw_mxfp4_for_test(
+        w1_w: &[u8],
+        w1_s: &[u8],
+        w2_w: &[u8],
+        w2_s: &[u8],
+    ) -> Option<Arc<Self>> {
+        let mut combined = Vec::with_capacity(w1_w.len() + w2_w.len() + w1_s.len() + w2_s.len());
+        combined.extend_from_slice(w1_w);
+        combined.extend_from_slice(w2_w);
+        let s1_off = combined.len();
+        combined.extend_from_slice(w1_s);
+        let s2_off = combined.len();
+        combined.extend_from_slice(w2_s);
+        let total = combined.len() as u64;
+        let mb = MtlBuf::from_bytes(&combined)?;
+        Some(Arc::new(Self {
+            weights: Some(mb),
+            w1_w_len: w1_w.len(),
+            w2_w_len: w2_w.len(),
+            w1_scale: RwLock::new(ScaleData::InlineMetalOffset {
+                offset: s1_off,
+                len: w1_s.len(),
+            }),
+            w2_scale: RwLock::new(ScaleData::InlineMetalOffset {
+                offset: s2_off,
+                len: w2_s.len(),
+            }),
+            w1_s_raw_len: w1_s.len(),
+            w2_s_raw_len: w2_s.len(),
+            stored_bytes_atomic: AtomicU64::new(total),
+            scale_stored_atomic: AtomicU64::new((w1_s.len() + w2_s.len()) as u64),
+            slab_return: None,
+        }))
+    }
+
     #[inline]
     pub fn w1_weight(&self) -> &[u8] {
         &self.weights.as_ref().unwrap().as_bytes()[..self.w1_w_len]
@@ -321,6 +357,20 @@ impl<'a> ExpertWeights<'a> {
         match &self.backing {
             ExpertBacking::Owned(b) => Some(b),
             ExpertBacking::Borrowed { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_blob_for_test(
+        blob: Arc<ExpertBlob>,
+        latent_dim: usize,
+        hidden_dim: usize,
+    ) -> Self {
+        Self {
+            backing: ExpertBacking::Owned(blob),
+            miss_raw_scales: None,
+            latent_dim,
+            hidden_dim,
         }
     }
 

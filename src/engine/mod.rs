@@ -563,7 +563,7 @@ fn derive_max_context(
     tokens.min(model_max).max(floor).min(usize::MAX as u64) as usize
 }
 
-fn infer_model_id(model_dir: &Path) -> String {
+pub(crate) fn infer_model_id(model_dir: &Path) -> String {
     // Handle Hugging Face snapshot paths like .../models--org--Name/snapshots/<hash>
     let mut cur = Some(model_dir);
     while let Some(p) = cur {
