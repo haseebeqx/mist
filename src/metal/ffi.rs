@@ -35,6 +35,7 @@ extern "C" {
     pub fn mist_mtl_end_concurrent();
     pub fn mist_mtl_end_concurrent_fenced();
     pub fn mist_mtl_commit_and_wait();
+    pub fn mist_mtl_enc_use_resource_read(buf: *mut c_void);
 
     pub fn mist_mtl_enc_wide_read(
         streams: *mut c_void,

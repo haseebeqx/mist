@@ -774,12 +774,32 @@ impl MetalDsaState {
     #[cfg(target_os = "macos")]
     #[inline]
     pub fn kv_page_table_raw(&self) -> *mut std::ffi::c_void {
+        if !crate::metal::has_residency_set() {
+            unsafe {
+                for slab in &self.kv_slabs {
+                    crate::metal::mist_mtl_enc_use_resource_read(slab.buf.raw());
+                }
+                if let Some(shared) = &self.shared_prefix {
+                    crate::metal::mist_mtl_enc_use_resource_read(shared.kv_slab.raw());
+                }
+            }
+        }
         self.kv_page_table.raw()
     }
 
     #[cfg(target_os = "macos")]
     #[inline]
     pub fn ik_page_table_raw(&self) -> *mut std::ffi::c_void {
+        if !crate::metal::has_residency_set() {
+            unsafe {
+                for slab in &self.ik_slabs {
+                    crate::metal::mist_mtl_enc_use_resource_read(slab.buf.raw());
+                }
+                if let Some(shared) = &self.shared_prefix {
+                    crate::metal::mist_mtl_enc_use_resource_read(shared.ik_slab.raw());
+                }
+            }
+        }
         self.ik_page_table.raw()
     }
 

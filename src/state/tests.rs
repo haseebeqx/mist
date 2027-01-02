@@ -497,6 +497,7 @@ fn radix_chunk_range_grows_past_64k_with_unaligned_phase_and_force_gdp() {
 
 #[test]
 fn gdp_only_snapshot_and_truncate_roundtrips_frontier_rollback() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
     let params = tiny_test_params();
     let mut state = ModelState::new(&params, 1, 1, 64, false).unwrap();
     populate_test_state_to(&mut state, 16);
@@ -1448,6 +1449,7 @@ fn metal_kv_spill_encrypts_cold_pages_bit_exactly() {
 #[cfg(target_os = "macos")]
 #[test]
 fn cow_shared_prefix_kv_shares_gpu_pages_and_isolates_writes() {
+    let _lock = crate::memory::GLOBAL_TEST_LOCK.lock().unwrap();
     if !crate::metal::init_metal() {
         return;
     }

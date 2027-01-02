@@ -425,6 +425,19 @@ void mist_mtl_flush_residency(void) {
     }
 }
 
+void mist_mtl_enc_use_resource_read(void *buf) {
+    if (!g_eng || !buf) return;
+#if MIST_HAS_RESIDENCY_SET_SDK
+    if (g_eng->use_metal4 || g_eng->residency_set) return;
+#else
+    if (g_eng->use_metal4) return;
+#endif
+    if (g_eng->cur_enc) {
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+        [g_eng->cur_enc useResource:b usage:MTLResourceUsageRead];
+    }
+}
+
 static inline void mist_enc_begin(id<MTLComputePipelineState> pso) {
     if (!g_eng->use_metal4) {
         [g_eng->cur_enc setComputePipelineState:pso];

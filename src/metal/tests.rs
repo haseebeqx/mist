@@ -295,6 +295,7 @@ fn metal_dsa_mqa_single_and_batch_are_bit_exact() {
     let out_batch = MtlBuf::alloc(nh * hd * 4).unwrap();
     unsafe {
         mist_mtl_begin_batch();
+        mist_mtl_enc_use_resource_read(kv_slab.raw());
         mist_mtl_enc_dsa_mqa(
             q_m.raw(),
             pt.raw(),
@@ -316,6 +317,10 @@ fn metal_dsa_mqa_single_and_batch_are_bit_exact() {
         );
         mist_mtl_commit_and_wait();
     }
+    assert!(
+        out_single.as_f32().iter().any(|&v| v != 0.0),
+        "dsa_mqa_attn_k produced all zeros (possible missing Metal buffer residency)"
+    );
     for i in 0..nh * hd {
         assert_eq!(
             out_single.as_f32()[i].to_bits(),
@@ -330,6 +335,7 @@ fn metal_dsa_mqa_single_and_batch_are_bit_exact() {
     let part_l = MtlBuf::alloc(8 * nh * 4).unwrap();
     unsafe {
         mist_mtl_begin_batch();
+        mist_mtl_enc_use_resource_read(kv_slab.raw());
         mist_mtl_enc_dsa_mqa_split(
             q_m.raw(),
             pt.raw(),
@@ -1613,6 +1619,7 @@ fn metal_prefill_dsa_mqa_flash_sg_parity() {
 
     unsafe {
         mist_mtl_begin_batch();
+        mist_mtl_enc_use_resource_read(kv_page.raw());
         mist_mtl_enc_dsa_mqa_batch(
             q_m.raw(),
             kv_tbl.raw(),
@@ -1643,6 +1650,10 @@ fn metal_prefill_dsa_mqa_flash_sg_parity() {
         mist_mtl_commit_and_wait();
     }
 
+    assert!(
+        out_sg.as_f32().iter().any(|&v| v != 0.0),
+        "dsa_mqa_batch_sg_k produced all zeros (possible missing Metal buffer residency)"
+    );
     let mut max_diff = 0.0f32;
     for (&a, &b) in out_sg.as_f32().iter().zip(out_ref.as_f32().iter()) {
         assert!(a.is_finite(), "non-finite Flash-MQA output");
@@ -1980,6 +1991,7 @@ fn metal_dsa_indexer_sg_h4_and_gdp_40h_nobarrier_are_bit_exact() {
     let iq_m = MtlBuf::from_f32(&idx_q).unwrap();
     let iw_m = MtlBuf::from_f32(&idx_w).unwrap();
     let sc_sg = MtlBuf::alloc(t * max_n_kv * 4).unwrap();
+    let sc_ref = MtlBuf::alloc(t * max_n_kv * 4).unwrap();
 
     // Compute exact CPU reference for causal scores
     let mut cpu_sc = vec![0.0f32; t * max_n_kv];
@@ -2004,11 +2016,27 @@ fn metal_dsa_indexer_sg_h4_and_gdp_40h_nobarrier_are_bit_exact() {
 
     unsafe {
         mist_mtl_begin_batch();
+        for b in &page_bufs {
+            mist_mtl_enc_use_resource_read(b.raw());
+        }
+        // `*_off` with T >= 16 dispatches the 12 KiB `dsa_indexer_score_batch_sg_h4_k` kernel.
+        mist_mtl_enc_dsa_indexer_batch_off(
+            iq_m.raw(),
+            0,
+            iw_m.raw(),
+            0,
+            kv_pages_m.raw(),
+            sc_sg.raw(),
+            t as u32,
+            base_pos as u32,
+            max_n_kv as u32,
+        );
+        // Also validate the non-tiled `dsa_indexer_score_batch_k` path against CPU.
         mist_mtl_enc_dsa_indexer_batch(
             iq_m.raw(),
             iw_m.raw(),
             kv_pages_m.raw(),
-            sc_sg.raw(),
+            sc_ref.raw(),
             t as u32,
             base_pos as u32,
             max_n_kv as u32,
@@ -2016,14 +2044,23 @@ fn metal_dsa_indexer_sg_h4_and_gdp_40h_nobarrier_are_bit_exact() {
         mist_mtl_commit_and_wait();
     }
     let sg_out = sc_sg.as_f32();
+    let ref_out = sc_ref.as_f32();
     for ti in 0..t {
         for p in 0..(base_pos + ti + 1) {
-            let diff = (sg_out[ti * max_n_kv + p] - cpu_sc[ti * max_n_kv + p]).abs();
+            let idx = ti * max_n_kv + p;
+            let diff_sg = (sg_out[idx] - cpu_sc[idx]).abs();
             assert!(
-                diff < 1e-4,
-                "dsa_indexer_score_batch_sg_h4_k mismatch at ({ti},{p}): gpu={} cpu={} diff={diff}",
-                sg_out[ti * max_n_kv + p],
-                cpu_sc[ti * max_n_kv + p]
+                diff_sg < 1e-4,
+                "dsa_indexer_score_batch_sg_h4_k mismatch at ({ti},{p}): gpu={} cpu={} diff={diff_sg}",
+                sg_out[idx],
+                cpu_sc[idx]
+            );
+            let diff_ref = (ref_out[idx] - cpu_sc[idx]).abs();
+            assert!(
+                diff_ref < 1e-4,
+                "dsa_indexer_score_batch_k mismatch at ({ti},{p}): gpu={} cpu={} diff={diff_ref}",
+                ref_out[idx],
+                cpu_sc[idx]
             );
         }
     }
